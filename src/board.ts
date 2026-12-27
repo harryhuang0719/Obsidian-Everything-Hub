@@ -90,6 +90,7 @@ export function buildBoard(plugin: CdhDealHubPlugin, mode: VaultMode, filters: B
     const action = followUps[c.key]?.[0];
     const open = action && !action.completedAt;
     const show = stage !== limitedStage || c.latestDateMs >= recent || pin || open ||
+      (plugin.devices.stageOnly && Object.hasOwn(plugin.settings.stageOverrides, c.key)) ||
       (mode === "general" && (c.primaryBucket === "active" || c.primaryBucket === "portfolio")) ||
       plugin.isStageOverridden(c);
     if (show) lane.visible++;

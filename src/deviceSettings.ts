@@ -13,6 +13,7 @@ function describe(plugin: CdhDealHubPlugin, conflict: Conflict, value: Conflict[
 }
 
 export class DevicePanel extends Modal {
+  private refresh?: () => void;
   constructor(private plugin: CdhDealHubPlugin) { super(plugin.app); }
 
   onOpen(): void {
@@ -36,7 +37,16 @@ export class DevicePanel extends Modal {
         (feed.publishing ? "日程：本机读取，发布至个人库" : "日程：仅本机读取") });
       deviceSettings(this.plugin, el, render);
     };
+    this.refresh = () => {
+      if (!this.contentEl.querySelector("input:focus,select:focus")) render();
+    };
+    this.plugin.engine.on("device-status", this.refresh);
     render();
+  }
+
+  onClose(): void {
+    if (this.refresh) this.plugin.engine.off("device-status", this.refresh);
+    this.contentEl.empty();
   }
 }
 
@@ -90,12 +100,26 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
   if (sync.enabled) {
     const description = sync.paused ? "本机已暂停，期间的修改会在恢复后合并。"
       : sync.error || `${sync.personal ? "个人库文件" : "加密配对"} · ${sync.peerCount} 台其他设备有记录。${sync.pending ? "有待写入的修改。" : ""}`;
-    new Setting(el).setName("行动、备忘、置顶与看板位置")
-      .setDesc(`${description} 显示偏好、最近记录和已读状态只留在本机。`)
+    new Setting(el).setName(sync.stageOnly ? "仅同步看板阶段" : "行动、备忘、置顶与看板位置")
+      .setDesc(sync.stageOnly ? `${sync.error || sync.boardStatus}。行动、备忘、置顶和日历不参与同步。`
+        : `${description} 显示偏好、最近记录和已读状态只留在本机。`)
       .addButton(b => b.setButtonText(sync.paused ? "恢复同步" : "暂停同步")
         .onClick(() => run(() => plugin.pauseDevices(!sync.paused), b.buttonEl)))
       .addButton(b => b.setButtonText("刷新").setDisabled(sync.paused)
         .onClick(() => run(() => plugin.pullDevices(true), b.buttonEl)));
+    if (sync.stageOnly) {
+      const list = el.createDiv({ cls: "cdh-receipts" });
+      if (!sync.peerCount) list.createEl("p", { text: "还没有其他设备接入。请在其他设备的同一个库中，打开「设备与同步」并粘贴阶段配对码。" });
+      else {
+        list.createEl("strong", { text: "本机最新阶段的接收回执" });
+        for (const receipt of sync.receipts) {
+          const row = list.createDiv({ cls: "cdh-receipt" });
+          row.createSpan({ text: receipt.device });
+          row.createSpan({ text: receipt.received ? "已接收" : "等待回执", cls: receipt.received ? "is-received" : "" });
+        }
+        list.createEl("p", { text: "仅列出已配对的设备。回执表示对方已经合并记录，不代表人已查看。" });
+      }
+    }
     if (sync.conflicts.length) el.createEl("p", { text: "以下记录在多台设备上同时修改。请选择要保留的版本。" });
     for (const conflict of sync.conflicts) {
       const project = plugin.engine.getCompany(conflict.companyKey)?.name ?? conflict.companyKey;
@@ -113,17 +137,46 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
   } else if (sync.team && !sync.paired) {
     const setup = new Setting(el).setName(sync.enabled ? "恢复配对" : "配对自己的设备")
       .setDesc(`默认仅本机保存。配对后，${sync.dir} 中将出现仅含密文的同步笔记，团队可见文件名。请私下传递配对码，不要写入库中。不会同步个人日历。`);
-    if (!mobile && !sync.enabled) setup.addButton(b => b.setButtonText("创建配对码").onClick(() => run(() => plugin.pairDevice(), b.buttonEl)));
+    if (!mobile && !sync.enabled) {
+      setup.addButton(b => b.setButtonText("仅配对看板阶段").onClick(() => run(() => plugin.pairDevice(), b.buttonEl)));
+      const more = el.createEl("details");
+      more.createEl("summary", { text: "其他同步范围" });
+      new Setting(more).setName("完整记录").setDesc("包括看板阶段、行动、备忘和置顶。只在确实需要这些内容时选用。")
+        .addButton(b => b.setButtonText("创建完整配对码").onClick(() => run(() => plugin.pairDevice(undefined, "all"), b.buttonEl)));
+    }
     let code: HTMLInputElement;
+    let confirmAll = false;
     new Setting(el).setName("使用已有配对码").addText(t => {
       code = t.inputEl;
       code.type = "password";
       code.autocomplete = "off";
       code.setAttribute("aria-label", "桌面端配对码");
+      code.autocapitalize = "none";
+      code.spellcheck = false;
       code.placeholder = "粘贴桌面端配对码";
-    }).addButton(b => b.setButtonText("连接").onClick(() => run(() => plugin.pairDevice(code.value.trim()), b.buttonEl)));
+    }).addButton(b => {
+      code.addEventListener("input", () => { confirmAll = false; b.setButtonText("连接"); });
+      b.setButtonText("连接").onClick(() => {
+        const value = code.value.trim();
+        const all = value.startsWith("hub1.");
+        if (all && !confirmAll) {
+          confirmAll = true;
+          b.setButtonText("确认同步完整记录");
+          new Notice("这是完整配对码，将同步阶段、行动、备忘和置顶。若只需阶段，请使用阶段配对码。");
+          return;
+        }
+        return run(() => plugin.pairDevice(value, all ? "all" : "stages"), b.buttonEl);
+      });
+    });
   } else if (sync.paired && !mobile) {
-    const pair = new Setting(el).setName("配对码").setDesc("只在自己的设备上输入。持有此码的人可以读取或更改同步记录。");
+    const pair = new Setting(el).setName(sync.stageOnly ? "阶段配对码" : "完整配对码")
+      .setDesc("只在自己的设备上输入。持有此码的人可以读取或更改同步记录，不要把它保存到共享库。");
+    pair.addButton(b => b.setButtonText("复制配对码").onClick(async () => {
+      try {
+        await navigator.clipboard.writeText(sync.code);
+        new Notice("配对码已复制。请在自己的设备上粘贴，使用后清空剪贴板。");
+      } catch { new Notice("请点「显示配对码」手动复制。"); }
+    }));
     let input: HTMLInputElement | undefined;
     pair.addButton(b => b.setButtonText("显示配对码").onClick(() => {
       if (input) {

@@ -6,13 +6,16 @@ const { buildSync } = require("esbuild");
 
 const component = buildSync({
   stdin: {
-    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "normalizer", "types"]
+    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "normalizer", "types"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
   write: false, platform: "browser", format: "cjs", bundle: true, external: ["obsidian"],
 }).outputFiles[0].text;
 
+class FileEntry {
+  constructor(path) { this.path = path; }
+}
 class Folder {
   constructor(name, children = []) { this.name = name; this.children = children; }
 }
@@ -21,7 +24,7 @@ const ios = { isIosApp: true, isMobile: true, isMobileApp: true, isMacOS: true }
 const mac = { isDesktopApp: true, isMacOS: true };
 function load(code, Platform) {
   const mod = { exports: {} };
-  const host = { Platform, TFolder: Folder };
+  const host = { Platform, TFolder: Folder, TFile: FileEntry, Notice: class {} };
   for (const name of ["Plugin", "ItemView", "Events", "SuggestModal", "Modal", "PluginSettingTab"]) host[name] = class {};
   compileFunction(code, ["module", "exports", "require"])(mod, mod.exports, id => {
     if (id !== "obsidian") throw new Error(`Unexpected native import on startup: ${id}`);
@@ -131,4 +134,93 @@ test("offline delete and edit retain both versions; old deliveries cannot resurr
   assert.equal(result.conflicts.length, 0);
   assert.equal(result.state.companyMemos.alpha, undefined);
   assert.throws(() => resolveReplica(resolved, [resolved, deleted], conflict, b.actor), /冲突/);
+});
+
+function pairedVault(Platform, disk) {
+  const app = vault("Shared", ["10-A", "20-B"]);
+  const { DeviceSync, VaultProfile } = load(component, Platform);
+  const prefs = new Map();
+  app.secretStorage = { getSecret: k => prefs.get(k), setSecret: (k, v) => prefs.set(k, v) };
+  app.vault.adapter = {
+    exists: async () => true,
+    list: async () => ({ files: [...disk.keys()] }),
+    stat: async p => disk.has(p) ? { mtime: 1, size: disk.get(p).length } : null,
+    read: async p => disk.get(p),
+  };
+  const getRoot = app.vault.getAbstractFileByPath;
+  app.vault.getAbstractFileByPath = p => disk.has(p) ? new FileEntry(p) : getRoot(p);
+  app.vault.create = async (path, data) => { disk.set(path, data); };
+  app.vault.modify = async (file, data) => { disk.set(file.path, data); };
+  const open = () => new DeviceSync(app, new VaultProfile(app));
+  return { sync: open(), open, data: {
+    stageOverrides: {}, pinnedCompanies: [], companyMemos: {}, followUps: {},
+  } };
+}
+
+test("stage-only peers acknowledge real deliveries without sharing annotations or creating receipt loops", async () => {
+  const files = new Map();
+  const a = pairedVault(mac, files), b = pairedVault(ios, files), c = pairedVault(win, files);
+  const key = "example";
+  a.data.stageOverrides[key] = "active";
+  a.data.companyMemos[key] = "private notes";
+  a.data.pinnedCompanies = [key];
+  a.data.followUps[key] = [{ id: "task", project: key, text: "private task", completedAt: 0, due: "" }];
+  await a.sync.pair(a.data);
+  assert.equal(a.sync.peerCount, 0);
+  await assert.rejects(b.sync.pair(b.data, a.sync.code, "all"), /范围/);
+  await b.sync.pair(b.data, a.sync.code);
+  await c.sync.pair(c.data, a.sync.code);
+  const receive = async d => d.sync.refresh(d.data, true);
+  await receive(a);
+  assert.equal(a.sync.receipts.filter(r => r.received).length, 2);
+  assert.equal(b.data.stageOverrides[key], "active");
+  assert.deepEqual(b.data.companyMemos, {});
+  assert.deepEqual(b.data.pinnedCompanies, []);
+  assert.deepEqual(c.data.followUps, {});
+  const before = [...files];
+  await b.sync.commit(b.data, { ...b.data, companyMemos: { [key]: "local only" }, pinnedCompanies: [key] });
+  assert.deepEqual([...files], before);
+  b.sync = b.open();
+  await b.sync.load(b.data);
+  assert.equal(b.data.companyMemos[key], "local only");
+  await a.sync.commit(a.data, { ...a.data, stageOverrides: { [key]: "dd" } });
+  assert.equal(a.sync.receipts.filter(r => r.received).length, 0);
+  await receive(b); await receive(a);
+  assert.equal(a.sync.receipts.filter(r => r.received).length, 1);
+  await receive(c); await receive(a);
+  assert.equal(a.sync.receipts.filter(r => r.received).length, 2);
+  assert.equal(c.data.stageOverrides[key], "dd");
+  await c.sync.commit(c.data, { ...c.data, stageOverrides: { [key]: "portfolio" } });
+  await receive(a); await receive(b); await receive(c);
+  assert.equal(a.data.stageOverrides[key], "portfolio");
+  assert.equal(b.data.stageOverrides[key], "portfolio");
+  assert.equal(b.data.companyMemos[key], "local only");
+  assert.equal(a.data.companyMemos[key], "private notes");
+  const settled = [...files];
+  await receive(a); await receive(b); await receive(c);
+  assert.deepEqual([...files], settled);
+  assert.equal(files.size, 3);
+  for (const [path, data] of files) {
+    assert.match(path, /^20-B\/Hub Mobile\/.+\.md$/);
+    assert.doesNotMatch(data, /example|private task|local only|portfolio/);
+  }
+});
+
+test("concurrent moves keep both choices; a selected stage supersedes both versions", async () => {
+  const files = new Map();
+  const a = pairedVault(mac, files), b = pairedVault(ios, files);
+  await a.sync.pair(a.data);
+  await b.sync.pair(b.data, a.sync.code);
+  await a.sync.refresh(a.data, true);
+  await a.sync.commit(a.data, { ...a.data, stageOverrides: { sample: "dd" } });
+  await b.sync.commit(b.data, { ...b.data, stageOverrides: { sample: "active" } });
+  await a.sync.refresh(a.data, true); await b.sync.refresh(b.data, true);
+  const conflict = a.sync.conflicts[0];
+  assert.equal(conflict.field, "stage");
+  assert.equal(conflict.versions.length, 2);
+  assert.deepEqual(b.sync.conflicts, a.sync.conflicts);
+  await a.sync.resolve(a.data, conflict, conflict.versions.find(v => v.value === "dd").actor);
+  await b.sync.refresh(b.data, true);
+  assert.equal(b.sync.conflicts.length, 0);
+  assert.equal(b.data.stageOverrides.sample, "dd");
 });

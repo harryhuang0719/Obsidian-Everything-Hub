@@ -3,6 +3,7 @@ import type { WorkspaceLeaf } from "obsidian";
 import { CalendarFetchResult, fetchMacCalendarEvents } from "./calendarService";
 import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
+import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
 import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
@@ -192,6 +193,7 @@ export default class CdhDealHubPlugin extends Plugin {
       const foreground = () => {
         if (document.hidden || this.closed || !this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
         if (Date.now() - this.lastRefresh > (mobile ? 5000 : 60_000)) void this.refreshSources();
+        else if (this.devices.stageOnly) this.scheduleIncoming();
       };
       this.registerDomEvent(document, "visibilitychange", foreground);
       this.registerDomEvent(window, "focus", foreground);
@@ -201,7 +203,7 @@ export default class CdhDealHubPlugin extends Plugin {
       this.registerInterval(window.setInterval(() => {
         if (this.closed || (mobile && (document.hidden || this.app.workspace.activeLeaf?.view.getViewType() !== VIEW_TYPE_HUB))) return;
         if (mobile || Date.now() - this.lastRefresh >= 295_000) void this.refreshSources();
-        else void this.pullDevices();
+        else void this.pullDevices(this.devices.stageOnly);
       }, 60_000));
 
       if (this.settings.openOnStartup) {
@@ -315,7 +317,7 @@ export default class CdhDealHubPlugin extends Plugin {
 
   private async refreshSources(manual = false): Promise<void> {
     this.lastRefresh = Date.now();
-    await Promise.all([this.pullDevices(manual), this.refreshCalendar(manual)]);
+    await Promise.all([this.pullDevices(manual || this.devices.stageOnly), this.refreshCalendar(manual)]);
   }
 
   public async refreshCalendar(showNotice = false): Promise<void> {
@@ -382,20 +384,24 @@ export default class CdhDealHubPlugin extends Plugin {
   ): Promise<{ prevStage: BoardStage; hadOverride: boolean }> {
     const prevStage = this.getEffectiveStage(company);
     const hadOverride = Object.hasOwn(this.settings.stageOverrides, company.key);
-    await this.changeStage(company.key, newStage === entityToDefaultStage(company, this.getVaultMode()) ? undefined : newStage);
+    // On a paired board, explicitly record a move back to the local default:
+    // another device may still be downloading the files that imply that stage.
+    const implicit = !this.devices.stageOnly && newStage === entityToDefaultStage(company, this.getVaultMode());
+    await this.changeStage(company.key, implicit ? undefined : newStage);
     this.work.stage(company.key, prevStage, newStage);
     return { prevStage, hadOverride };
   }
 
-  private changeStage(key: string, stage?: BoardStage): Promise<void> {
+  private async changeStage(key: string, stage?: BoardStage): Promise<void> {
     const expected = this.settings.stageOverrides[key];
-    return this.updateShared(current => {
+    await this.updateShared(current => {
       if (current.stageOverrides[key] !== expected) throw new Error("看板位置已更新，请重新选择。");
       const stageOverrides = { ...current.stageOverrides };
       if (stage) stageOverrides[key] = stage;
       else delete stageOverrides[key];
       return { stageOverrides };
     });
+    this.engine.trigger("stage-updated", key);
   }
 
   public async restoreCompanyStage(key: string, prevStage: BoardStage, hadOverride: boolean, target: BoardStage): Promise<void> {
@@ -405,8 +411,9 @@ export default class CdhDealHubPlugin extends Plugin {
     this.work.undoStage(key, prevStage);
   }
 
-  public resetStages(): Promise<void> {
-    return this.updateShared(() => ({ stageOverrides: {} }));
+  public async resetStages(): Promise<void> {
+    await this.updateShared(() => ({ stageOverrides: {} }));
+    this.engine.trigger("stage-updated");
   }
 
   public isCompanyPinned(companyKey: string): boolean {
@@ -506,15 +513,22 @@ export default class CdhDealHubPlugin extends Plugin {
     return path.startsWith(`${PERSONAL_DIR}/`) || TEAM_SYNC_PATH.test(path);
   }
 
+  private scheduleIncoming(): void {
+    if (this.incomingTimer !== null || this.closed) return;
+    this.incomingTimer = window.setTimeout(() => {
+      this.incomingTimer = null;
+      if (this.closed || document.hidden) return;
+      // Synced edits can have the same size and rounded mtime. A vault event
+      // is stronger evidence than the stat cache, so always read the packet.
+      void this.pullDevices(true);
+      if (!macCalendar && this.feed.available) void this.refreshCalendar();
+    }, this.devices.stageOnly ? 180 : 700);
+  }
+
   private queueUpsert(file: TFile): void {
     if (!this.engine.isMetadataReady && !this.rebuilding) return;
     if (this.isSyncFile(file.path)) {
-      if (this.incomingTimer) window.clearTimeout(this.incomingTimer);
-      this.incomingTimer = window.setTimeout(() => {
-        if (this.closed || document.hidden) return;
-        void this.pullDevices();
-        if (!macCalendar && this.feed.available) void this.refreshCalendar();
-      }, 900);
+      if (!this.devices.owns(file.path)) this.scheduleIncoming();
       return;
     }
     this.pendingFiles.add(file);
@@ -631,7 +645,10 @@ export default class CdhDealHubPlugin extends Plugin {
     return this.enqueue(async () => {
       const changes = update(this.settings);
       if (!Object.keys(changes).length) return;
-      if (this.devices.enabled) await this.devices.commit(this.settings, { ...sharedFields(this.settings), ...changes });
+      if (this.devices.enabled) {
+        await this.devices.commit(this.settings, { ...sharedFields(this.settings), ...changes });
+        if (changes.stageOverrides) this.engine.trigger("device-status");
+      }
       else {
         await this.storeLocal({ ...this.settings, ...changes });
         Object.assign(this.settings, changes);
@@ -642,13 +659,18 @@ export default class CdhDealHubPlugin extends Plugin {
 
   pullDevices(force = false): Promise<void> {
     return this.enqueue(async () => {
-      if (!this.closed && await this.devices.refresh(this.settings, force) && !this.closed) this.engine.trigger("device-updated");
+      if (this.closed) return;
+      const status = this.devices.boardStatus;
+      const changed = await this.devices.refresh(this.settings, force);
+      if (this.closed) return;
+      if (changed) this.engine.trigger("device-updated");
+      if (changed || status !== this.devices.boardStatus) this.engine.trigger("device-status");
     });
   }
 
-  pairDevice(code?: string): Promise<void> {
+  pairDevice(code?: string, scope: SyncScope = "stages"): Promise<void> {
     return this.enqueue(async () => {
-      await this.devices.pair(this.settings, code);
+      await this.devices.pair(this.settings, code, scope);
       this.engine.trigger("device-updated");
     });
   }
@@ -657,12 +679,14 @@ export default class CdhDealHubPlugin extends Plugin {
     return this.enqueue(async () => {
       this.devices.setPaused(paused);
       if (!paused && await this.devices.refresh(this.settings, true)) this.engine.trigger("device-updated");
+      this.engine.trigger("device-status");
     });
   }
 
   resolveDevice(conflict: Conflict, actor: string): Promise<void> {
     return this.enqueue(async () => {
       await this.devices.resolve(this.settings, conflict, actor);
+      this.engine.trigger("device-status");
       this.engine.trigger("device-updated");
     });
   }

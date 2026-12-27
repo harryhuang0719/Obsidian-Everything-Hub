@@ -54,6 +54,8 @@ export class ContextRadarView extends ItemView {
         this.render();
       })
     );
+    this.registerEvent(this.engine.on("stage-updated", () => this.render()));
+    this.registerEvent(this.engine.on("device-updated", () => this.render()));
   }
 
   private render(): void {

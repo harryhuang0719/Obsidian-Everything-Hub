@@ -1,4 +1,4 @@
-import { Notice, TFile } from "obsidian";
+import { Notice, Platform, TFile } from "obsidian";
 import type { App, DataAdapter } from "obsidian";
 import { PERSONAL_DIR, uniqueId } from "./runtime";
 import type { VaultProfile } from "./vaultProfile";
@@ -6,11 +6,23 @@ import { commitReplica, emptyReplica, parseReplica, project, resolveReplica } fr
 import type { Conflict, Replica, SharedState } from "./sharedState";
 
 const STORE = "cdh-deal-hub:replicas-v1";
+const PRIVATE_FIELDS = "cdh-deal-hub:local-annotations";
 const SECRET = "cdh-hub-pairing";
 const MAX_BYTES = 2_000_000;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-interface Packet { seq: number; doc: Replica }
-interface Cache { actor: string; packets: Packet[]; dirty: boolean; paused: boolean; channel: string }
+export type SyncScope = "stages" | "all";
+const deviceType = Platform.isWin ? "Windows" : Platform.isIosApp ? Platform.isTablet ? "iPad" : "iPhone" :
+  Platform.isMobileApp ? "Android" : Platform.isMacOS ? "Mac" : "其他设备";
+
+// seq counts file writes. revision counts board changes only, so a receipt
+// never generates another receipt. No device name or account ID is exchanged.
+interface BoardReceipt { revision: number; received: Record<string, number>; platform: string }
+interface Packet { seq: number; doc: Replica; board?: BoardReceipt }
+interface Cache { actor: string; packets: Packet[]; dirty: boolean; paused: boolean; channel: string; scope?: SyncScope }
+const protocol = (scope: SyncScope = "all") => scope === "stages" ? "board1" : "hub1";
+const empty = project([]).state;
+const stagesOf = (s: SharedState): SharedState => ({ ...empty, stageOverrides: s.stageOverrides });
+const annotationsOf = (s: SharedState) => ({ pinnedCompanies: s.pinnedCompanies, companyMemos: s.companyMemos, followUps: s.followUps });
 const docs = (cache: Cache) => cache.packets.map(p => p.doc);
 const own = (cache: Cache) => cache.packets.find(p => p.doc.actor === cache.actor)!;
 
@@ -42,37 +54,74 @@ function fromBase64(text: string) {
 // random value kept in Obsidian SecretStorage, never in the shared vault.
 async function pairing(code: string) {
   const parts = code.trim().split(".");
-  if (parts.length !== 3 || parts[0] !== "hub1" || !UUID.test(parts[1]) || !/^[A-Za-z0-9+/]{43}=$/.test(parts[2])) {
-    throw new Error("配对码格式不正确。请复制 桌面端显示的完整配对码。");
+  if (parts.length !== 3 || !["hub1", "board1"].includes(parts[0]) || !UUID.test(parts[1]) || !/^[A-Za-z0-9+/]{43}=$/.test(parts[2])) {
+    throw new Error("配对码格式不正确。请复制桌面端显示的完整配对码。");
   }
+  const scope: SyncScope = parts[0] === "board1" ? "stages" : "all";
   const key = await crypto.subtle.importKey("raw", fromBase64(parts[2]), "AES-GCM", false, ["encrypt", "decrypt"]);
-  return { channel: parts[1], key };
+  return { channel: parts[1], key, scope };
 }
 
-function cipher(path: string, iv: Uint8Array<ArrayBuffer>) {
-  return { name: "AES-GCM", additionalData: new TextEncoder().encode(`hub1:${path}`), iv };
+function cipher(path: string, iv: Uint8Array<ArrayBuffer>, scope?: SyncScope) {
+  return { name: "AES-GCM", additionalData: new TextEncoder().encode(`${protocol(scope)}:${path}`), iv };
 }
 
-async function pack(packet: Packet, path: string, key: CryptoKey | null) {
+function validateBoard(packet: Packet): void {
+  const b = packet.board;
+  if (!b || !Number.isSafeInteger(b.revision) || b.revision < 1 || b.revision > packet.seq ||
+      !["Mac", "Windows", "iPad", "iPhone", "Android", "其他设备"].includes(b.platform) ||
+      !b.received || typeof b.received !== "object" || Array.isArray(b.received) ||
+      Object.entries(b.received).some(([id, n]) => !UUID.test(id) || !Number.isSafeInteger(n) || n < 1) ||
+      Object.keys(packet.doc.rows).some(k => JSON.parse(k)[0] !== "stage")) {
+    throw new Error("阶段通道只接受看板位置和接收回执。");
+  }
+}
+
+async function pack(packet: Packet, path: string, key: CryptoKey | null, scope?: SyncScope) {
+  if (scope === "stages") {
+    if (!key) throw new Error("看板尚未完成配对。");
+    validateBoard(packet);
+  }
   const raw = JSON.stringify(packet);
   if (!key) return raw;
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const body = await crypto.subtle.encrypt(cipher(path, iv), key, new TextEncoder().encode(raw));
-  return `hub1.${toBase64(iv)}.${toBase64(new Uint8Array(body))}\n`;
+  const body = await crypto.subtle.encrypt(cipher(path, iv, scope), key, new TextEncoder().encode(raw));
+  return `${protocol(scope)}.${toBase64(iv)}.${toBase64(new Uint8Array(body))}\n`;
 }
 
-async function unpack(raw: string, path: string, key: CryptoKey | null): Promise<Packet> {
+async function unpack(raw: string, path: string, key: CryptoKey | null, scope?: SyncScope): Promise<Packet> {
   if (key) {
     const parts = raw.trim().split(".");
-    if (parts.length !== 3 || parts[0] !== "hub1") throw new Error("无法识别配对文件");
+    if (parts.length !== 3 || parts[0] !== protocol(scope)) throw new Error("配对范围不匹配");
     const iv = fromBase64(parts[1]);
     if (iv.length !== 12) throw new Error("配对文件不完整");
-    const data = await crypto.subtle.decrypt(cipher(path, iv), key, fromBase64(parts[2]));
+    const data = await crypto.subtle.decrypt(cipher(path, iv, scope), key, fromBase64(parts[2]));
     raw = new TextDecoder().decode(data);
   }
-  const { seq, doc } = JSON.parse(raw);
+  const { seq, doc, board } = JSON.parse(raw);
   if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("设备版本无效");
-  return { seq, doc: parseReplica(doc) };
+  const packet: Packet = { seq, doc: parseReplica(doc) };
+  if (scope === "stages") {
+    packet.board = board;
+    validateBoard(packet);
+  }
+  return packet;
+}
+
+function acknowledge(cache: Cache): Cache {
+  if (cache.scope !== "stages") return cache;
+  const local = own(cache);
+  const board = local.board!;
+  let received = board.received;
+  for (const peer of cache.packets) {
+    const id = peer.doc.actor;
+    if (id === cache.actor || (received[id] ?? 0) >= peer.board!.revision) continue;
+    if (received === board.received) received = { ...received };
+    received[id] = peer.board!.revision;
+  }
+  if (received === board.received) return cache;
+  const packet = { ...local, seq: local.seq + 1, board: { ...board, received } };
+  return { ...cache, dirty: true, packets: cache.packets.map(p => p === local ? packet : p) };
 }
 
 /** One writer per file. The local outbox is durable before a vault write is
@@ -100,30 +149,76 @@ export class DeviceSync {
   get code() { return this.app.secretStorage?.getSecret(SECRET) ?? ""; }
   get dir() { return this.personal ? PERSONAL_DIR : this.profile.teamDir; }
 
-  private seed(initial: SharedState, channel: string, announce = false): Cache {
+  get stageOnly() { return this.cache?.scope === "stages"; }
+
+  get receipts() {
+    const cache = this.cache;
+    if (!cache || !this.stageOnly) return [];
+    const revision = own(cache).board!.revision;
+    return cache.packets.filter(p => p.doc.actor !== cache.actor).map(({ doc, board }) => ({
+      device: `${board!.platform} · ${doc.actor.slice(0, 6)}`,
+      received: (board!.received[cache.actor] ?? 0) >= revision,
+    }));
+  }
+
+  get boardStatus(): string {
+    if (!this.stageOnly) return "";
+    if (this.error || !this.paired) return "看板同步需检查";
+    if (this.paused) return "看板同步已暂停";
+    if (this.pending) return "看板待写入";
+    if (!this.peerCount) return "看板 · 等待其他设备配对";
+    const count = this.receipts.filter(r => r.received).length;
+    return `看板 · ${count}/${this.peerCount} 台已接收`;
+  }
+
+  owns(path: string): boolean {
+    return !!this.cache && path === this.path(this.cache.channel, this.cache.actor);
+  }
+
+  private seed(initial: SharedState, channel: string, announce = false, scope: SyncScope = "all"): Cache {
     const actor = uniqueId();
-    const empty = emptyReplica(actor);
-    const doc = commitReplica(empty, [], project([]).state, initial);
-    const dirty = announce || doc !== empty;
-    return { actor, channel, dirty, paused: false, packets: [{ seq: dirty ? 1 : 0, doc }] };
+    const blank = emptyReplica(actor);
+    const doc = commitReplica(blank, [], empty, scope === "stages" ? stagesOf(initial) : initial);
+    const dirty = announce || doc !== blank;
+    const packet: Packet = { seq: dirty ? 1 : 0, doc };
+    if (scope === "stages") packet.board = { revision: 1, received: {}, platform: deviceType };
+    return { actor, channel, dirty, scope, paused: false, packets: [packet] };
+  }
+
+  private persist(cache: Cache): void {
+    this.app.saveLocalStorage(STORE, cache);
+    // Obsidian can silently drop a write at the local storage quota. Never
+    // acknowledge another device until the corresponding version is durable.
+    const stored: Cache | null = this.app.loadLocalStorage(STORE);
+    if (stored?.actor !== cache.actor || stored.channel !== cache.channel || stored.dirty !== cache.dirty ||
+        stored.paused !== cache.paused || stored.packets.length !== cache.packets.length ||
+        cache.packets.some((p, i) => stored.packets[i].seq !== p.seq || stored.packets[i].doc.actor !== p.doc.actor)) {
+      throw new Error("本机未能保存设备记录，请检查存储空间后重试。");
+    }
   }
 
   private install(cache: Cache, settings: SharedState, persist = true) {
     const merged = project(docs(cache), settings);
-    if (persist) this.app.saveLocalStorage(STORE, cache);
+    if (persist) this.persist(cache);
     this.cache = cache;
     this.conflicts = merged.conflicts;
-    Object.assign(settings, merged.state);
+    if (cache.scope === "stages") settings.stageOverrides = merged.state.stageOverrides;
+    else Object.assign(settings, merged.state);
   }
 
   async load(settings: SharedState): Promise<void> {
     if (!this.personal && !this.team) return;
     const saved: Cache | null = this.app.loadLocalStorage(STORE);
     if (saved && (this.personal ? saved.channel === "personal" : UUID.test(saved.channel))) {
+      if (saved.scope === "stages") {
+        for (const packet of saved.packets) validateBoard(packet);
+        const local = this.app.loadLocalStorage(PRIVATE_FIELDS);
+        if (local) Object.assign(settings, annotationsOf(local));
+      }
       this.install(saved, settings, false);
       if (this.team && this.canPair && this.code) {
         const pair = await pairing(this.code).catch(() => null);
-        if (pair?.channel === saved.channel) this.key = pair.key;
+        if (pair?.channel === saved.channel && pair.scope === (saved.scope ?? "all")) this.key = pair.key;
       }
     } else if (this.personal) {
       const cache = this.seed(settings, "personal");
@@ -133,33 +228,45 @@ export class DeviceSync {
 
   /** Creation is explicit. A joining device authenticates a peer before it
    * publishes anything, including its own pre-pairing local edits. */
-  async pair(settings: SharedState, supplied?: string): Promise<void> {
+  async pair(settings: SharedState, supplied?: string, requested: SyncScope = "stages"): Promise<void> {
     if (!this.canPair || this.key) throw new Error("此设备不支持新配对或已连接。");
     if (this.cache && supplied === undefined) throw new Error("请使用最初的配对码恢复此设备。");
-    const code = supplied === undefined ? `hub1.${uniqueId()}.${toBase64(crypto.getRandomValues(new Uint8Array(32)))}` : supplied.trim();
-    const { channel, key } = await pairing(code);
-    if (this.cache && this.cache.channel !== channel) throw new Error("请使用最初的配对码恢复此设备。");
-    let cache = this.cache ?? this.seed(settings, channel, true);
+    const code = supplied === undefined ? `${protocol(requested)}.${uniqueId()}.${toBase64(crypto.getRandomValues(new Uint8Array(32)))}` : supplied.trim();
+    const { channel, key, scope } = await pairing(code);
+    if (scope !== requested) throw new Error("配对码的同步范围不符，请核对后重新选择。");
+    if (this.cache && (this.cache.channel !== channel || (this.cache.scope ?? "all") !== scope)) throw new Error("请使用最初的配对码恢复此设备。");
+    let cache = this.cache ?? this.seed(settings, channel, true, scope);
     if (supplied !== undefined) {
       const packets = await this.scan(cache, key, true).catch(() => { throw new Error("配对码与同步文件不匹配。请核对配对码，等待 Obsidian Sync 完成后再试。"); });
       if (packets.length < 2) throw new Error("尚未收到桌面端的配对文件。请先完成 Obsidian Sync，再重试。");
       cache = { ...cache, packets };
     }
     this.app.secretStorage.setSecret(SECRET, code);
-    this.install(cache, settings);
+    if (this.code !== code) throw new Error("本机未能保存配对码，请检查设备安全存储。");
+    this.install(acknowledge(cache), settings);
     this.key = key;
     await this.refresh(settings, true);
   }
 
   setPaused(paused: boolean): void {
     const cache = { ...this.cache!, paused };
-    this.app.saveLocalStorage(STORE, cache);
+    this.persist(cache);
     this.cache = cache;
   }
 
   async commit(settings: SharedState, next: SharedState): Promise<void> {
     const cache = this.cache!;
-    const doc = commitReplica(own(cache).doc, docs(cache), settings, next);
+    if (this.stageOnly && settings.stageOverrides === next.stageOverrides) {
+      const local = annotationsOf(next);
+      this.app.saveLocalStorage(PRIVATE_FIELDS, local);
+      if (JSON.stringify(this.app.loadLocalStorage(PRIVATE_FIELDS)) !== JSON.stringify(local)) {
+        throw new Error("本机记录未保存，请检查本机存储空间。");
+      }
+      Object.assign(settings, local);
+      return;
+    }
+    const doc = commitReplica(own(cache).doc, docs(cache), this.stageOnly ? stagesOf(settings) : settings,
+      this.stageOnly ? stagesOf(next) : next);
     if (doc !== own(cache).doc) await this.push(doc, settings);
   }
 
@@ -170,7 +277,12 @@ export class DeviceSync {
 
   private async push(doc: Replica, settings: SharedState) {
     const cache = this.cache!;
-    const packets = cache.packets.map(p => p.doc.actor === cache.actor ? { seq: p.seq + 1, doc } : p);
+    const packets = cache.packets.map(p => {
+      if (p.doc.actor !== cache.actor) return p;
+      const updated: Packet = { seq: p.seq + 1, doc };
+      if (p.board) updated.board = { ...p.board, revision: p.board.revision + 1 };
+      return updated;
+    });
     this.install({ ...cache, packets, dirty: true }, settings);
     await this.flush();
   }
@@ -192,14 +304,14 @@ export class DeviceSync {
       if (!stat || stat.size > MAX_BYTES) throw new Error("设备文件大小异常");
       const stamp = `${stat.mtime}:${stat.size}`;
       if (!force && this.stamps.get(path) === stamp) continue;
-      const packet = await unpack(await fs.read(path), path, key);
+      const packet = await unpack(await fs.read(path), path, key, cache.scope);
       if (packet.doc.actor !== actor) throw new Error("设备标识不匹配");
       const index = next.findIndex(p => p.doc.actor === actor);
       if (index < 0) next.push(packet);
       else if (packet.seq > next[index].seq) {
         if (actor === cache.actor && cache.dirty) throw new Error("设备标识已在另一台设备使用");
         next[index] = packet;
-      } else if (packet.seq === next[index].seq && JSON.stringify(packet.doc) !== JSON.stringify(next[index].doc)) {
+      } else if (packet.seq === next[index].seq && JSON.stringify(packet) !== JSON.stringify(next[index])) {
         throw new Error("设备版本冲突");
       }
       stamps.set(path, stamp);
@@ -225,13 +337,13 @@ export class DeviceSync {
       const packets = await this.scan(cache, this.key, force);
       if (packets !== cache.packets) {
         const prev = this.conflicts.length;
-        this.install({ ...cache, packets }, settings);
+        this.install(acknowledge({ ...cache, packets }), settings);
         if (this.conflicts.length > prev) new Notice("有不同设备的同时修改。两个版本均已保留，请在 Hub 设置中选择。");
       }
       this.lastRead = Date.now();
       if (!cache.dirty) this.error = "";
       await this.flush();
-      return packets !== cache.packets;
+      return packets !== cache.packets && (!this.stageOnly || packets.some((p, i) => p.board!.revision !== cache.packets[i]?.board?.revision));
     } catch {
       this.stamps.clear();
       this.warn("未能合并设备文件，已保留本机记录。请检查同步文件或配对码并刷新。");
@@ -247,15 +359,16 @@ export class DeviceSync {
     const path = this.path(cache.channel, cache.actor);
     const packet = own(cache);
     try {
-      const raw = await pack(packet, path, this.key);
+      const raw = await pack(packet, path, this.key, cache.scope);
       if (new TextEncoder().encode(raw).length > MAX_BYTES) throw new Error("设备文件过大");
-      await ensureSyncDir(fs, this.dir);
+      if (this.personal) await ensureSyncDir(fs, this.dir);
+      else if (!await fs.exists(this.dir)) await vault.createFolder(this.dir);
       const existing = await fs.stat(path);
       if (existing) {
         if (existing.size > MAX_BYTES) throw new Error("设备文件大小异常");
-        const prev = await unpack(await fs.read(path), path, this.key);
+        const prev = await unpack(await fs.read(path), path, this.key, cache.scope);
         if (prev.doc.actor !== cache.actor || prev.seq > packet.seq ||
-            (prev.seq === packet.seq && JSON.stringify(prev.doc) !== JSON.stringify(packet.doc))) throw new Error("设备版本冲突");
+            (prev.seq === packet.seq && JSON.stringify(prev) !== JSON.stringify(packet))) throw new Error("设备版本冲突");
       }
       if (this.personal) await fs.write(path, raw);
       else if (existing) {
@@ -264,7 +377,7 @@ export class DeviceSync {
         await vault.modify(file, raw);
       } else await vault.create(path, raw);
       const saved = { ...cache, dirty: false };
-      this.app.saveLocalStorage(STORE, saved);
+      this.persist(saved);
       this.cache = saved;
       this.error = "";
     } catch {

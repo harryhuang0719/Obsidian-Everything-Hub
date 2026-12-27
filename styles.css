@@ -1215,7 +1215,7 @@
   min-height: 44px; touch-action: manipulation;
 }
 .cdh-hub-container.cdh-mobile button:is(.cdh-util-icon,.cdh-sheet-icon-btn,.cdh-task-check,.cdh-card-pin,.cdh-card-edit,
-  .cdh-card-add,.cdh-toast-close,.cdh-pan-btn,.cdh-collapse-btn,.cdh-icon-btn,.cdh-cta-btn,.cdh-agenda-shortcut),
+  .cdh-card-add,.cdh-toast-close,.cdh-pan-btn,.cdh-collapse-btn,.cdh-icon-btn,.cdh-cta-btn),
 .cdh-mobile-intake button.cdh-ifc-rm { min-width: 44px; padding-inline: 0; --cdh-icon-size: 18px; }
 .cdh-mobile .cdh-board-search { height: 44px; }
 .cdh-mobile .cdh-search-bar { gap: 5px; }
@@ -1249,6 +1249,8 @@
 .cdh-mobile button.cdh-brief-row + button.cdh-brief-row { border-top: 1px solid var(--cdh-hairline) !important; }
 .cdh-mobile .cdh-brief-row .cdh-fr-name { font-size: 14px; font-weight: 550; }
 .cdh-mobile .cdh-brief-row .cdh-muted-text { color: var(--cdh-accent); }
+.cdh-stage-digest button.cdh-recent-file + button.cdh-recent-file { border-top: 1px solid var(--cdh-hairline) !important; border-radius: 0; }
+.cdh-mobile .cdh-stage-digest button.cdh-recent-file .cdh-fr-name { font-size: 14px; }
 .cdh-mobile .cdh-day-section > .cdh-fb-head { margin-bottom: 2px; }
 .cdh-mobile :is(.cdh-cc-context, .cdh-cc-actions) { height: auto; }
 .cdh-mobile .cdh-cc-context:has(button) { margin-block: -6px; }
@@ -1333,12 +1335,18 @@
 .cdh-phone .cdh-status-pill { font-size: 11.5px; max-width: 100%; text-overflow: ellipsis; overflow: hidden; }
 .cdh-phone .cdh-header-actions { gap: 1px; }
 .cdh-phone .cdh-util-capsule { padding: 0; box-shadow: none; background: none; }
+.cdh-phone {
+  --cdh-left: max(0px, calc(env(safe-area-inset-left, 0px) - var(--cdh-host-left, 0px)));
+  --cdh-right: max(0px, calc(env(safe-area-inset-right, 0px) - var(--cdh-host-right, 0px)));
+  --cdh-bottom: max(4px, calc(env(safe-area-inset-bottom, 0px) - var(--cdh-host-bottom, 0px)));
+}
 .cdh-phone .cdh-nav {
-  flex: none; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); width: 100%; padding: 5px 8px max(5px, env(safe-area-inset-bottom, 0px));
+  flex: none; display: grid; grid-template-columns: repeat(6, minmax(0,1fr)); width: 100%; gap: 2px;
+  padding: 4px max(7px, var(--cdh-right)) var(--cdh-bottom) max(7px, var(--cdh-left));
   border-radius: 0; background: var(--cdh-card-bg); border-top: 1px solid var(--cdh-hairline); box-shadow: none;
 }
 .cdh-hub-container.cdh-phone .cdh-nav button.cdh-nav-btn {
-  border-radius: 12px; flex-direction: column; min-height: 51px; padding: 4px 2px; gap: 2px; font-size: 12px; --cdh-icon-size: 20px;
+  border-radius: 11px; flex-direction: column; min-height: 48px; min-width: 0; padding: 4px 2px; gap: 2px; font-size: 12px; --cdh-icon-size: 19px;
 }
 .cdh-hub-container.cdh-phone button.cdh-nav-btn .cdh-nav-icon { display: inline-flex; }
 .cdh-phone .cdh-nav .cdh-nav-btn:not(.is-active) { --btn-hover: var(--cdh-subtle-bg); }
@@ -1388,8 +1396,8 @@
 .cdh-phone .cdh-resume { display: flex; flex-wrap: nowrap; margin: 6px 0 10px; padding-block: 2px; }
 .cdh-phone .cdh-resume-list { order: 0; flex: 1 1 auto; }
 .cdh-phone .cdh-resume-label { display: none; }
-.cdh-phone .cdh-toast { bottom: max(72px, calc(62px + env(safe-area-inset-bottom, 0px))); gap: 4px; padding: 8px; }
-.cdh-phone .cdh-drawer { top: 7px; right: 0; bottom: var(--cdh-covered); width: 100%; border-radius: 19px 19px 0 0; padding-bottom: 28px; }
+.cdh-phone .cdh-toast { bottom: calc(62px + var(--cdh-bottom)); gap: 4px; padding: 8px; }
+.cdh-phone .cdh-drawer { top: 7px; right: 0; bottom: var(--cdh-covered); width: 100%; border-radius: 19px 19px 0 0; padding-bottom: max(14px, var(--cdh-bottom)); }
 @container hub (max-width: 370px) {
   .cdh-phone :is(.cdh-header,.cdh-body) { --cdh-edge: 10px; }
   .cdh-phone .cdh-brand-logo { display: none; }
@@ -1399,9 +1407,10 @@
   .cdh-phone .cdh-cc-time { font-size: 11px; }
   .cdh-phone .cdh-cc-actions .cdh-review-btn { max-width: 67px; }
 }
-@container hub (max-height: 460px) {
-  .cdh-hub-container.cdh-phone .cdh-nav button.cdh-nav-btn { flex-direction: row; min-height: 44px; }
-  .cdh-phone .cdh-nav { padding-block: 3px; }
+@container hub (min-width: 600px) {
+  .cdh-hub-container.cdh-phone .cdh-nav button.cdh-nav-btn { flex-direction: row; gap: 6px; min-height: 44px; font-size: 13.5px; }
+  .cdh-phone .cdh-nav { gap: 4px; }
+  .cdh-phone .cdh-cal-section .cdh-sec-head .cdh-sync-stamp { margin-top: 0; }
 }
 /* The Obsidian phone leaf may run underneath a floating native bar. Size
    the whole view above that bar, including sheets and their close controls. */
@@ -1411,19 +1420,25 @@
 }
 .cdh-mobile { --cdh-covered: 0px; }
 .cdh-phone .cdh-main { margin-bottom: var(--cdh-covered); }
-.cdh-phone .cdh-nav {
-  padding-inline: max(8px, env(safe-area-inset-left, 0px)) max(8px, env(safe-area-inset-right, 0px));
+/* When the OS controls are on the side there is no floating bottom bar.
+   The Obsidian leaf already excludes that side rail. Do not inset it twice. */
+body:is(.has-leading-rail,.has-trailing-rail) .workspace-leaf-content[data-type="cdh-deal-hub-view"] > .view-content.cdh-phone {
+  margin-block-end: 0;
+  --cdh-bottom: clamp(4px, env(safe-area-inset-bottom, 0px), 10px);
 }
-body:is(.is-floating-nav,.auto-full-screen,.has-native-bar) .cdh-phone .cdh-nav { padding-bottom: 5px; }
+body.has-trailing-rail .mod-beside-rail .cdh-phone { --cdh-right: 0px; }
+body.has-leading-rail .mod-beside-rail .cdh-phone { --cdh-left: 0px; }
+.cdh-phone .cdh-date-strip { grid-template-columns: repeat(15, minmax(48px, 1fr)); }
+.cdh-phone .cdh-body:not([data-tab="board"]) { padding-bottom: 10px; }
 .cdh-phone.is-typing > :is(.cdh-nav,.cdh-header) { display: none; }
 .cdh-phone.is-typing .cdh-body { padding-top: 5px; scroll-padding-bottom: 12px; }
 .cdh-phone.is-typing .cdh-body[data-tab="board"] :is(.cdh-cal-section,.cdh-toolbar-left) { display: none; }
 .cdh-phone.is-typing .cdh-drawer { top: 0; border-radius: 0; scroll-padding-top: 68px; }
 .cdh-phone .cdh-body { overscroll-behavior-y: contain; }
 .cdh-phone .cdh-header, .cdh-phone .cdh-body {
-  padding-inline: max(var(--cdh-edge), env(safe-area-inset-left, 0px)) max(var(--cdh-edge), env(safe-area-inset-right, 0px));
+  padding-inline: max(var(--cdh-edge), var(--cdh-left)) max(var(--cdh-edge), var(--cdh-right));
 }
-.cdh-phone .cdh-drawer { padding-inline: max(15px, env(safe-area-inset-left, 0px)) max(15px, env(safe-area-inset-right, 0px)); }
+.cdh-phone .cdh-drawer { padding-inline: max(15px, var(--cdh-left)) max(15px, var(--cdh-right)); }
 .cdh-phone .cdh-drawer-head { margin-inline: -15px; padding-inline: 15px; }
 .cdh-phone .cdh-drawer-head-btns { gap: 4px; }
 .cdh-phone :is(.cdh-library-controls,.cdh-results-meta,.cdh-focus-row,.cdh-task-meta,.cdh-action-row) { min-width: 0; }
@@ -1542,23 +1557,61 @@ body:is(.is-floating-nav,.auto-full-screen,.has-native-bar) .cdh-phone .cdh-nav 
   .cdh-phone .cdh-drawer .cdh-drawer-aliases { display: none; }
   .cdh-phone .cdh-action-editor { gap: 5px; padding-block: 6px; }
 }
+@container hub (min-width: 700px) {
+  .cdh-phone .cdh-today-layout { grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px; }
+  .cdh-phone .cdh-today-layout:has(.cdh-phone-feed:only-child:not([open])) { grid-template-columns: minmax(0,1fr); }
+  .cdh-phone .cdh-day-column { padding-inline: 16px; }
+  .cdh-phone .cdh-day-section { padding-block: 9px 12px; }
+  .cdh-phone .cdh-daily-row { gap: 8px; padding-block: 6px; }
+  .cdh-phone .cdh-daily-row .cdh-fr-name { font-size: 14px; }
+  .cdh-phone .cdh-resume { margin-block: 5px 10px; padding-block: 0; }
+  .cdh-phone .cdh-cal-section .cdh-sec-title { font-size: 16px; }
+  .cdh-phone .cdh-cal-section .cdh-sec-head .cdh-kh-left { gap: 12px; }
+}
+@container hub (min-width: 820px) {
+  .cdh-phone .cdh-cal-rail-track { --pivot: 72px; --meeting: calc((100% - var(--pivot) - 40px) / 4); margin-top: 4px; }
+  .cdh-phone .cdh-cal-card { padding: 8px 10px; gap: 1px; }
+  .cdh-phone .cdh-cal-card .cdh-cc-top { justify-content: space-between; }
+}
+@container hub (max-width: 599px) {
+  .cdh-phone .cdh-sec-head > .cdh-kh-left { flex-direction: column; align-items: flex-start; gap: 3px; }
+  .cdh-phone .cdh-sec-head .cdh-sync-stamp { margin-top: 0; font-size: 11.5px; }
+  .cdh-phone .cdh-sync-stamp.is-stale { line-height: 1.3; }
+}
 @container hub (min-width: 621px) and (max-height: 470px) {
-  .cdh-phone .cdh-cal-rail-track { --meeting: calc((100% - var(--pivot) - 40px) / 4); }
   .cdh-phone .cdh-cc-actions { flex-wrap: wrap; }
   .cdh-phone .cdh-brand { display: none; }
   .cdh-hub-container.cdh-phone .cdh-header {
-    position: absolute; z-index: 1; right: max(8px, env(safe-area-inset-right, 0px)); top: 3px; padding: 0;
+    position: absolute; z-index: 1; right: max(7px, var(--cdh-right)); bottom: var(--cdh-bottom); padding: 0;
     grid-template-columns: auto; gap: 0;
   }
-  .cdh-hub-container.cdh-phone .cdh-nav {
-    order: -1; padding-block: 3px; padding-right: calc(151px + env(safe-area-inset-right, 0px));
-    border-top: 0; border-bottom: 1px solid var(--cdh-hairline);
-  }
-  .cdh-hub-container.cdh-phone .cdh-nav button.cdh-nav-btn { flex-direction: row; min-height: 44px; }
-  .cdh-phone .cdh-drawer { padding-inline: max(18px, env(safe-area-inset-left, 0px)) max(18px, env(safe-area-inset-right, 0px)); }
+  .cdh-hub-container.cdh-phone .cdh-nav { padding-right: calc(102px + var(--cdh-right)); }
   .cdh-phone .cdh-drawer .cdh-stage-stepper { display: flex; }
-  .cdh-phone .cdh-body[data-tab="board"] .cdh-board-stage-wrap { padding-bottom: 16px; }
 }
+
+/* The dedicated grip never claims normal swipes over the rest of the card. */
+.cdh-hub-container.cdh-mobile .cdh-deal-card button.cdh-touch-move {
+  width: 44px; padding: 0; margin-left: -8px; touch-action: none; -webkit-touch-callout: none;
+  -webkit-user-select: none; user-select: none; cursor: grab; --cdh-icon-size: 19px; --btn-ink: var(--cdh-ink-3);
+}
+.cdh-hub-container .cdh-drop-tray {
+  position: absolute; z-index: 5; inset: auto 0 0; padding: 10px max(9px, var(--cdh-right, 0px)) max(7px, var(--cdh-bottom, 0px)) max(9px, var(--cdh-left, 0px));
+  border-top: 1px solid var(--cdh-hairline-strong); background: var(--cdh-card-bg); box-shadow: 0 -6px 24px rgb(var(--cdh-shade) / 12%);
+  -webkit-user-select: none; user-select: none;
+}
+.cdh-drop-name { font-weight: 600; color: var(--cdh-ink-1); text-align: center; margin-bottom: 8px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.cdh-drop-choices { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); gap: 4px; }
+.cdh-drop-target { display: grid; place-items: center; min-height: 52px; font-size: 13px; border-radius: 10px; color: var(--cdh-ink-1); background: var(--cdh-subtle-bg); }
+.cdh-drop-target.is-origin { background: transparent; color: var(--cdh-ink-3); }
+.cdh-drop-target.is-touch-over, .cdh-hub-container.cdh-phone button.cdh-pick-stage.is-touch-over {
+  --btn-bg: var(--cdh-action); --btn-ink: var(--cdh-on-accent); background: var(--cdh-action); color: var(--cdh-on-accent); font-weight: 650;
+}
+.cdh-kanban-col.is-touch-over { background: var(--cdh-tint); box-shadow: inset 0 0 0 2px var(--cdh-action); }
+.cdh-transfer-note { color: var(--cdh-ink-2); font-size: 12px; }
+.cdh-receipts { padding: 8px 0; }
+.cdh-receipt { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; }
+.cdh-receipt .is-received { color: var(--text-success); }
+.cdh-receipts p { margin: 6px 0; font-size: var(--font-ui-small); color: var(--text-muted); }
 .cdh-brand[role="button"] { cursor: pointer; border-radius: var(--r-card); width: fit-content; max-width: 100%; }
 .cdh-brand[role="button"]:hover .cdh-brand-title { color: var(--cdh-accent); }
 .cdh-mobile .cdh-brand[role="button"] { min-height: 44px; min-width: 0; }

@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
+      "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -363,6 +363,53 @@ test("a two-stop breadcrumb preserves Forward and skips files removed in the mea
   assert.equal(trail.peek(1, 2).label, "note");
   assert.equal(trail.step(1, { label: "supply" }).label, "customer");
   assert.equal(trail.step(1, { label: "customer" }).label, "note");
+});
+
+test("only cache-confirmed headings inside the displayed body are styled, without consuming adjacent links", () => {
+  const { previewHeadings } = load(component, ios);
+  const raw = "---\r\n# 仅属性\r\n---\r\n# 概览\r\n## 交付 [[计划|节点]] ###\r\n```sh\n# 代码\n```\n重复\n---\n## 重复\n### 已经更改\n";
+  const at = (heading, level, start) => ({ heading, level, position: { start: { offset: raw.indexOf(start) } } });
+  const cached = [at("仅属性", 1, "# 仅属性"), at("概览", 1, "# 概览"), at("交付 [[计划|节点]]", 2, "## 交付"),
+    at("重复", 2, "重复\n---"), at("重复", 2, "## 重复"), at("旧标题", 3, "### 已经更改")];
+  const from = raw.indexOf("# 概览");
+  const chapters = [...previewHeadings(raw, cached, from)];
+  assert.deepEqual(chapters.map(h => [h.level, raw.slice(h.content, h.stop)]),
+    [[1, "概览"], [2, "交付 [[计划|节点]]"], [2, "重复"], [2, "重复"]]);
+  assert.notEqual(chapters[2].from, chapters[3].from);
+  assert.deepEqual([...previewHeadings(raw, cached, from, raw.indexOf("[[计划"))], chapters.slice(0, 1));
+  assert.deepEqual([...previewHeadings(raw, undefined)], []);
+});
+
+test("a shared section must be unique on both sides, independently of order and heading level", () => {
+  const { pairedSections } = load(component, win);
+  const left = ["交付节奏", "财务", "交付节奏", "验收", "产能", "Cafe\u0301", ""], right = ["产能", "交付节奏", "产能", "验收", " 营收 ", "Café", ""];
+  assert.deepEqual([...pairedSections(left, right)], [[3, 3], [5, 5]]);
+  assert.deepEqual([...pairedSections(["甲", "乙"], ["丙", "乙", "甲"])], [[0, 2], [1, 1]]);
+  assert.deepEqual([...pairedSections(left, [])], []);
+});
+
+test("in-note find preserves UTF-16 positions for aliases, mixed case, punctuation and literal patterns", () => {
+  const { TextMatches } = load(component, mac);
+  const text = "İ\u{20000}验收[Q4]+ · 验收[q4]+，有(.*)吗？\\a";
+  const hits = new TextMatches(text, "验收[q4]+");
+  assert.equal(hits.count, 2);
+  assert.equal(hits.offset(0), text.indexOf("验收"));
+  assert.equal(hits.offset(1), text.lastIndexOf("验收"));
+  assert.equal(new TextMatches(text, "(.*)").offset(0), text.indexOf("(.*)"));
+  assert.equal(new TextMatches(text, "\\a").count, 1);
+  assert.equal(new TextMatches(text, "").count, 0);
+  assert.equal(new TextMatches(text, "其他").offset(0), -1);
+});
+
+test("repeated terms remain fully navigable past a highlight window in either direction", () => {
+  const { TextMatches } = load(component, ios);
+  const text = "验收+".repeat(30000);
+  const hits = new TextMatches(text, "验收");
+  assert.equal(hits.count, 30000);
+  for (const i of [0, 127, 128, 129, 256, 29999, 15301, 1]) assert.equal(hits.offset(i), i * 3);
+  assert.equal(hits.offset(30000), -1);
+  assert.equal(hits.offset(-1), -1);
+  assert.equal(new TextMatches("aaa", "aa").count, 1);
 });
 
 test("preview link ranges use the source directory and cache, preserving aliases and heading or block destinations", () => {

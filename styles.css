@@ -2151,13 +2151,22 @@ body:not(.is-mobile) .modal.cdh-preview-modal { width: min(820px, 90vw); }
 .cdh-preview-modal.is-comparing .cdh-reader-grid {
   grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 12px;
 }
-.cdh-preview-modal.is-comparing > .modal-close-button { display: none; }
-.cdh-preview-modal.is-comparing .modal-title { display: block; width: 100%; max-width: none; }
-body:not(.is-mobile) .cdh-preview-modal.is-comparing .modal-header { height: auto; margin: -4px 0 12px; }
-.cdh-preview-modal .cdh-compare-title { display: flex; align-items: center; gap: 4px; text-align: start; }
-.cdh-compare-title > span { font-size: 16px; font-weight: 650; margin-right: auto; }
-.cdh-compare-title button.cdh-ghost-btn { min-height: 32px; font-size: 13px; }
-.cdh-compare-title button.cdh-compare-swap { --btn-bg: var(--cdh-tint); }
+.cdh-preview-modal.is-reading-note > .modal-close-button { display: none; }
+.cdh-preview-modal.is-reading-note .modal-header {
+  display: flex; align-items: center; gap: 8px; height: auto; flex: none; margin: -4px 0 10px;
+}
+.cdh-preview-modal.is-reading-note .modal-title {
+  display: block; text-align: start; margin: 0; min-width: 0; max-width: none; flex: 1; font-weight: 650;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cdh-reader-commands { display: flex; align-items: center; gap: 4px; flex: none; }
+.cdh-reader-commands button.cdh-ghost-btn { min-height: 32px; padding-inline: 9px; font-size: 13px; }
+.cdh-preview-modal .cdh-reader-commands .svg-icon { width: 16px; height: 16px; }
+.cdh-preview-modal .cdh-reader-commands button[aria-expanded="true"] {
+  --btn-bg: var(--cdh-action); --btn-hover: var(--cdh-action-hover); --btn-ink: var(--cdh-on-accent);
+}
+.cdh-reader-commands button.cdh-compare-swap { --btn-bg: var(--cdh-tint); }
+.cdh-preview-modal.is-choosing-note .cdh-reader-commands { display: none; }
 .cdh-preview-modal .cdh-reader .cdh-preview-bar button.cdh-reader-title {
   flex: 1 1 0; justify-content: start; min-width: 0; padding-inline: 5px; font-weight: 650; font-size: 14px;
   --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint);
@@ -2175,14 +2184,18 @@ body:not(.is-phone):not(.is-native-sheet) .modal.cdh-preview-modal.is-comparing:
 }
 .cdh-preview-modal.is-comparing .cdh-file-preview { max-height: none; }
 .is-mobile .cdh-preview-modal .cdh-file-preview:has(.cdh-reader-grid) { max-height: none; padding-block: 5px max(8px, var(--safe-area-inset-bottom)); }
-.is-mobile .cdh-preview-modal .cdh-compare-title { gap: 4px; }
-.is-mobile .cdh-preview-modal .cdh-compare-title button { min-width: 44px; min-height: 44px; padding-inline: 7px; }
-.is-phone .cdh-preview-modal.is-comparing .modal-header { padding: 12px 16px 4px; min-height: 60px; }
-.is-phone .cdh-preview-modal.is-comparing .modal-title { padding: 0; }
+.is-mobile .cdh-preview-modal .cdh-reader-commands button.cdh-ghost-btn { min-width: 44px; min-height: 44px; padding-inline: 7px; }
+.is-phone .cdh-preview-modal.is-reading-note .modal-header { padding: 12px 16px 4px; min-height: 60px; margin: 0; }
+.is-phone .cdh-preview-modal.is-reading-note .modal-title { padding: 0; }
+@media (max-width: 530px) {
+  .cdh-preview-modal .cdh-reader-commands { gap: 1px; }
+  .cdh-preview-modal .cdh-reader-commands :is(.cdh-open-find,.cdh-open-outline) .svg-icon,
+  .cdh-preview-modal .cdh-reader-commands .cdh-compare-swap span { display: none; }
+}
 @media (max-width: 355px) {
   .is-phone .cdh-preview-modal .cdh-file-preview:has(.cdh-reader-grid) { padding-inline: 8px; }
 }
-body.is-mobile:not(.is-phone) .cdh-preview-modal.is-comparing .modal-header { min-height: 44px; margin-right: 0; }
+body.is-mobile:not(.is-phone) .cdh-preview-modal.is-reading-note .modal-header { min-height: 44px; margin-right: 0; }
 @container reading (min-width: 630px) {
   .cdh-preview-modal.is-comparing .cdh-reader-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); gap: 16px; }
 }
@@ -2201,10 +2214,103 @@ body.is-mobile:not(.is-phone) .cdh-preview-modal.is-comparing .modal-header { mi
 }
 @media (max-height: 440px) {
   .is-mobile .cdh-reader .cdh-preview-status.is-instruction { display: none; }
-  .is-phone .cdh-preview-modal.is-comparing .modal-header { min-height: 44px; padding-block: 0; }
+  .is-phone .cdh-preview-modal.is-reading-note .modal-header { min-height: 44px; padding-block: 0; }
   .is-mobile .cdh-preview-modal.cdh-tight-edit .cdh-compare-option { min-height: 44px; padding-block: 5px; }
   .is-mobile .cdh-preview-modal.cdh-tight-edit .cdh-compare-hint:has(+ .cdh-compare-results:not(:empty)) { display: none; }
   .cdh-preview-modal .cdh-reader { gap: 4px; }
+}
+
+/* Formatted only at confirmed Obsidian headings. Other Markdown stays inert. */
+:is(.cdh-preview-markdown,.cdh-desk-body) .cdh-note-heading-line {
+  color: var(--cdh-ink-1); font-size: 1.02em; font-weight: 650; line-height: 1.5;
+  overflow-wrap: anywhere; text-wrap: balance;
+}
+.cdh-preview-markdown .cdh-note-heading-line[aria-level="1"] { font-size: 1.27em; font-weight: 700; }
+.cdh-preview-markdown .cdh-note-heading-line[aria-level="2"] { font-size: 1.12em; }
+.cdh-preview-markdown .cdh-note-heading-line.is-section-target { background: var(--cdh-tint); border-radius: 3px; }
+
+/* Keep the document underneath a short desktop directory. A phone uses the
+   complete space for two independently scrollable, tightly stacked lists. */
+.cdh-preview-modal.is-reading-outline .cdh-file-preview { min-height: min(52dvh, 410px); }
+.cdh-read-outline { display: none; }
+.cdh-preview-modal.is-reading-outline .cdh-read-outline {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); gap: 14px;
+  flex: none; min-height: 0; max-height: min(36dvh, 320px); border-bottom: 1px solid var(--cdh-hairline);
+}
+.cdh-outline-column { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.is-mobile .cdh-file-preview .cdh-read-outline button[class*="cdh-"] { min-height: 44px; }
+@container reading (max-width: 629px) {
+  .cdh-preview-modal.is-reading-outline .cdh-reader-grid { display: none; }
+  .cdh-preview-modal.is-reading-outline .cdh-read-outline {
+    grid-auto-rows: minmax(0, auto); align-content: start; max-height: none; flex: 1 1 auto;
+    border-bottom: 0; gap: 20px;
+  }
+}
+@media (max-height: 500px) {
+  .cdh-preview-modal.is-reading-outline .cdh-reader-grid { display: none; }
+  .cdh-preview-modal.is-reading-outline .cdh-read-outline { max-height: none; flex: 1 1 auto; border-bottom: 0; }
+}
+.cdh-outline-head, .cdh-outline-item { display: flex; align-items: center; gap: 6px; }
+.cdh-outline-head { min-width: 0; padding: 0 6px 5px; border-bottom: 1px solid var(--cdh-hairline); }
+.cdh-outline-head strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; }
+.cdh-outline-empty { padding: 14px 6px; color: var(--cdh-ink-2); }
+.cdh-outline-list { overflow: auto; min-height: 0; overscroll-behavior: contain; padding-block: 4px; }
+.cdh-read-outline .cdh-outline-item button.cdh-outline-jump {
+  min-width: 0; min-height: 36px; flex: 1; gap: 10px; justify-content: flex-start; padding: 6px; font-size: 14px;
+  white-space: normal; overflow-wrap: anywhere; text-align: start; --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint);
+}
+.cdh-outline-item button.cdh-outline-jump[aria-current] { --btn-bg: var(--cdh-tint); --btn-ink: var(--cdh-accent); }
+.cdh-outline-item :is(button.cdh-outline-jump,button.cdh-outline-pair):focus-visible { outline-offset: -2px; }
+.cdh-outline-item .cdh-section-number { min-width: 2em; flex: none; text-align: end; font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 450; color: var(--cdh-ink-3); }
+.cdh-outline-jump[data-level="1"] span:last-child { font-weight: 680; }
+.cdh-outline-jump[data-level="2"] span:last-child { padding-left: 10px; }
+.cdh-outline-jump:not([data-level="1"],[data-level="2"]) span:last-child { padding-left: 20px; font-weight: 450; }
+.cdh-read-outline .cdh-outline-item button.cdh-outline-pair { padding: 4px 8px; min-height: 34px; font-size: 12px; }
+@container reading (min-width: 630px) {
+  .cdh-preview-modal.is-reading-outline .cdh-read-outline:has(.cdh-outline-column + .cdh-outline-column) { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+}
+
+/* Find uses DOM ranges: no wrappers around links, headings or the user's selection. */
+.cdh-read-find { display: flex; align-items: center; gap: 6px; min-width: 0; padding-block: 3px; flex: none; }
+.cdh-read-find input.cdh-read-query { min-width: 0; flex: 1 1 auto; min-height: 36px; }
+.cdh-read-find .cdh-read-tally { color: var(--cdh-ink-2); font-size: 13px; flex: none; text-align: center; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cdh-read-find button.cdh-ghost-btn { width: 34px; min-height: 34px; padding: 0; }
+.cdh-read-find button.cdh-read-count { flex: 0 1 176px; min-width: 0; text-align: start; padding: 4px 10px; min-height: 34px; }
+.cdh-read-find button.cdh-read-count.is-hit { --btn-bg: var(--cdh-tint); --btn-ink: var(--cdh-accent); }
+.cdh-read-count span:first-child { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cdh-read-count span:last-child { flex: none; font-weight: 650; }
+.is-reading-find .cdh-reader .cdh-preview-status.is-instruction { display: none; }
+.is-reading-find .cdh-note-heading-line.is-section-target { background: transparent; }
+.is-reading-find .cdh-reader .cdh-preview-body { position: relative; }
+.cdh-preview-markdown::highlight(cdh-read-found), .cdh-preview-markdown *::highlight(cdh-read-found) {
+  color: var(--cdh-ink-1); background-color: color-mix(in srgb, var(--cdh-action) 31%, var(--cdh-canvas-bg));
+}
+.cdh-preview-markdown::highlight(cdh-read-current), .cdh-preview-markdown *::highlight(cdh-read-current) {
+  background-color: var(--cdh-action); color: var(--cdh-on-accent); text-decoration: underline;
+}
+.cdh-read-hit-box { pointer-events: none; position: absolute; background: color-mix(in srgb, var(--cdh-action) 42%, transparent); border-radius: 2px; }
+@container reading (max-width: 685px) {
+  .cdh-file-preview .cdh-read-find button.cdh-read-count { display: none; }
+  .cdh-read-find { gap: 2px; }
+  .cdh-read-find .cdh-read-tally { max-width: 68px; margin-inline-start: 6px; font-size: 12px; }
+}
+.is-mobile .cdh-read-find input.cdh-text-input { min-height: 44px; font-size: 16px; padding-inline: 8px; }
+.is-mobile .cdh-file-preview .cdh-read-find button.cdh-ghost-btn { min-width: 44px; min-height: 44px; }
+.is-mobile .cdh-file-preview .cdh-read-find button.cdh-read-done { font-size: 14px; }
+.modal.cdh-edit-dialog.is-reading-find .cdh-reader-grid { flex: 1 1 auto; }
+.modal.cdh-edit-dialog.is-reading-find.is-typing :is(.cdh-preview-bar,.cdh-preview-status.is-instruction) { display: none; }
+body.is-mobile:not(.is-native-sheet) .modal.cdh-edit-dialog.is-reading-find.is-typing .modal-header { display: none; }
+.modal.cdh-edit-dialog.is-reading-find.is-typing .cdh-read-find { padding-block: 0; }
+.is-phone .modal.cdh-edit-dialog.is-reading-find.is-typing .cdh-read-find { padding-inline: 10px 6px; }
+.is-phone .modal.cdh-edit-dialog.is-reading-find.is-typing .cdh-file-preview { padding-top: 11px; }
+.modal.cdh-edit-dialog.is-reading-find.is-typing .cdh-file-preview { gap: 5px; }
+.modal.cdh-edit-dialog.is-reading-find.cdh-side-edit > .cdh-edit-bar { top: 0; }
+@media (max-height: 440px) {
+  .cdh-preview-modal.is-reading-find .cdh-file-preview { padding-block: 3px; }
+  .cdh-preview-modal.is-reading-find .cdh-reader-grid { gap: 6px; }
+  .cdh-preview-modal.is-comparing.is-reading-find.cdh-side-edit .cdh-reader-grid {
+    grid-template-columns: repeat(2,minmax(0,1fr)); grid-template-rows: minmax(0,1fr);
+  }
 }
 
 /* Pick from metadata without opening an editor or loading search bodies. */
@@ -2225,7 +2331,6 @@ body.is-mobile:not(.is-phone) .cdh-preview-modal.is-comparing .modal-header { mi
 .cdh-compare-option .cdh-option-reason { color: var(--cdh-accent); font-size: 12px; }
 .cdh-compare-option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .is-mobile .cdh-compare-search input.cdh-text-input { min-height: 44px; font-size: 16px; }
-.cdh-preview-modal.is-choosing-note .cdh-compare-title button { display: none; }
 .modal.cdh-edit-dialog.cdh-preview-modal .cdh-compare-picker { flex: 1 1 auto; }
 .is-mobile .cdh-edit-dialog.is-typing .cdh-compare-hint { font-size: 12px; }
 .is-mobile .cdh-edit-dialog.is-typing .cdh-compare-picker { gap: 4px; }

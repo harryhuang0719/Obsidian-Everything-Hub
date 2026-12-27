@@ -6,6 +6,7 @@ import { linkedFile, paintPreview, previewAnchor } from "./previewLinks";
 import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
 import { watchMobileEditing } from "./mobileEditing";
 import { comparisonChoices, currentFile, textLimit } from "./reading";
+import { iconButton, showContents, showFind } from "./readerTools";
 
 const maxImagePixels = mobile ? 13_000_000 : 26_000_000;
 const maxCanvasPixels = mobile ? 2_000_000 : 4_000_000;
@@ -83,13 +84,6 @@ interface PreviewPlace extends ScrollPlace {
   file: WeakRef<TFile>;
 }
 
-function iconButton(host: HTMLElement, cls: string, label: string, icon: string, action: () => void): HTMLButtonElement {
-  const button = host.createEl("button", { cls, attr: { "aria-label": label, title: label } });
-  setIcon(button, icon);
-  button.addEventListener("click", action);
-  return button;
-}
-
 /** One live document per column. Changing the layout never re-reads a file
  * or shares the other column's history, selection or pending read. */
 class Reader {
@@ -98,7 +92,9 @@ class Reader {
   private bar: HTMLElement;
   private status: HTMLElement;
   private pending?: { anchor?: HTMLElement; at?: ScrollPlace };
-  private body?: HTMLElement;
+  body?: HTMLElement;
+  loading = false;
+  get article(): HTMLElement | null | undefined { return this.body?.querySelector<HTMLElement>(".cdh-preview-markdown"); }
   private path = "";
   private modified = 0;
 
@@ -126,7 +122,7 @@ class Reader {
       properties: !!body.querySelector(".cdh-reader-fields[open]") };
   }
 
-  private here(): PreviewPlace {
+  here(): PreviewPlace {
     return { path: this.path, label: this.file.basename, file: new WeakRef(this.file),
       ...(this.position() ?? { top: 0, width: 0, height: 0 }) };
   }
@@ -143,17 +139,43 @@ class Reader {
 
   focus(): void { (this.body ?? this.bar.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true }); }
 
+  remember(place: PreviewPlace): void {
+    if (this.body && Math.abs(this.body.scrollTop - place.top) > 1) this.trail.push(place);
+  }
+
+  jump(heading?: HTMLElement): void {
+    if (!this.body) return;
+    const last = this.here();
+    this.body.querySelector(".is-section-target")?.classList.remove("is-section-target");
+    if (heading) {
+      heading.classList.add("is-section-target");
+      this.body.scrollTop += heading.getBoundingClientRect().top - this.body.getBoundingClientRect().top - 10;
+    } else this.body.scrollTop = 0;
+    this.remember(last);
+  }
+
   travel(direction: Direction): void {
-    if (!this.el.isConnected || !this.trail.peek(direction)) return;
+    if (!this.el.isConnected) return;
+    this.host.endTool();
+    if (!this.trail.peek(direction)) return;
     const entry = this.trail.step(direction, this.here(), item => {
       const file = item.file.deref();
       return !!file && this.host.app.vault.getFileByPath(item.path) === file;
     });
     if (!entry) { new Notice("先前的笔记已移动或删除，请重新选择。"); return; }
-    this.display(entry.file.deref()!, "", entry);
+    const file = entry.file.deref()!;
+    if (file === this.file && this.live() && file.stat.mtime === this.modified && this.body?.querySelector(".cdh-preview-markdown")) {
+      // Section jumps and search history are positions in this same live text.
+      const fields = this.body.querySelector<HTMLDetailsElement>(".cdh-reader-fields");
+      if (fields) fields.open = !!entry.properties;
+      this.body.querySelector(".is-section-target")?.classList.remove("is-section-target");
+      this.restore(entry);
+      this.focus();
+    } else this.display(file, "", entry);
   }
 
   follow(file: TFile, subpath = ""): void {
+    this.host.endTool();
     this.trail.push(this.here());
     this.display(file, subpath);
   }
@@ -202,9 +224,13 @@ class Reader {
     this.body = undefined;
     this.pending = undefined;
     this.toolbar();
+    this.loading = true;
+    host.updateTools();
     status.removeClass("is-instruction");
     if (!file.stat.size || file.stat.size > textLimit) {
       status.setText(!file.stat.size ? "文件为空或尚未下载，请检查本机同步状态。" : `笔记超过预览上限（${formatFileSize(textLimit)}），请打开原件。`);
+      this.loading = false;
+      host.updateTools();
       return;
     }
     status.setText("正在读取本机文件…");
@@ -236,11 +262,17 @@ class Reader {
         status.setText(pre.querySelector(".cdh-preview-link") ? (mobile ? "点内链继续阅读，点「对照」同时看两篇。" :
           "点击内链继续阅读，Shift + 点击在另一栏打开。") : "纯文本预览，不加载嵌入内容。");
       }
+      if (anchor?.classList.contains("cdh-note-heading-line")) anchor.classList.add("is-section-target");
       this.pending = { anchor, at };
       this.restore();
       if (!host.picking && host.active === this && (this.trail.peek(-1) || this.trail.peek(1))) this.focus();
     }, () => {
       if (this.body === body && body.isConnected) status.setText("无法读取这篇笔记，请确认已同步，或打开原件。");
+    }).finally(() => {
+      if (this.body === body) {
+        this.loading = false;
+        host.updateTools();
+      }
     });
   }
 }
@@ -255,6 +287,8 @@ class FilePreview extends Modal {
   private panes: Reader[] = [];
   private picker?: HTMLElement;
   private stopEditing?: () => void;
+  private commands?: HTMLElement;
+  private tool?: { kind: "find" | "outline"; close: (cancel: boolean) => void };
   active?: Reader;
 
   constructor(readonly plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void,
@@ -270,11 +304,125 @@ class FilePreview extends Modal {
     const file = this.app.vault.getFileByPath(this.path);
     if (file?.extension.toLowerCase() !== "md") { this.media(file); return; }
     historyKeys(root, direction => { if (!this.picking) this.active?.travel(direction); });
+    this.modalEl.addClass("is-reading-note");
+    this.commands = this.titleEl.parentElement!.createDiv({ cls: "cdh-intake-modal cdh-reader-commands" });
+    this.controls();
+    root.ownerDocument.defaultView!.addEventListener("keydown", this.shortcut, true);
     this.deck = root.createDiv({ cls: "cdh-reader-grid" });
     const reader = this.add(file, this.options.subpath);
     const other = this.options.compare;
     if (other === true) this.pick();
     else if (other) this.beside(reader, other, this.options.compareSubpath);
+  }
+
+  private controls(): void {
+    const head = this.commands!;
+    head.empty();
+    head.classList.toggle("cdh-compare-title", this.split);
+    const outline = iconButton(head, "cdh-ghost-btn cdh-open-outline", "章节目录", "list-tree", () => this.openTool("outline"));
+    outline.createSpan({ text: "目录" });
+    const find = iconButton(head, "cdh-ghost-btn cdh-open-find", "查找正文 · Ctrl / ⌘ + F", "search", () => this.openTool("find"));
+    find.createSpan({ text: "查找" });
+    this.updateTools();
+    if (!this.split) return;
+    const swap = iconButton(head, "cdh-ghost-btn cdh-compare-swap", "交换两栏", "arrow-right-left", () => {
+      if (!this.split || this.picking) return;
+      this.endTool();
+      // Moving a mounted scrollport resets its offset in Chromium and WebKit.
+      this.panes.reverse();
+      const first = this.panes[0], at = first.position();
+      this.deck.prepend(first.el);
+      first.restore(at);
+    });
+    swap.createSpan({ text: "交换" });
+    head.createEl("button", { cls: "cdh-ghost-btn cdh-preview-close", text: "关闭" }).addEventListener("click", () => this.close());
+  }
+
+  updateTools(): void {
+    if (!this.commands || this.closed) return;
+    const ready = !this.panes.some(p => p.loading) && this.panes.some(p => p.article);
+    for (const name of ["outline", "find"]) {
+      const button = this.commands.querySelector<HTMLButtonElement>(`.cdh-open-${name}`)!;
+      button.disabled = !ready;
+      button.setAttribute("aria-expanded", String(this.tool?.kind === name));
+    }
+  }
+
+  private shortcut = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || this.picking || this.closed) return;
+    const find = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f";
+    if (!find && !(this.tool && e.key === "Escape")) return;
+    const doc = this.modalEl.ownerDocument;
+    const dialogs = doc.querySelectorAll(".modal");
+    if (dialogs.item(dialogs.length - 1) !== this.modalEl || doc.querySelector(".menu")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!find) this.endTool(true, true);
+    else if (this.tool?.kind === "find") {
+      const input = this.contentEl.querySelector<HTMLInputElement>(".cdh-read-query")!;
+      input.focus(); input.select();
+    } else this.openTool("find");
+  };
+
+  private openTool(kind: "outline" | "find"): void {
+    if (this.picking || this.panes.some(pane => pane.loading)) return;
+    if (this.tool?.kind === kind) { this.endTool(false, true); return; }
+    this.endTool();
+    const panes = this.panes.filter(pane => pane.article);
+    if (!panes.length) return;
+    const bodies = panes.map(pane => pane.body!);
+    const original = this.active;
+    const positions = panes.map(pane => pane.here());
+    const panel = this.contentEl.createDiv({ cls: `cdh-read-${kind}` });
+    let release: ((keep: boolean) => void) | undefined;
+    const finish = (cancel: boolean) => {
+      this.stopEditing?.();
+      this.stopEditing = undefined;
+      panel.remove();
+      this.modalEl.removeClass("is-reading-outline", "is-reading-find");
+      release?.(!this.closed && !cancel);
+      if (this.closed) return;
+      if (cancel) this.active = original;
+      panes.forEach((pane, i) => {
+        if (cancel || kind === "outline") pane.restore(positions[i]);
+        else pane.remember(positions[i]);
+      });
+    };
+    this.tool = { kind, close: finish };
+    this.updateTools();
+    if (kind === "outline") {
+      showContents(panel, bodies, targets => {
+        this.endTool();
+        for (const { column, heading } of targets) panes[column].jump(heading);
+        this.active = panes[targets[0].column];
+        this.active.focus();
+      });
+      this.contentEl.prepend(panel);
+      this.modalEl.addClass("is-reading-outline");
+      const lists = panel.querySelectorAll<HTMLElement>(".cdh-outline-column");
+      lists.forEach((item, i) => {
+        const button = item.querySelector<HTMLElement>("[aria-current]") ?? item.querySelector<HTMLElement>(".cdh-outline-jump") ?? item.querySelector<HTMLElement>(".cdh-outline-top")!;
+        if (panes[i] === original) button.focus({ preventScroll: true });
+        const list = item.querySelector<HTMLElement>(".cdh-outline-list");
+        if (list && list.contains(button)) list.scrollTop = button.getBoundingClientRect().top - list.getBoundingClientRect().top - 36;
+      });
+    } else {
+      const selection = panel.ownerDocument.getSelection();
+      const term = selection && !selection.isCollapsed && panes.some(p => p.article?.contains(selection.anchorNode) &&
+        p.article.contains(selection.focusNode)) ? selection.toString().trim().slice(0, 120) : "";
+      this.modalEl.addClass("is-reading-find");
+      this.contentEl.prepend(panel);
+      this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+      release = showFind(panel, bodies, column => { this.active = panes[column]; }, () => this.endTool(false, true), term);
+    }
+  }
+
+  endTool(cancel = false, focus = false): void {
+    if (!this.tool) return;
+    this.tool.close(cancel);
+    this.tool = undefined;
+    this.updateTools();
+    if (focus) this.active?.focus();
   }
 
   private add(file: TFile, subpath?: string): Reader {
@@ -286,14 +434,16 @@ class FilePreview extends Modal {
 
   onHistoryBack(): void {
     if (this.picking) this.endPick();
+    else if (this.tool) this.endTool(true, true);
     else if (this.active?.trail.peek(-1)) this.active.travel(-1);
     else if (this.split) this.collapse(this.panes[1]);
     else this.close();
   }
 
-  onHistoryForward(): void { if (!this.picking) this.active?.travel(1); }
+  onHistoryForward(): void { if (!this.picking && !this.tool) this.active?.travel(1); }
 
   beside(base: Reader, file: TFile, subpath = ""): void {
+    this.endTool();
     if (!base.comparable() || linkedFile(this.plugin, file, "") !== file) {
       new Notice("笔记已变化，请重新选择。");
       return;
@@ -310,25 +460,15 @@ class FilePreview extends Modal {
     }
     const at = base.position();
     this.modalEl.addClass("is-comparing");
-    this.setTitle("");
-    const head = this.titleEl.createDiv({ cls: "cdh-intake-modal cdh-compare-title" });
-    head.createSpan({ text: "笔记对照" });
-    const swap = iconButton(head, "cdh-ghost-btn cdh-compare-swap", "交换两栏", "arrow-right-left", () => {
-      if (!this.split || this.picking) return;
-      // Moving a mounted scrollport resets its offset in Chromium and WebKit.
-      this.panes.reverse();
-      const first = this.panes[0], at = first.position();
-      this.deck.prepend(first.el);
-      first.restore(at);
-    });
-    swap.createSpan({ text: "交换" });
-    head.createEl("button", { cls: "cdh-ghost-btn cdh-preview-close", text: "关闭" }).addEventListener("click", () => this.close());
+    this.setTitle("笔记对照");
     this.add(file, subpath);
+    this.controls();
     base.toolbar();
     base.restore(at);
   }
 
   collapse(remove: Reader): void {
+    this.endTool();
     if (!this.split) return;
     const keep = this.panes.find(pane => pane !== remove)!;
     const at = keep.position();
@@ -336,6 +476,7 @@ class FilePreview extends Modal {
     this.panes = [keep];
     this.active = keep;
     this.modalEl.removeClass("is-comparing");
+    this.controls();
     keep.toolbar();
     keep.restore(at);
     keep.focus();
@@ -344,6 +485,7 @@ class FilePreview extends Modal {
   /** The picker replaces the surface, not either reader. Nothing beyond
    * indexed paths and cached links is requested until the choice is made. */
   pick(replacing?: Reader): void {
+    this.endTool();
     if (this.picking) return;
     const base = this.panes.find(pane => pane !== replacing)!;
     if (!base.comparable()) { new Notice("当前笔记已变化，请重新打开预览。"); return; }
@@ -574,6 +716,9 @@ class FilePreview extends Modal {
 
   onClose(): void {
     this.closed = true;
+    this.modalEl.ownerDocument.defaultView!.removeEventListener("keydown", this.shortcut, true);
+    this.endTool();
+    this.commands?.remove();
     this.endPick(false);
     this.active = undefined;
     this.panes.length = 0;

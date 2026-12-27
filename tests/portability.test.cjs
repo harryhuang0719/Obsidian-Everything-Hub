@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome"]
+      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome", "laneLayout"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -413,6 +413,63 @@ test("same-day newly written project notes outrank earlier undated files without
   assert.equal(backfill.date, "2026-12-25");
   assert.equal(later.hasExplicitDate, true);
   assert.equal(earlier.hasExplicitDate, false);
+});
+
+function desktopBoard() {
+  const { boardWheel } = load(component, win);
+  const grid = new EventTarget();
+  let left = 0;
+  Object.assign(grid, { clientWidth: 620, scrollWidth: 1510,
+    classList: { contains: name => name === "is-sizing" && grid.sizing },
+    closest: () => grid.editing ? grid : null });
+  // Some Windows display scales expose rounded positions even for fractional input.
+  Object.defineProperty(grid, "scrollLeft", { get: () => left, set: x => { left = Math.round(x); } });
+  grid.addEventListener("wheel", boardWheel(grid));
+  const wheel = (deltaX, deltaY, options = {}) => {
+    const event = Object.assign(new Event("wheel", { cancelable: true }), { deltaMode: 0, deltaX, deltaY, ...options });
+    grid.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  return { grid, wheel };
+}
+
+test("Windows board pans on short trackpad swipes and Shift+wheel without doubling translated deltas", () => {
+  const { grid, wheel } = desktopBoard();
+  for (let n = 0; n < 12; n++) assert.equal(wheel(0.25, 0), true);
+  assert.equal(grid.scrollLeft, 3);
+  wheel(41, -6);
+  assert.equal(grid.scrollLeft, 44);
+  wheel(0, 3, { shiftKey: true, deltaMode: 1 });
+  assert.equal(grid.scrollLeft, 92);
+  wheel(-20, 0, { shiftKey: true });
+  assert.equal(grid.scrollLeft, 72);
+  wheel(1, 0, { deltaMode: 2 });
+  assert.equal(grid.scrollLeft, 692);
+  wheel(500, 0);
+  assert.equal(grid.scrollLeft, 890);
+  wheel(-15, 0);
+  assert.equal(grid.scrollLeft, 875);
+  wheel(-1000, 0);
+  assert.equal(grid.scrollLeft, 0);
+});
+
+test("board leaves vertical scrolling, pinch zoom, history gestures, inputs and fitting layouts to the host", () => {
+  const { grid, wheel } = desktopBoard();
+  grid.scrollLeft = 112;
+  assert.equal(wheel(2, -39), false);
+  assert.equal(wheel(0, 125), false);
+  for (const key of ["ctrlKey", "metaKey", "altKey"]) assert.equal(wheel(72, 0, { [key]: true }), false);
+  grid.editing = true;
+  assert.equal(wheel(42, 0), false);
+  grid.editing = false;
+  grid.sizing = true;
+  assert.equal(wheel(42, 0), false);
+  assert.equal(grid.scrollLeft, 112);
+  grid.sizing = false;
+  grid.scrollLeft = 0;
+  grid.scrollWidth = grid.clientWidth;
+  assert.equal(wheel(42, 0), false);
+  assert.equal(grid.scrollLeft, 0);
 });
 
 test("mobile editors account for the OS keyboard exactly once in leaves, sheets and resized windows", () => {

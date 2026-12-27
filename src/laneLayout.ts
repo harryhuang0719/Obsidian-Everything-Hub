@@ -5,12 +5,37 @@ const MIN_WIDTH = 228;
 const MAX_WIDTH = 580;
 type Widths = Partial<Record<BoardStage, number>>;
 
+/** One handler per overflowing grid. Keep trackpad fractions even on hosts
+ * that round scrollLeft to whole CSS pixels. Never convert a plain vertical
+ * wheel gesture at the top or bottom of a column into a sideways jump. */
+export function boardWheel(grid: HTMLElement): (event: WheelEvent) => void {
+  let remainder = 0;
+  return event => {
+    if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    const { deltaMode, deltaX, deltaY } = event;
+    const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
+    const delta = horizontal ? deltaX : event.shiftKey ? deltaY : 0;
+    if (!delta || (event.target as Element).closest("input,textarea,select,[contenteditable=true]")) return;
+    const width = grid.clientWidth;
+    const limit = grid.scrollWidth - width;
+    if (limit <= 0 || grid.classList.contains("is-sizing")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Wheel units are pixels, lines (a typical text row), or pages.
+    const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? width : 1;
+    const next = Math.max(0, Math.min(limit, grid.scrollLeft + delta * unit + remainder));
+    grid.scrollLeft = next;
+    remainder = next - grid.scrollLeft;
+  };
+}
+
 export class LaneLayout {
   private widths: Widths = {};
   private collapsed = new Set<BoardStage>();
   private stages: BoardStage[];
   private storageKey: string;
   private cancelDrag?: () => void;
+  private releaseGrid?: () => void;
 
   constructor(private app: App, private mode: VaultMode) {
     this.stages = getBoardStageOrder(mode);
@@ -41,10 +66,124 @@ export class LaneLayout {
     this.save();
   }
 
-  stopResize(): void {
+  detach(): void {
     this.cancelDrag?.();
+    this.releaseGrid?.();
+    this.releaseGrid = undefined;
   }
 
+  /** The ruler is part of the board, not the surrounding Obsidian workspace.
+   * Only an overflowing desktop board needs wheel handling or extra targets. */
+  watchOverflow(grid: HTMLElement, bindDrop: (el: HTMLElement, stage: BoardStage) => void): void {
+    let ruler: ReturnType<LaneLayout["createRuler"]> | undefined;
+    const host = grid.ownerDocument.defaultView!;
+    let frame = 0;
+    const layout = () => {
+      frame = 0;
+      if (!grid.isConnected || !grid.clientWidth) return;
+      if (grid.scrollWidth > grid.clientWidth + 1) {
+        ruler ??= this.createRuler(grid, bindDrop);
+        ruler.measure();
+      } else if (ruler) {
+        ruler.remove();
+        ruler = undefined;
+      }
+    };
+    // Showing or removing the ruler also changes the available grid height.
+    // Never mutate that layout during resize delivery.
+    const observer = new ResizeObserver(() => {
+      if (!frame) frame = host.requestAnimationFrame(layout);
+    });
+    observer.observe(grid);
+    for (const col of Array.from(grid.children)) observer.observe(col);
+    this.releaseGrid = () => {
+      observer.disconnect();
+      if (frame) host.cancelAnimationFrame(frame);
+      ruler?.remove();
+    };
+  }
+
+  private createRuler(grid: HTMLElement, bindDrop: (el: HTMLElement, stage: BoardStage) => void) {
+    const nav = grid.parentElement!.createDiv({ cls: "cdh-lane-map", attr: { role: "group", "aria-label": "看板列导航" } });
+    const motion = grid.ownerDocument.defaultView!.matchMedia("(prefers-reduced-motion: reduce)");
+    const move = (left: number) => grid.scrollTo({ left, behavior: motion.matches ? "instant" : "smooth" });
+    const arrow = (label: string, icon: string) => {
+      const button = nav.createEl("button", { cls: "cdh-map-arrow", attr: { title: label, "aria-label": label } });
+      setIcon(button, icon);
+      return button;
+    };
+    const prev = arrow("查看左侧列", "chevron-left");
+    let width = 0, limit = 0;
+    const lanes = this.stages.map((stage, index) => {
+      const col = grid.children[index] as HTMLElement;
+      const meta = getStageMeta(this.mode, stage);
+      const button = nav.createEl("button", { cls: "cdh-map-lane", attr: {
+        "data-lane": stage, "aria-label": `定位到${meta.label}列`,
+        title: `定位到「${meta.label}」 · 也可拖项目到这里换列`,
+      } });
+      const bar = button.createSpan({ cls: "cdh-map-track" }).createSpan();
+      button.createSpan({ cls: "cdh-map-label", text: meta.shortLabel });
+      const lane = { col, button, bar, left: 0, right: 0, start: -1, end: -1 };
+      button.addEventListener("click", () => move((lane.left + lane.right - width) / 2));
+      bindDrop(button, stage);
+      return lane;
+    });
+    const next = arrow("查看右侧列", "chevron-right");
+    prev.addEventListener("click", () => {
+      for (let i = lanes.length - 1; i >= 0; i--) {
+        if (lanes[i].left < grid.scrollLeft - 1) { move(lanes[i].left); break; }
+      }
+    });
+    next.addEventListener("click", () => {
+      const lane = lanes.find(l => l.right > grid.scrollLeft + width + 1);
+      if (lane) move(lane.right - width);
+    });
+    nav.addEventListener("keydown", event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const index = lanes.findIndex(l => l.button === event.target);
+      if (index < 0) return;
+      const target = event.key === "Home" ? 0 : event.key === "End" ? lanes.length - 1 :
+        event.key === "ArrowLeft" ? index - 1 : event.key === "ArrowRight" ? index + 1 : -1;
+      if (!lanes[target]) return;
+      event.preventDefault();
+      lanes[target].button.focus({ preventScroll: true });
+      lanes[target].button.click();
+    });
+    const update = () => {
+      const x = grid.scrollLeft;
+      if (prev.disabled !== (x <= 1)) prev.disabled = x <= 1;
+      if (next.disabled !== (x >= limit - 1)) next.disabled = x >= limit - 1;
+      for (const lane of lanes) {
+        const span = lane.right - lane.left;
+        const start = Math.max(0, Math.min(1, (x - lane.left) / span));
+        const end = Math.max(0, Math.min(1, (x + width - lane.left) / span));
+        if (lane.start === start && lane.end === end) continue;
+        lane.start = start;
+        lane.end = end;
+        lane.bar.style.transform = `translateX(${start * 100}%) scaleX(${end - start})`;
+        lane.button.classList.toggle("is-visible", end - start >= 0.5);
+      }
+    };
+    const wheel = boardWheel(grid);
+    grid.addEventListener("wheel", wheel, { passive: false });
+    grid.addEventListener("scroll", update, { passive: true });
+    return {
+      measure() {
+        width = grid.clientWidth;
+        limit = grid.scrollWidth - width;
+        for (const lane of lanes) {
+          lane.left = lane.col.offsetLeft;
+          lane.right = lane.left + lane.col.offsetWidth;
+        }
+        update();
+      },
+      remove() {
+        grid.removeEventListener("wheel", wheel);
+        grid.removeEventListener("scroll", update);
+        nav.remove();
+      },
+    };
+  }
   apply(grid: HTMLElement): void {
     grid.toggleClass("is-custom", !!(this.collapsed.size || Object.keys(this.widths).length));
     grid.style.gridTemplateColumns = this.stages.map(stage => {

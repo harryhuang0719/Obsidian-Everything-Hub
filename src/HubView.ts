@@ -513,7 +513,7 @@ export class DealHubView extends ItemView {
     for (const form of this.archiveForms.values()) form.dispose();
     this.archiveForms.clear();
     if (this.detailTimer) win.clearTimeout(this.detailTimer);
-    this.laneLayout?.stopResize();
+    this.laneLayout?.detach();
     if (this.renderTimer) window.clearTimeout(this.renderTimer);
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
     this.clearInputTimers();
@@ -1039,6 +1039,7 @@ export class DealHubView extends ItemView {
   private buildShell(): void {
     const mode = this.plugin.getVaultMode();
     this.viewMode = mode;
+    this.laneLayout?.detach();
     this.laneLayout = new LaneLayout(this.app, mode);
     this.rootEl.dataset.mode = mode;
     const header = this.rootEl.createDiv({ cls: "cdh-header" });
@@ -1202,7 +1203,7 @@ export class DealHubView extends ItemView {
     this.renderTimer = null;
     this.pendingPaint = this.behindDirty = false;
     this.changedCompanies = undefined;
-    this.laneLayout.stopResize();
+    this.laneLayout.detach();
     const sameTab = this.renderedTab === this.activeTab;
     const scroll = sameTab ? this.bodyEl.scrollTop : this.tabTops.get(this.activeTab) ?? 0;
     const boardPosition = sameTab && this.activeTab === "board" ? this.boardPosition() : null;
@@ -2339,7 +2340,7 @@ export class DealHubView extends ItemView {
     this.boardTimer = null;
     const wrap = this.bodyEl.querySelector<HTMLElement>(".cdh-board-stage-wrap");
     if (!wrap) return;
-    this.laneLayout.stopResize();
+    this.laneLayout.detach();
     board ??= this.getBoard();
     wrap.empty();
     if (this.deferredBoardWidth !== undefined) this.setBoardWidth(this.deferredBoardWidth);
@@ -2403,6 +2404,36 @@ export class DealHubView extends ItemView {
     else this.renderSectorHeatmap(wrap, Array.from(board.lanes.values()).flatMap(l => l.items));
   }
 
+  private bindStageDrop(target: HTMLElement, stage: BoardStage): void {
+    target.addEventListener("dragover", (e) => {
+      if (!this.draggedCompanyKey) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      target.addClass("is-drag-over");
+    });
+
+    target.addEventListener("dragleave", (e) => {
+      const related = e.relatedTarget as Node | null;
+      if (related && target.contains(related)) return;
+      target.removeClass("is-drag-over");
+    });
+
+    target.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      target.removeClass("is-drag-over");
+      const key = this.draggedCompanyKey;
+      this.draggedCompanyKey = null;
+      if (!key) return;
+      const comp = this.engine.getCompany(key);
+      if (!comp) return;
+      if (this.draggedFrom !== this.plugin.getEffectiveStage(comp)) {
+        new Notice("项目阶段在拖动期间已变更，请重新选择。");
+        return;
+      }
+      await this.handleMoveCompanyStage(comp, stage);
+    });
+  }
+
   private renderKanbanLanes(parent: HTMLElement, board: Board): void {
     const mode = this.plugin.getVaultMode();
     const focused = this.boardFilters.stage;
@@ -2449,33 +2480,7 @@ export class DealHubView extends ItemView {
       });
       if (!mobile) {
         if (!focused && this.laneLayout.renderFolded(col, stage, items.length, refresh)) continue;
-        col.addEventListener("dragover", (e) => {
-          if (!this.draggedCompanyKey) return;
-          e.preventDefault();
-          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-          col.addClass("is-drag-over");
-        });
-
-        col.addEventListener("dragleave", (e) => {
-          const related = e.relatedTarget as Node | null;
-          if (related && col.contains(related)) return;
-          col.removeClass("is-drag-over");
-        });
-
-        col.addEventListener("drop", async (e) => {
-          e.preventDefault();
-          col.removeClass("is-drag-over");
-          const key = this.draggedCompanyKey;
-          this.draggedCompanyKey = null;
-          if (!key) return;
-          const comp = this.engine.getCompany(key);
-          if (!comp) return;
-          if (this.draggedFrom !== this.plugin.getEffectiveStage(comp)) {
-            new Notice("项目阶段在拖动期间已变更，请重新选择。");
-            return;
-          }
-          await this.handleMoveCompanyStage(comp, stage);
-        });
+        this.bindStageDrop(col, stage);
       }
 
       const head = col.createDiv({ cls: "cdh-kanban-head" });
@@ -2565,6 +2570,9 @@ export class DealHubView extends ItemView {
         renderBatch(list, items, phone ? 7 : mobile ? 10 : focused ? 32 : 12, comp => this.renderCompanyCard(list, comp, !mobile && !focused, eigen),
           page => this.laneLimits.set(stage, page), this.laneLimits.get(stage));
       }
+    }
+    if (!focused && !mobile) {
+      this.laneLayout.watchOverflow(grid, (el, stage) => this.bindStageDrop(el, stage));
     }
   }
 
@@ -4594,7 +4602,7 @@ export class DealHubView extends ItemView {
         if (this.pendingPaint) this.scheduleRender();
         card.removeClass("is-dragging");
         this.rootEl
-          .querySelectorAll(".cdh-kanban-col.is-drag-over")
+          .querySelectorAll(".cdh-kanban-col.is-drag-over,.cdh-map-lane.is-drag-over")
           .forEach((el) => el.removeClass("is-drag-over"));
       });
     }

@@ -6,6 +6,8 @@ import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
 import { watchMobileEditing } from "./mobileEditing";
+import { ProjectNoteModal } from "./ProjectNoteModal";
+import type { ProjectNoteSeed } from "./projectNotes";
 import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
 import type { Conflict, SharedState } from "./sharedState";
@@ -50,6 +52,8 @@ export default class CdhDealHubPlugin extends Plugin {
   private original!: SharedState;
   private lastRefresh = 0;
   private closed = false;
+  private pendingProject?: string;
+  private recentlyCreated = new WeakMap<TFile, { path: string; key: string }>();
   private incomingTimer: number | null = null;
   private calendarRequest = 0;
   private saveQueue: Promise<void> = Promise.resolve();
@@ -75,6 +79,11 @@ export default class CdhDealHubPlugin extends Plugin {
     this.meetings = new MeetingArchive(this.app);
     this.registerEvent(this.engine.on("index-updated", (changed?: ReadonlySet<string>) => {
       if (!this.engine.isMetadataReady) return;
+      if (this.pendingProject) {
+        const key = this.pendingProject;
+        this.pendingProject = undefined;
+        void this.openProject(key);
+      }
       if (!changed) this.activity.refresh(this.engine.getAllCompanies());
       else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
       // The first snapshot can arrive before indexing finishes. Resolve links
@@ -103,6 +112,7 @@ export default class CdhDealHubPlugin extends Plugin {
       this.openIntakeModal();
     });
     if (!mobile) this.registerDesktopTools();
+    this.registerProjectActions();
 
     // URI Protocol handler: obsidian://cdh-deal-hub  &  obsidian://cdh-deal-hub?action=intake
     this.registerObsidianProtocolHandler("cdh-deal-hub", async (params) => {
@@ -112,6 +122,12 @@ export default class CdhDealHubPlugin extends Plugin {
           company: params.company,
           date: params.date,
         });
+      } else if (action === "project") {
+        if (!params.key || params.vault !== this.app.vault.getName()) {
+          new Notice("档案链接不适用于当前库，请在原仓库中打开。");
+          return;
+        }
+        await this.openProject(params.key);
       } else if (action === "search") {
         const view = await this.activateHubView();
         view?.focusSearch(params.q || "");
@@ -605,6 +621,79 @@ export default class CdhDealHubPlugin extends Plugin {
     const next = workspace.getLeaf("tab");
     await next.openFile(file);
     if (!newTab) this.preview = { leaf: new WeakRef(next), path: file.path, type: next.getViewState().type };
+  }
+
+  public newProjectNote(key: string, seed: ProjectNoteSeed = {}): void {
+    const project = this.engine.getCompany(key);
+    if (this.closed || !this.engine.isMetadataReady || !project) {
+      new Notice("项目不可用，请等待索引更新后再试。");
+      return;
+    }
+    new ProjectNoteModal(this, project, seed).open();
+  }
+
+  // A newly created file can become active before Obsidian emits its metadata.
+  // Keep no editor contents and never follow this hint across a rename.
+  public rememberCreatedNote(file: TFile, key: string): void {
+    this.recentlyCreated.set(file, { path: file.path, key });
+    this.queueUpsert(file);
+  }
+
+  private projectForNote(file: TFile): CompanyEntity | undefined {
+    if (file.extension !== "md" || !this.engine.isMetadataReady) return;
+    const pending = this.recentlyCreated.get(file);
+    const note = this.engine.getNote(file.path);
+    if (pending && pending.path === file.path && !note) return this.engine.getCompany(pending.key);
+    if (pending) this.recentlyCreated.delete(file);
+    return this.engine.getCompanyForFile(file.path);
+  }
+
+  public async openProject(key: string): Promise<void> {
+    if (this.closed || !this.profile.current) return;
+    if (!this.engine.isMetadataReady) {
+      this.pendingProject = key;
+      return;
+    }
+    if (!this.engine.getCompany(key)) { new Notice("此库中找不到这个项目，请检查笔记是否已同步。"); return; }
+    const view = await this.activateHubView();
+    view?.openCompanyDrawer(key);
+  }
+
+  private registerProjectActions(): void {
+    const workspace = this.app.workspace;
+    const noteProject = () => {
+      if (workspace.activeLeaf?.view.getViewType() !== "markdown") return;
+      const file = workspace.getActiveFile();
+      const project = file && this.projectForNote(file);
+      return project?.key;
+    };
+    this.addCommand({
+      id: "new-project-note", name: "在当前项目新建笔记", icon: "file-plus-2",
+      checkCallback: checking => {
+        const view = workspace.activeLeaf?.view;
+        const key = view instanceof DealHubView ? view.activeProjectKey : noteProject();
+        if (!key || !this.engine.isMetadataReady) return false;
+        if (!checking) this.newProjectNote(key);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "open-note-project", name: "打开所属项目档案", icon: "folder-open",
+      checkCallback: checking => {
+        const key = noteProject();
+        if (!key) return false;
+        if (!checking) void this.openProject(key);
+        return true;
+      },
+    });
+    this.registerEvent(workspace.on("file-menu", (menu, file) => {
+      if (!(file instanceof TFile)) return;
+      const project = this.projectForNote(file);
+      if (!project) return;
+      const path = file.path;
+      menu.addItem(item => item.setIcon("folder-open").setTitle("打开所属项目档案").onClick(() => this.openProject(project.key)));
+      menu.addItem(item => item.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => this.newProjectNote(project.key, { source: path })));
+    }));
   }
 
   public openDevicePanel(): void {

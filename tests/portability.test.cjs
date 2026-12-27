@@ -8,7 +8,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover"]
+      "filePreview", "folderMover", "projectNotes"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -41,6 +41,155 @@ function vault(name, roots) {
     getAbstractFileByPath: path => root.children.find(c => c.name === path) },
     loadLocalStorage: key => prefs.get(key) ?? null, saveLocalStorage: (key, value) => value ? prefs.set(key, value) : prefs.delete(key) };
 }
+
+function notebook({ team = true, roots = team ? ["20-Mei", "30-Lin"] : [], platform = ios } = {}) {
+  const api = load(component, platform);
+  const app = vault(team ? "Shared" : "Personal", team ? [...roots, "06-团队工作首页"] : roots);
+  const entries = new Map(app.vault.getRoot().children.map(d => [d.name, d]));
+  const saved = new Map();
+  const folder = name => {
+    let path = "";
+    for (const part of name.split("/")) {
+      path = path ? `${path}/${part}` : part;
+      if (!entries.has(path)) entries.set(path, Object.assign(new Folder(part), { path }));
+    }
+    return entries.get(path);
+  };
+  const add = path => {
+    folder(path.slice(0, path.lastIndexOf("/")));
+    const f = Object.assign(new FileEntry(path), { basename: path.split("/").pop().slice(0, -3), stat: { mtime: 42 } });
+    entries.set(path, f);
+    return f;
+  };
+  app.fileManager = { generateMarkdownLink: f => `[[${f.path.slice(0, -3)}]]` };
+  Object.assign(app.vault, {
+    getAbstractFileByPath: path => entries.get(path),
+    getFileByPath: path => entries.get(path) instanceof FileEntry ? entries.get(path) : null,
+    adapter: { exists: async path => saved.has(path) },
+    createFolder: async path => folder(path),
+    create: async (path, content) => {
+      if (entries.has(path) || saved.has(path)) throw new Error("already exists");
+      if (!entries.has(path.slice(0, path.lastIndexOf("/")))) throw new Error("missing folder");
+      saved.set(path, content);
+      return add(path);
+    },
+  });
+  const profile = new api.VaultProfile(app);
+  const project = (name, paths) => {
+    const notes = paths.map(path => api.parseNoteRecord(add(path), { frontmatter: { project: name } }, profile));
+    return { name, key: notes[0].companyKey, notes, primarySpace: notes[0].space,
+      primaryBucket: notes[0].bucket, sector: "Others", subsector: "" };
+  };
+  const destinations = (c, source) => api.projectDestinations(app, profile, c, source).map(d => d.folder);
+  const create = (c, opt = {}, current = () => c) => api.createProjectNote(app, profile, c,
+    { date: "2026-12-27", title: "业务跟进", kind: "note", folder: destinations(c)[0], ...opt }, current);
+  const reindex = file => {
+    const lines = saved.get(file.path).split("\n---\n")[0].split("\n").slice(1);
+    const frontmatter = Object.fromEntries(lines.map(line => {
+      const colon = line.indexOf(": ");
+      return [line.slice(0, colon), JSON.parse(line.slice(colon + 2))];
+    }));
+    return api.parseNoteRecord(file, { frontmatter }, profile);
+  };
+  return { app, entries, saved, project, create, destinations, reindex, profile };
+}
+
+test("the note editor round-trips project identity, date, meeting template and a source link without copying private text", async () => {
+  const { project, create, reindex, saved } = notebook();
+  const source = "20-Mei/01-在手项目/北辰/初访.md";
+  const c = project("北辰", [source]);
+  saved.set(source, "sensitive source contents");
+  const title = '沟通: 预算 #2 "补充"';
+  const { file, cursor } = await create(c, { source, title, kind: "meeting" });
+  const n = reindex(file);
+  assert.equal(n.companyKey, c.key);
+  assert.equal(n.title, title);
+  assert.equal(n.date, "2026-12-27");
+  assert.equal(n.docType, "meeting");
+  assert.equal(n.member, "Mei");
+  const body = saved.get(file.path);
+  assert.match(body, /\[\[20-Mei\/01-在手项目\/北辰\/初访\]\]/);
+  assert.doesNotMatch(body, /sensitive source contents/);
+  assert.equal(saved.get(source), "sensitive source contents");
+  assert.match(body.split("\n")[cursor - 2], /^## 会议要点/);
+  assert.equal(body.split("\n")[cursor], "");
+});
+
+test("personal workstreams keep their own topic directory; a mirror-only project writes outside the mirror", async () => {
+  const { project, create, destinations, reindex } = notebook({ team: false, platform: win });
+  const path = "0. Eigen Partner/1. Research/策略/信号.md";
+  const c = project("Eigen · Research", ["0. Eigen Partner/1. Research/复核/假设.md", path]);
+  const [preferred, alternate] = destinations(c, path);
+  assert.equal(preferred, "0. Eigen Partner/1. Research/策略");
+  assert.equal(alternate, "0. Eigen Partner/1. Research/复核");
+  const { file } = await create(c, { title: "【异名】/索引.md", kind: "research", folder: preferred });
+  assert.equal(reindex(file).companyKey, c.key);
+  assert.equal(reindex(file).docType, "research");
+  assert.equal(file.path.split("/").slice(0, -1).join("/"), preferred);
+  const mirror = project("南山", ["CDH Team/30-Lin/05-投后管理/南山/例会.md"]);
+  await assert.rejects(create(mirror, { folder: "CDH Team/30-Lin/05-投后管理/南山" }));
+  const local = await create(mirror);
+  assert.match(local.file.path, /^Portfolio\/【南山】\//);
+  assert.equal(reindex(local.file).companyKey, mirror.key);
+});
+
+test("cross-member, packet, traversal and stale profile paths cannot receive a new note", async () => {
+  const { project, create, destinations, entries, saved, profile } = notebook();
+  const others = "30-Lin/01-在手项目/北辰";
+  const local = "20-Mei/01-在手项目/北辰";
+  const c = project("北辰", [`${others}/原文.md`, `${local}/跟进.md`]);
+  c.notes[0].member = "Mei";
+  assert.deepEqual(destinations(c, c.notes[0].path), [local]);
+  for (const folder of [others, "20-Mei/Hub Mobile", "20-Mei/01-在手项目/../../30-Lin", ".obsidian", "/"]) {
+    await assert.rejects(create(c, { folder }));
+  }
+  await assert.rejects(create(c, {}, () => undefined));
+  await assert.rejects(create(c, { date: "2026-02-29" }));
+  await assert.rejects(create(c, { source: "20-Mei/不相关.md" }));
+  entries.delete(c.notes[0].path);
+  await assert.rejects(create(c, { source: c.notes[0].path }));
+  profile.selectOwner("Lin");
+  await assert.rejects(create(c));
+  assert.equal(saved.size, 0);
+  const missing = notebook({ roots: ["30-Lin"] });
+  const missingProject = missing.project("北辰", [`${others}/原文.md`]);
+  assert.deepEqual(missing.destinations(missingProject), []);
+  await assert.rejects(missing.create(missingProject));
+  assert.equal(missing.saved.size, 0);
+});
+
+test("only an approved member folder is proposed for a teammate's project; collisions and disk errors preserve originals", async () => {
+  const { project, create, reindex, app, saved } = notebook({ platform: mac });
+  const c = project("云川", ["30-Lin/02-项目储备/云川/初访.md"]);
+  const { file } = await create(c, { kind: "diligence" });
+  assert.match(file.path, /^20-Mei\/02-项目储备\/Others\/【云川】\//);
+  assert.equal(reindex(file).docType, "dd");
+  const original = saved.get(file.path);
+  const unsynced = file.path.replace(/\.md$/, " (2).md");
+  saved.set(unsynced, "not yet indexed");
+  const copy = await create(c);
+  assert.equal(copy.file.path, file.path.replace(/\.md$/, " (3).md"));
+  assert.equal(saved.get(file.path), original);
+  assert.equal(saved.get(unsynced), "not yet indexed");
+  app.vault.create = async () => { throw new Error("no space"); };
+  await assert.rejects(create(c), /no space/);
+  assert.equal(saved.size, 3);
+  assert.equal(saved.get(file.path), original);
+});
+
+test("same-day newly written project notes outrank earlier undated files without promoting backfilled minutes", () => {
+  const { parseDate } = load(component, ios);
+  const morning = new Date(2026, 11, 27, 8, 30).getTime();
+  const afternoon = new Date(2026, 11, 27, 15, 10).getTime();
+  const earlier = parseDate({}, "原有记录", morning);
+  const later = parseDate({ date: "2026-12-27" }, "新建记录", afternoon);
+  const backfill = parseDate({ date: "2026-12-25" }, "补录纪要", afternoon + 1000);
+  assert.ok(later.dateMs > earlier.dateMs);
+  assert.ok(backfill.dateMs < earlier.dateMs);
+  assert.equal(backfill.date, "2026-12-25");
+  assert.equal(later.hasExplicitDate, true);
+  assert.equal(earlier.hasExplicitDate, false);
+});
 
 test("mobile editors account for the OS keyboard exactly once in leaves, sheets and resized windows", () => {
   const { editingBounds } = load(component, ios);

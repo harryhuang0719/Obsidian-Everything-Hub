@@ -108,11 +108,14 @@ export class ContextRadarView extends ItemView {
     sDot.style.backgroundColor = stMeta.dotColor;
     nameGroup.createSpan({ text: comp.name, cls: "cdh-rc-name" });
 
-    const openHub = top.createEl("button", { text: "查看档案", cls: "cdh-link-btn" });
-    openHub.addEventListener("click", async () => {
-      const view = await this.plugin.activateHubView();
-      view?.openCompanyDrawer(comp.key);
-    });
+    const actions = cHead.createDiv({ cls: "cdh-rc-actions" });
+    const openHub = actions.createEl("button", { text: "查看档案", cls: "cdh-link-btn" });
+    openHub.addEventListener("click", () => void this.plugin.openProject(comp.key));
+    const noteButton = actions.createEl("button", { cls: "cdh-cc-btn", attr: { "aria-haspopup": "dialog" } });
+    setIcon(noteButton.createSpan(), "file-plus-2");
+    noteButton.createSpan({ text: "新建关联笔记" });
+    const source = this.currentFilePath;
+    noteButton.addEventListener("click", () => this.plugin.newProjectNote(comp.key, { source }));
 
     const badges = cHead.createDiv({ cls: "cdh-drawer-badges" });
     badges.createSpan({ text: stMeta.label, cls: "cdh-stage-chip" });

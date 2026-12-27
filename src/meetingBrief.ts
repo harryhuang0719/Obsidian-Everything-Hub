@@ -170,8 +170,17 @@ class MeetingBriefModal extends Modal {
         root.querySelector<HTMLInputElement>(".cdh-meeting-project input")?.focus();
       });
       project.createDiv({ cls: "cdh-muted-text", text: source });
+      const quick = project.createDiv({ cls: "cdh-meeting-controls" });
+      const minutes = quick.createEl("button", { cls: "cdh-cc-btn cdh-new-minutes", text: "新建纪要", attr: { "aria-haspopup": "dialog" } });
+      minutes.addEventListener("click", () => {
+        const current = latest();
+        if (!current) return;
+        this.close();
+        // The meeting's summary, URL and attendees can be private to this device.
+        plugin.newProjectNote(company.key, { kind: "meeting", date: current.dateStr });
+      });
       if (phase === "after") {
-        const follow = project.createEl("button", { cls: `${pendingMeeting(event) ? "cdh-cc-btn" : "cdh-btn-primary"} cdh-meeting-follow`, text: "创建跟进" });
+        const follow = quick.createEl("button", { cls: `${pendingMeeting(event) ? "cdh-cc-btn" : "cdh-btn-primary"} cdh-meeting-follow`, text: "创建跟进" });
         follow.addEventListener("click", () => {
           const current = latest();
           if (!current) return;

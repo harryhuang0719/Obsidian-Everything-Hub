@@ -490,7 +490,12 @@ export function parseDate(fm: Record<string, unknown> | undefined, basename: str
 
   if (dateStr) {
     const ms = Date.parse(dateStr + "T00:00:00");
-    if (!isNaN(ms)) return { date: dateStr, dateMs: ms, hasExplicitDate: true };
+    if (!isNaN(ms)) {
+      // The date is authoritative. A real edit time on that same local day
+      // keeps a fresh entry ahead of undated notes from earlier in the day.
+      const sameDay = new Date(mtime).setHours(0, 0, 0, 0) === ms;
+      return { date: dateStr, dateMs: sameDay ? mtime : ms, hasExplicitDate: true };
+    }
   }
 
   return { date: "", dateMs: mtime, hasExplicitDate: false };

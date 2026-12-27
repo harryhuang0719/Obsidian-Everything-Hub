@@ -1,4 +1,4 @@
-import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, clearFilters, hasCriteria, quietProjects, followUpDays } from "./board";
 import { IntakeForm } from "./IntakeModal";
 import { FollowUpView } from "./FollowUpView";
@@ -655,6 +655,22 @@ export class DealHubView extends ItemView {
     else this.switchTab("search");
     this.searchInputEl?.focus({ preventScroll: true });
     this.searchInputEl?.select();
+  }
+
+  public get activeProjectKey(): string | null { return this.selectedCompanyKey; }
+
+  private showActions(menu: Menu, button: HTMLButtonElement): void {
+    const { right, bottom } = button.getBoundingClientRect();
+    menu.showAtPosition({ x: right, y: bottom, left: true }, button.ownerDocument);
+  }
+
+  private async copyLink(link: string, success: string): Promise<void> {
+    try {
+      await this.rootEl.ownerDocument.defaultView!.navigator.clipboard.writeText(link);
+      new Notice(success);
+    } catch {
+      new Notice("未能复制。请允许 Obsidian 访问剪贴板后重试。");
+    }
   }
 
   public openCompanyDrawer(companyKey: string, tab: DetailTab = "notes"): void {
@@ -3670,32 +3686,18 @@ export class DealHubView extends ItemView {
     setIcon(closeBtn, "x");
     closeBtn.addEventListener("click", () => this.closeCompanyDrawer());
 
-    const updates = this.plugin.activity.changes.get(comp.key) ?? [];
-    const later = this.plugin.activity.later.get(comp.key)?.length ?? 0;
-    if (updates.length || later) {
-      const summary = this.drawerEl.createEl("button", { cls: "cdh-change-summary", attr: { title: "逐条查看，关闭档案不会清除未读动态" } });
-      addSvgIcon(summary, "bell", "cdh-nav-icon");
-      summary.createSpan({ text: [updates.length && `未读：${changeSummary(updates, this.plugin.profile.owner)}`, later && `稍后 ${later}`].filter(Boolean).join(" · ") });
-      addSvgIcon(summary, "chevron-right", "cdh-xs-svg");
-      summary.addEventListener("click", () => {
-        this.drawerEl.querySelector<HTMLElement>(".cdh-library-controls [data-section=updates]")?.click();
-        this.revealLibrary();
-      });
-    }
-    const aiBar = this.drawerEl.createDiv({ cls: "cdh-drawer-ai-bar" });
-    if (!mobile) {
-      const claudianBriefBtn = aiBar.createEl("button", { cls: "cdh-ai-action-btn is-primary" });
-      addSvgIcon(claudianBriefBtn, "sparkles", "cdh-nav-icon");
-      claudianBriefBtn.createSpan({ text: "Claudian 速览" });
-      claudianBriefBtn.addEventListener("click", () => {
-        void sendPromptToAssistant(this.app, buildCompanyBriefPrompt(comp, mode), "claudian");
-      });
-    }
-
-    const addNoteBtn = aiBar.createEl("button", { cls: "cdh-ai-action-btn" });
-    addSvgIcon(addNoteBtn, "upload-cloud", "cdh-nav-icon");
-    addNoteBtn.createSpan({ text: mobile ? "记录到 Inbox" : "归档新纪要" });
-    addNoteBtn.addEventListener("click", () => {
+    const actions = this.drawerEl.createDiv({ cls: "cdh-project-actions", attr: { role: "group", "aria-label": "项目操作" } });
+    const create = actions.createEl("button", { cls: "cdh-btn-primary cdh-new-project-note", attr: { "aria-haspopup": "dialog" } });
+    addSvgIcon(create, "file-plus-2", "cdh-nav-icon");
+    create.createSpan({ text: "新建笔记" });
+    create.addEventListener("click", () => {
+      this.captureWorkspace();
+      this.plugin.newProjectNote(comp.key);
+    });
+    const intake = actions.createEl("button", { cls: "cdh-btn-secondary cdh-project-intake", attr: { "aria-haspopup": "dialog" } });
+    addSvgIcon(intake, "upload-cloud", "cdh-nav-icon");
+    intake.createSpan({ text: "收集资料" });
+    intake.addEventListener("click", () => {
       const defaultBucket = isGeneral
         ? comp.primarySpace === "Eigen"
           ? "0. Eigen Partner"
@@ -3720,6 +3722,33 @@ export class DealHubView extends ItemView {
         bucketFolder: defaultBucket,
       });
     });
+    const more = actions.createEl("button", { cls: "cdh-btn-secondary cdh-project-more", attr: { "aria-label": "更多项目操作", "aria-haspopup": "menu" } });
+    setIcon(more, "ellipsis");
+    more.addEventListener("click", () => {
+      const menu = new Menu();
+      menu.addItem(i => i.setIcon("link").setTitle("复制档案链接").onClick(() => {
+        const vault = encodeURIComponent(this.app.vault.getName());
+        const url = `obsidian://cdh-deal-hub?vault=${vault}&action=project&key=${encodeURIComponent(comp.key)}`;
+        return this.copyLink(url, "档案链接已复制");
+      }));
+      if (!mobile) menu.addItem(i => i.setIcon("sparkles").setTitle("Claudian 速览").onClick(() => {
+        void sendPromptToAssistant(this.app, buildCompanyBriefPrompt(comp, mode), "claudian");
+      }));
+      this.showActions(menu, more);
+    });
+
+    const updates = this.plugin.activity.changes.get(comp.key) ?? [];
+    const later = this.plugin.activity.later.get(comp.key)?.length ?? 0;
+    if (updates.length || later) {
+      const summary = this.drawerEl.createEl("button", { cls: "cdh-change-summary", attr: { title: "逐条查看，关闭档案不会清除未读动态" } });
+      addSvgIcon(summary, "bell", "cdh-nav-icon");
+      summary.createSpan({ text: [updates.length && `未读：${changeSummary(updates, this.plugin.profile.owner)}`, later && `稍后 ${later}`].filter(Boolean).join(" · ") });
+      addSvgIcon(summary, "chevron-right", "cdh-xs-svg");
+      summary.addEventListener("click", () => {
+        this.drawerEl.querySelector<HTMLElement>(".cdh-library-controls [data-section=updates]")?.click();
+        this.revealLibrary();
+      });
+    }
 
     const stageBox = this.drawerEl.createDiv({ cls: "cdh-drawer-stage-picker" });
     const stageHead = stageBox.createDiv({ cls: "cdh-drawer-stage-head" });
@@ -3831,7 +3860,6 @@ export class DealHubView extends ItemView {
       if (saved) savedMemo = value.trim();
       if (memoInput.value === value) status.setText(saved ? "已保存" : "未保存，请重试");
     });
-    this.drawerEl.appendChild(aiBar);
     this.drawerEl.createDiv({ cls: "cdh-related-meetings" });
     this.refreshRelatedMeetings();
     this.renderDetailLibrary(comp);
@@ -3937,6 +3965,23 @@ export class DealHubView extends ItemView {
           try { star.setAttribute("aria-pressed", String(this.plugin.work.toggleFavorite(n.path))); }
           catch (err) { new Notice((err as Error).message); return; }
           this.engine.trigger("recents-updated");
+        });
+        const more = meta.createEl("button", { cls: "cdh-link-btn cdh-note-more", attr: { "aria-haspopup": "menu", "aria-label": `更多操作：${n.title}` } });
+        setIcon(more, "ellipsis");
+        more.addEventListener("click", e => {
+          e.stopPropagation();
+          const file = this.app.vault.getFileByPath(n.path);
+          if (!file) { new Notice("笔记已移动，请刷新项目档案。"); return; }
+          const menu = new Menu();
+          menu.addItem(i => i.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => {
+            this.plugin.newProjectNote(comp.key, { source: n.path });
+          }));
+          menu.addItem(i => i.setIcon("link").setTitle("复制内部链接").onClick(() =>
+            this.copyLink(this.app.fileManager.generateMarkdownLink(file, ""), "笔记链接已复制")));
+          menu.addItem(i => i.setIcon("square-arrow-out-up-right").setTitle("在新标签页打开").onClick(() => {
+            void this.openNoteFile(file.path, true);
+          }));
+          this.showActions(menu, more);
         });
       });
     };

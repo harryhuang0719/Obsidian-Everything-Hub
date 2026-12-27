@@ -24,6 +24,7 @@ export class VaultProfile {
   readonly personal: boolean;
   readonly folders: Map<string, string>;
   readonly owner: string;
+  readonly preferredOwner: string;
   readonly members: string[];
   readonly directProject: string;
   readonly directRoot: string;
@@ -37,10 +38,10 @@ export class VaultProfile {
     const mirror = vault.getAbstractFileByPath("CDH Team");
     this.team = SHARED.test(this.name) || teamFolders.size >= 2 || !!vault.getAbstractFileByPath("06-团队工作首页");
     this.folders = !this.team && mirror instanceof TFolder ? memberFolders(mirror) : teamFolders;
-    const preferred = app.loadLocalStorage(MEMBER_KEY);
+    this.preferredOwner = app.loadLocalStorage(MEMBER_KEY) || "";
     const members = Array.from(this.folders.keys()).sort((a, b) => this.folders.get(a)!.localeCompare(this.folders.get(b)!));
     const previous = members.find(member => this.folders.get(member)!.startsWith("20-"));
-    this.owner = this.folders.has(preferred) ? preferred : previous ?? "Me";
+    this.owner = this.folders.has(this.preferredOwner) ? this.preferredOwner : previous ?? "Me";
     this.members = [this.owner, ...members.filter(m => m !== this.owner)];
     for (const member of this.members) this.canonical.set(member.toLowerCase(), member);
 

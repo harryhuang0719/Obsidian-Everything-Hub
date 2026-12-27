@@ -142,7 +142,7 @@ export class DeviceSync {
     let cache = this.cache ?? this.seed(settings, channel, true);
     if (supplied !== undefined) {
       const packets = await this.scan(cache, key, true).catch(() => { throw new Error("配对码与同步文件不匹配。请核对配对码，等待 Obsidian Sync 完成后再试。"); });
-      if (packets.length < 2) throw new Error("尚未收到 桌面端的配对文件。请先完成 Obsidian Sync，再重试。");
+      if (packets.length < 2) throw new Error("尚未收到桌面端的配对文件。请先完成 Obsidian Sync，再重试。");
       cache = { ...cache, packets };
     }
     this.app.secretStorage.setSecret(SECRET, code);

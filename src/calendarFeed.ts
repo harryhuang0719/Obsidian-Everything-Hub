@@ -8,7 +8,7 @@ import { macCalendar, PERSONAL_DIR } from "./runtime";
 import type { VaultProfile } from "./vaultProfile";
 
 const FILE = `${PERSONAL_DIR}/calendar.json`;
-const DISABLED = "cdh-deal-hub:no-calendar-export";
+const PERMISSIONS = "cdh-deal-hub:calendar-permissions";
 const PAUSED = '{"version":1,"paused":true}';
 const STALE_MS = 15 * 60_000;
 
@@ -25,11 +25,22 @@ export class CalendarFeed {
   private localSource: boolean;
 
   constructor(private app: App, private profile: VaultProfile) {
-    const choice = app.loadLocalStorage(DISABLED);
-    // Old publishers can explicitly carry their existing device-local choice
-    // forward. Neither a vault name nor a file in the vault grants Mac access.
-    this.disabled = choice !== false;
-    this.localSource = (app.loadLocalStorage("cdh-deal-hub:read-calendar") ?? (profile.personal && choice === false)) === true;
+    const saved = app.loadLocalStorage(PERMISSIONS);
+    this.localSource = saved?.vault === profile.name && saved.read === true;
+    this.disabled = !this.localSource || saved.publish !== true;
+  }
+
+  private savePermissions(read: boolean, publish: boolean): void {
+    // Some Obsidian versions remove falsy scalar values instead of storing
+    // them. Save one vault-bound record, and verify it before granting access.
+    const vault = this.profile.name;
+    this.app.saveLocalStorage(PERMISSIONS, { vault, read, publish });
+    const saved = this.app.loadLocalStorage(PERMISSIONS);
+    if (saved?.vault !== vault || saved.read !== read || saved.publish !== publish) {
+      throw new Error("未能保存日程权限，请检查本机存储空间。");
+    }
+    this.localSource = read;
+    this.disabled = !publish;
   }
   get personal() { return this.profile.current && this.profile.personal; }
   get readsMac() { return macCalendar && this.localSource && this.profile.current; }
@@ -39,8 +50,7 @@ export class CalendarFeed {
   async setLocalSource(enabled: boolean, current: CalendarFetchResult): Promise<void> {
     if (!macCalendar) return;
     if (!enabled && this.publishing) await this.setPublished(false, current);
-    this.app.saveLocalStorage("cdh-deal-hub:read-calendar", enabled);
-    this.localSource = enabled;
+    this.savePermissions(enabled, enabled && this.publishing);
   }
 
   describe(fetchedAt: number): string {
@@ -55,8 +65,7 @@ export class CalendarFeed {
 
   async setPublished(enabled: boolean, current: CalendarFetchResult): Promise<void> {
     if (!this.readsMac || !this.personal) return;
-    this.app.saveLocalStorage(DISABLED, !enabled);
-    this.disabled = !enabled;
+    this.savePermissions(true, enabled);
     this.lastPublished = 0;
     await this.publish(current, true);
   }

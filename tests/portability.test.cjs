@@ -34,7 +34,7 @@ function vault(name, roots) {
   const prefs = new Map();
   return { vault: { getName: () => name, getRoot: () => root,
     getAbstractFileByPath: path => root.children.find(c => c.name === path) },
-    loadLocalStorage: key => prefs.get(key) ?? null, saveLocalStorage: (key, value) => prefs.set(key, value) };
+    loadLocalStorage: key => prefs.get(key) ?? null, saveLocalStorage: (key, value) => value ? prefs.set(key, value) : prefs.delete(key) };
 }
 
 test("release bootstrap on Windows and iOS never loads the Mac calendar driver", () => {
@@ -81,6 +81,24 @@ test("calendar access requires device consent; private scope cannot be forced on
   assert.equal(shared.teamDir, "20-B/Hub Mobile");
 });
 
+test("calendar consent survives reloads even when the host removes falsy values", async () => {
+  const { VaultProfile, CalendarFeed } = load(component, mac);
+  const app = vault("Personal", []);
+  const files = new Map();
+  app.vault.adapter = { exists: async () => true, write: async (path, data) => files.set(path, data) };
+  new VaultProfile(app).authorizePrivate();
+  const reopen = () => new CalendarFeed(app, new VaultProfile(app));
+  const data = { events: [], fetchedAt: 1798000000000, error: null };
+  await reopen().setLocalSource(true, data);
+  assert.equal(reopen().publishing, false);
+  await reopen().setPublished(true, data);
+  assert.equal(reopen().publishing, true);
+  assert.equal(JSON.parse([...files.values()][0]).fetchedAt, data.fetchedAt);
+  await reopen().setLocalSource(false, data);
+  assert.equal(JSON.parse([...files.values()][0]).paused, true);
+  assert.equal(reopen().readsMac, false);
+  assert.equal(reopen().publishing, false);
+});
 test("meeting snapshots reject unrelated links and omit private calendar fields", () => {
   const { encodeCalendar, decodeCalendar, safeMeetingUrl } = load(component, win);
   assert.equal(safeMeetingUrl("https://zoom.us.invalid/j/123"), "");

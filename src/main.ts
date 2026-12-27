@@ -53,15 +53,22 @@ export default class CdhDealHubPlugin extends Plugin {
   private saveQueue: Promise<void> = Promise.resolve();
   private hubStatusLabel?: HTMLElement;
 
-  async onload(): Promise<void> {
+  private bindVault(): void {
     this.profile = new VaultProfile(this.app);
+    this.feed = new CalendarFeed(this.app, this.profile);
+    this.devices = new DeviceSync(this.app, this.profile);
+  }
+
+  async onload(): Promise<void> {
     await this.loadSettings();
     this.closed = false;
     this.original = sharedFields(this.settings);
-    this.feed = new CalendarFeed(this.app, this.profile);
-    this.devices = new DeviceSync(this.app, this.profile);
-    await this.devices.load(this.settings);
-    this.engine = new VaultIndexEngine(this.app, this.profile);
+    // Restored leaves can open before the vault tree exists. A provisional
+    // profile can label that shell, but must not seed state or write files.
+    const cold = !this.app.workspace.layoutReady;
+    this.bindVault();
+    if (!cold) await this.devices.load(this.settings);
+    this.engine = new VaultIndexEngine(this.app);
     this.activity = new ProjectActivity(this.app);
     this.meetings = new MeetingArchive(this.app);
     this.registerEvent(this.engine.on("index-updated", (changed?: ReadonlySet<string>) => {
@@ -172,8 +179,13 @@ export default class CdhDealHubPlugin extends Plugin {
     this.addSettingTab(new CdhDealHubSettingTab(this.app, this));
 
     // Boot after Obsidian layout & metadataCache are ready
-    this.app.workspace.onLayoutReady(() => {
+    this.app.workspace.onLayoutReady(async () => {
       if (this.closed) return;
+      if (cold) {
+        this.bindVault();
+        await this.devices.load(this.settings);
+        if (this.closed) return;
+      }
       this.updateHubLabel();
       void this.reindexAll();
       void this.refreshSources();
@@ -475,7 +487,7 @@ export default class CdhDealHubPlugin extends Plugin {
       if (this.closed) return;
       this.pendingFiles.clear();
       this.removedPaths.clear();
-      await this.engine.buildMetadataIndex();
+      await this.engine.buildMetadataIndex(this.profile);
     };
     this.rebuilding = start().finally(() => {
       this.rebuilding = undefined;

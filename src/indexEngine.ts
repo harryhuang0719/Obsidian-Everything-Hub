@@ -173,7 +173,9 @@ export class VaultIndexEngine extends Events {
   private hydrateAbortToken = 0;
   private idleReleaseTimer: number | null = null;
 
-  constructor(app: App, private profile: VaultProfile) {
+  private profile!: VaultProfile;
+
+  constructor(app: App) {
     super();
     this.app = app;
   }
@@ -227,7 +229,8 @@ export class VaultIndexEngine extends Events {
 
   /** Local Mac calendar matching expects the index synchronously. On other
    * hosts, yield between bounded chunks, including the grouping pass. */
-  public async buildMetadataIndex(): Promise<void> {
+  public async buildMetadataIndex(profile: VaultProfile): Promise<void> {
+    this.profile = profile;
     const revision = ++this.revision;
     this.isMetadataReady = false;
     this.dropSearchIndex();

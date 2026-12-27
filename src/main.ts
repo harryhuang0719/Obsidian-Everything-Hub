@@ -34,6 +34,8 @@ import { VaultIndexEngine } from "./indexEngine";
 import { IntakeDropzoneModal, IntakePrefill } from "./IntakeModal";
 import { ProjectSwitcher, QuickEntityModal } from "./QuickModal";
 import { FollowUpEdit, ProjectActivity, editActions } from "./workflow";
+import type { ActionState } from "./dayPlan";
+import { localDay } from "./ui";
 import { ContextRadarView, VIEW_TYPE_RADAR } from "./RadarView";
 import {
   BoardStage,
@@ -229,8 +231,17 @@ export default class CdhDealHubPlugin extends Plugin {
       this.updateHubLabel();
       void this.reindexAll();
       void this.refreshSources();
+      // Also advance the planner in vaults without any calendar permission.
+      let planDay = localDay();
+      const checkDay = () => {
+        const day = localDay();
+        if (day === planDay) return;
+        planDay = day;
+        this.engine.trigger("day-changed");
+      };
       const foreground = () => {
         if (document.hidden || this.closed) return;
+        checkDay();
         this.scheduleChanges();
         if (!this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
         if (Date.now() - this.lastRefresh > (mobile ? 5000 : 60_000)) void this.refreshSources();
@@ -248,6 +259,7 @@ export default class CdhDealHubPlugin extends Plugin {
         if (this.closed || (mobile && this.app.workspace.activeLeaf?.view.getViewType() !== VIEW_TYPE_HUB)) return;
         // An authorized Mac publisher still needs its heartbeat when minimized.
         if (document.hidden && !this.feed.publishing) return;
+        checkDay();
         if (mobile || Date.now() - this.lastRefresh >= 295_000) void this.refreshSources();
         else void this.pullDevices(this.devices.stageOnly);
       }, 60_000));
@@ -517,21 +529,39 @@ export default class CdhDealHubPlugin extends Plugin {
     });
   }
 
-  public async updateFollowUp(key: string, edit: FollowUpEdit, passage?: Passage): Promise<void> {
-    const source = edit.kind === "save" && !edit.previous ? edit.source : undefined;
-    const newId = source && uniqueId();
+  public async updateFollowUp(key: string, edit: FollowUpEdit, passage?: Passage,
+    flags?: { state?: ActionState; occurrence?: string }): Promise<void> {
+    const create = edit.kind === "save" && !edit.previous;
+    const source = create ? edit.source : undefined;
+    const newId = create ? uniqueId() : undefined;
+    const unchanged = edit.kind === "save" && edit.previous && edit.text.trim() === edit.previous.text && edit.due === edit.previous.due;
     const work = this.work;
     await this.updateShared(current => {
+      if (this.work !== work) throw new Error("工作台已切换，请重新选择行动。");
       const name = this.engine.getCompany(key)?.name ?? edit.previous?.project ?? key;
-      const actions = editActions(current.followUps[key] ?? [], name, edit, new Date(), newId);
+      const list = current.followUps[key] ?? [];
+      if (unchanged && edit.previous) {
+        if (!list.includes(edit.previous)) throw new Error("行动已在其他窗口修改，请重新打开后再试。");
+        if (flags?.state) work.plan.setState(key, edit.previous.id, flags.state);
+        return {}; // Changing only a local label must not publish a new shared revision.
+      }
+      const actions = editActions(list, name, edit, new Date(), newId);
       const followUps = { ...current.followUps };
       if (actions.length) followUps[key] = actions;
       else delete followUps[key];
       return { followUps };
     });
-    // Only record positions after the normal settings write was accepted.
     if (source && newId && /\.md$/i.test(source.path)) work.locations.track(key, newId, source, passage);
     if (edit.kind === "remove") work.locations.remove(key, edit.previous.id);
+    if (unchanged) return;
+    // Never report an accepted action as failed if only its local context failed.
+    try {
+      if (edit.kind === "save" && (flags?.state || flags?.occurrence)) {
+        const id = newId ?? edit.previous!.id;
+        work.plan.setState(key, id, flags.state ?? "doing", create ? flags.occurrence : undefined);
+      } else if (edit.kind === "remove") work.plan.remove(key, edit.previous.id);
+      else if (edit.kind === "toggle") work.plan.reconcile(localDay(), this.settings.followUps);
+    } catch (e) { new Notice(`行动已更新，但本机标记未保存：${(e as Error).message}`); }
   }
 
   public getMovableFileCount(company: CompanyEntity, targetStage: BoardStage): number {
@@ -986,6 +1016,10 @@ export default class CdhDealHubPlugin extends Plugin {
     if (this.closed) return;
     if (changed) {
       this.recordMoves(previous, true);
+      if (!this.devices.stageOnly) {
+        try { this.work.plan.reconcile(localDay(), this.settings.followUps); }
+        catch (e) { new Notice((e as Error).message); }
+      }
       this.engine.trigger("device-updated");
     }
     if (changed || lastRead !== this.devices.lastRead || error !== this.devices.error ||

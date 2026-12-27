@@ -48,8 +48,7 @@ function topicName(topic: EigenTopic): string {
   return topic.topic && topic.topic !== project ? `${project} · ${topic.topic}` : project;
 }
 
-export function renderEigenDigest(host: HTMLElement, plugin: CdhDealHubPlugin,
-  options: { open(path: string, newTab: boolean): void; all(): void }): void {
+export function dailyEigenTopics(plugin: CdhDealHubPlugin): EigenTopic[] {
   const cutoff = Date.now() - 30 * 86400_000;
   const latest: EigenTopic[] = [];
   const research: EigenTopic[] = [];
@@ -58,9 +57,13 @@ export function renderEigenDigest(host: HTMLElement, plugin: CdhDealHubPlugin,
     if (topic.note.space === "Eigen") latest.push(topic);
     else if (research.length < 2) research.push(topic);
   }
-  if (!latest.length) return;
-  for (const topic of research) if (latest.length < 3) latest.push(topic);
+  if (latest.length) for (const topic of research) if (latest.length < 3) latest.push(topic);
+  return latest;
+}
 
+export function renderEigenDigest(host: HTMLElement, plugin: CdhDealHubPlugin, latest: readonly EigenTopic[],
+  options: { open(path: string, newTab: boolean): void; all(): void }): void {
+  if (!latest.length) return;
   const states = readStates(plugin);
   const section = host.createDiv({ cls: "cdh-day-section cdh-eigen-digest" });
   const head = section.createDiv({ cls: "cdh-fb-head" });

@@ -3,6 +3,7 @@ import type CdhDealHubPlugin from "./main";
 import type { DealHubView, TabId } from "./HubView";
 import type { NamedScene, WorkScene } from "./workScenes";
 import { ActionComposer } from "./FollowUpView";
+import { focusCommand } from "./dailyFocus";
 import { projectChoices, ProjectSwitcher } from "./QuickModal";
 import { canAssignNote } from "./noteAssignment";
 import { linkedFile } from "./previewLinks";
@@ -116,6 +117,8 @@ function actionsFor(plugin: CdhDealHubPlugin, ctx: NavContext, doc: Document): C
   add(file ? "新建关联笔记" : "新建笔记", "file-plus-2", () => plugin.newProjectNote(key, { source: path }), true, true);
   if (!file) {
     add("添加行动", "list-plus", () => new ActionComposer(plugin, { key }).open());
+    const focus = focusCommand(plugin, { key });
+    add(focus.label, focus.icon, focus.run);
     add("归入已有笔记…", "folder-input", () => plugin.assignNote({ key }));
     add("复制档案链接", "link", () => {
       const vault = encodeURIComponent(app.vault.getName());

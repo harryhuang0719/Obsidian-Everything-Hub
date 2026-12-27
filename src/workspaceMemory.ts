@@ -4,6 +4,7 @@ import type { BoardFilters, BoardSort } from "./board";
 import type { BoardStage, SearchFilter, SpaceId, VaultMode } from "./types";
 import { WorkScenes } from "./workScenes";
 import { ActionLocations } from "./actionSource";
+import { DayPlan } from "./dayPlan";
 
 export interface BoardPosition {
   left: number;
@@ -87,6 +88,9 @@ export class WorkspaceMemory {
   private sceneStore?: WorkScenes;
   private sourceStore?: ActionLocations;
 
+  private dayPlan?: DayPlan;
+
+  get plan(): DayPlan { return this.dayPlan ??= new DayPlan(this.app, this.mode); }
   get scenes(): WorkScenes { return this.sceneStore ??= new WorkScenes(this.app, this.mode); }
   get locations(): ActionLocations { return this.sourceStore ??= new ActionLocations(this.app, this.mode); }
   private key: string;

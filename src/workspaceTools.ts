@@ -159,7 +159,7 @@ export class TodayLayoutModal extends Modal {
     root.addClass("cdh-intake-modal", "cdh-work-tools", "cdh-today-settings");
     const general = work.mode === "general";
     const names: Record<TodayBlock, string> = {
-      due: "优先处理", projects: general ? "Eigen 进展" : "重点项目", meetings: "待核对纪要",
+      due: "今日重点与到期行动", projects: general ? "Eigen 进展" : "重点项目", meetings: "待核对纪要",
       inbox: "待整理文件", feed: general ? "项目与空间动态" : "团队与项目动态",
     };
     root.createDiv({ cls: "cdh-modal-desc", text: "仅此设备和当前库。日程与提醒固定在上方，无内容的模块自动略过。" });

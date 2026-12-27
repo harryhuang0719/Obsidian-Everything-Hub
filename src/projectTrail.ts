@@ -6,6 +6,7 @@ import { mobile, phone } from "./runtime";
 import { DOC_TYPE_LABELS, getStageMeta, type AttachmentRecord, type CompanyEntity, type NoteRecord } from "./types";
 import { formatFileSize, localDay, renderBatch } from "./ui";
 import type { FollowUp } from "./workflow";
+import { actionStateLabels } from "./dayPlan";
 
 const materials = ["BP", "财务", "访谈纪要", "尽调", "行研", "其他"] as const;
 const timeline = ["笔记", "附件", "会议", "阶段", "待办", "已完成"] as const;
@@ -27,7 +28,7 @@ type Entry = { at: number } & (
   | { kind: "附件"; file: AttachmentRecord; category: Material }
   | { kind: "会议"; event: CalendarEventItem; minutes?: NoteRecord }
   | { kind: "阶段"; title: string; received?: boolean }
-  | { kind: "待办" | "已完成"; action: FollowUp }
+  | { kind: "待办" | "已完成"; action: FollowUp; status: string }
 );
 
 function classify(text: string): Material | undefined {
@@ -116,7 +117,10 @@ function entries(plugin: CdhDealHubPlugin, company: CompanyEntity, tab: Tab, ter
     }
     for (const action of plugin.settings.followUps[company.key] ?? []) {
       const at = action.completedAt ? timestamp(action.completedAt) : dayTime(action.due);
-      if (at || (!action.completedAt && !action.due)) add({ kind: action.completedAt ? "已完成" : "待办", action, at });
+      if (at || (!action.completedAt && !action.due)) {
+        const state = plugin.work.plan.state(company.key, action.id);
+        add({ kind: action.completedAt ? "已完成" : "待办", action, at, status: state === "doing" ? "" : actionStateLabels[state] });
+      }
     }
   }
   return result.sort((a, b) => b.at - a.at);
@@ -169,7 +173,7 @@ function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: s
     case "待办":
     case "已完成": {
       const late = entry.kind === "待办" && !!entry.at && day < today;
-      describe(entry.kind === "已完成" ? "行动已完成" : !entry.at ? "待办" : late ? "待办到期 · 已逾期" : "待办到期");
+      describe(entry.kind === "已完成" ? "行动已完成" : !entry.at ? "待办" : late ? "待办到期 · 已逾期" : "待办到期", entry.kind === "待办" ? entry.status : "");
       if (late) date.addClass("is-overdue");
       title(entry.action.text).addEventListener("click", () => actions.followUp(entry.action.id));
       if (entry.action.source) row.createEl("button", { cls: "cdh-link-btn cdh-trail-origin", text: "来源",

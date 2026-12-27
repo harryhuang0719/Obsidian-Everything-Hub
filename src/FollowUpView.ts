@@ -1,9 +1,12 @@
-import { Modal, Notice, setIcon, type TFile } from "obsidian";
+import { Menu, Modal, Notice, setIcon, type TFile } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity } from "./types";
 import { localDay, navigateChoices, renderBatch } from "./ui";
-import { ActionSource, FollowUp, FollowUpEdit, compareActions, dueLabel, nextDay } from "./workflow";
-
+import { ActionSource, FollowUp, FollowUpEdit, dueLabel, nextDay } from "./workflow";
+import { actionStateLabels, FOCUS_LIMIT, type ActionState } from "./dayPlan";
+import { DailyFocus, focusCommand } from "./dailyFocus";
+import { actionEntries, type ActionEntry as Entry, type ActionFilter, type DayGroup, type TodayQueue } from "./workday";
+import type { CalendarEventItem } from "./calendarService";
 import { openActionSource, previewAction, type CapturedAction } from "./actionSource";
 import { linkedFile, selectedSource, selectionArticle } from "./previewLinks";
 import { watchMobileEditing } from "./mobileEditing";
@@ -14,17 +17,14 @@ interface Draft {
   previous?: FollowUp;
   source?: ActionSource;
   fromUpdate?: boolean;
+  occurrence?: string;
+  state?: ActionState;
   text: string;
   due: string;
 }
 
-interface Entry {
-  key: string;
-  action: FollowUp;
-}
-
 function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
-  commit: (edit: FollowUpEdit, editor: HTMLElement) => void, multiline = false): void {
+  commit: (edit: FollowUpEdit, editor: HTMLElement) => void, multiline = false, initial: ActionState = "doing"): void {
   const editor = host.createDiv({ cls: "cdh-action-editor" });
   const attr = { "aria-label": "行动内容", maxlength: "300" };
   const placeholder = "例如：确认样品交付时间";
@@ -45,6 +45,12 @@ function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
   input.addEventListener("input", () => { draft.text = input.value; error.empty(); });
   date.addEventListener("input", () => { draft.due = date.value; error.empty(); });
   const buttons = editor.createDiv({ cls: "cdh-inline-edit-actions" });
+  const status = buttons.createEl("select", { cls: "cdh-select cdh-action-state", attr: {
+    "aria-label": "行动状态（仅本机）", title: "状态仅在本机保存，日期用于提醒跟进",
+  } });
+  for (const [value, text] of Object.entries(actionStateLabels)) status.createEl("option", { value, text });
+  status.value = draft.state ?? initial;
+  status.addEventListener("change", () => { draft.state = status.value as ActionState; });
   const previous = draft.previous;
   if (previous) {
     const remove = buttons.createEl("button", { cls: "cdh-ghost-btn cdh-action-remove", text: "删除" });
@@ -154,7 +160,7 @@ export class ActionComposer extends Modal {
       }
       this.saving = true;
       host.inert = true;
-      void plugin.updateFollowUp(key, edit, context.clip?.passage).then(() => {
+      void plugin.updateFollowUp(key, edit, context.clip?.passage, { state: draft.state }).then(() => {
         if (host.isConnected) this.close();
         plugin.engine.trigger("actions-updated", key, false, true);
         new Notice(`已添加行动 · ${project.name}`);
@@ -224,37 +230,34 @@ export class FollowUpView {
   private drafts = new Map<string, Draft>();
   private pending = new Set<string>();
   private showDone = false;
+  filter: ActionFilter = "open";
 
   constructor(
     private plugin: CdhDealHubPlugin,
-    private openProject: (key: string) => void,
-    private openAgenda: () => void,
-    private pickProject: () => void,
+    private openProject: (key: string, updates?: boolean) => void,
+    private openAgenda: (filter?: ActionFilter) => void,
+    private openAction: (key: string, id: string) => void,
     private openSource: (path: string) => void,
+    private showMeeting: (event: CalendarEventItem, key: string) => void,
   ) {}
 
   hasDraft(key: string): boolean { return this.drafts.has(key); }
 
-  entries(): Entry[] {
-    const entries: Entry[] = [];
-    for (const [key, list] of Object.entries(this.plugin.settings.followUps)) {
-      for (const action of list) entries.push({ key, action });
-    }
-    return entries.sort((a, b) => compareActions(a.action, b.action));
-  }
+  entries(includeDone = true): Entry[] { return actionEntries(this.plugin.settings.followUps, includeDone); }
 
-  start(key: string, source?: ActionSource, suggestion?: string): boolean {
+  start(key: string, source?: ActionSource, suggestion?: string, occurrence?: string): boolean {
     const draft = this.drafts.get(key);
     if (draft) {
       if (!source && !suggestion) return true;
-      if (source && draft.source?.path === source.path && draft.source.mtime === source.mtime) return true;
+      if (occurrence ? draft.occurrence === occurrence : !draft.occurrence && !draft.previous && source &&
+          draft.source?.path === source.path && draft.source.mtime === source.mtime) return true;
       new Notice("已保留这个项目的行动草稿，请先保存或取消。");
       return false;
     }
     // A file version can carry several independent commitments. Only the
     // explicit edit path reuses an action ID.
     this.drafts.set(key, {
-      source, fromUpdate: !!source && !suggestion,
+      source, occurrence, fromUpdate: !!source && !suggestion,
       text: (suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300), due: localDay(),
     });
     return true;
@@ -266,7 +269,9 @@ export class FollowUpView {
     host.inert = true;
     host.setAttribute("aria-busy", "true");
     try {
-      await this.plugin.updateFollowUp(key, edit);
+      const draft = this.drafts.get(key);
+      const flags = edit.kind === "save" ? { state: draft?.state, occurrence: draft?.occurrence } : undefined;
+      await this.plugin.updateFollowUp(key, edit, undefined, flags);
     } catch (e) {
       const msg = `行动未保存：${e instanceof Error ? e.message : String(e)}`;
       const error = host.querySelector<HTMLElement>(".cdh-action-error");
@@ -314,10 +319,11 @@ export class FollowUpView {
       this.drafts.delete(key);
       this.renderProject(host, company);
       host.querySelector<HTMLElement>(".cdh-action-add")?.focus();
-    }, (edit, editor) => void this.commit(key, edit, editor));
+    }, (edit, editor) => void this.commit(key, edit, editor), false,
+      draft.previous ? this.plugin.work.plan.state(key, draft.previous.id) : "doing");
     if (active.length) {
       const list = host.createDiv({ cls: "cdh-action-list" });
-      renderBatch(list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), true));
+      renderBatch(list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
     } else if (!draft && !done) {
       add.title = "添加跟进行动并安排日程";
     }
@@ -331,16 +337,19 @@ export class FollowUpView {
       });
       if (this.showDone) {
         const list = host.createDiv({ cls: "cdh-action-list" });
-        renderBatch(list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), true));
+        renderBatch(list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
       }
     }
   }
 
-  private renderRow(host: HTMLElement, entry: Entry, open: () => void, inSheet = false): void {
+  private renderRow(host: HTMLElement, entry: Entry, open: () => void, scope: "project" | "agenda" | "due" | "focus" = "agenda"): void {
     const { key, action } = entry;
+    const { plan } = this.plugin.work;
     const today = localDay();
     const done = !!action.completedAt;
-    const row = host.createDiv({ cls: `cdh-action-row ${done ? "is-done" : ""}` });
+    const inSheet = scope === "project";
+    const state = plan.state(key, action.id);
+    const row = host.createDiv({ cls: `cdh-action-row ${done ? "is-done" : `is-${state}`}` });
     const check = row.createEl("button", { cls: "cdh-task-check", attr: { "aria-label": `${done ? "重新打开" : "完成"}：${action.text}` } });
     setIcon(check, done ? "check-circle-2" : "circle");
     check.addEventListener("click", () => void this.commit(key, { kind: "toggle", previous: action }, row));
@@ -351,20 +360,61 @@ export class FollowUpView {
       title.addEventListener("click", open);
     } else body.createDiv({ text: action.text });
     const meta = body.createDiv({ cls: "cdh-task-meta" });
-    if (!inSheet) meta.createSpan({ text: project?.name ?? `${action.project}（项目未索引）` });
+    if (scope === "agenda" || scope === "focus") meta.createSpan({ text: project?.name ?? `${action.project}（项目未索引）` });
+    if (!done && state !== "doing") meta.createSpan({ cls: "cdh-task-state", text: actionStateLabels[state] });
     meta.createSpan({ cls: !done && action.due && action.due < today ? "is-overdue" : "",
       text: done ? `已完成 · ${localDay(new Date(action.completedAt))}` : dueLabel(action.due, today) });
+    if (!done && (inSheet || scope === "agenda") && plan.focus(today).some(pin => pin.key === key && pin.id === action.id)) {
+      meta.createSpan({ cls: "cdh-priority-mark", text: "今日重点" });
+    }
     if (action.source) {
       const source = action.source;
       const precise = !!this.plugin.work.locations.get(key, action)?.passage;
       const link = meta.createEl("button", { cls: "cdh-link-btn cdh-open-source", text: precise ? "原段落" : "来源", attr: { title: source.label } });
       link.addEventListener("click", () => void openActionSource(this.plugin, key, action, this.openSource));
     }
-    if (!done) {
-      const delay = row.createEl("button", { cls: "cdh-link-btn cdh-task-later", text: action.due && action.due >= today ? "延期 1 天" : "移到明天",
-        attr: { "aria-label": `延期：${action.text}` } });
-      delay.addEventListener("click", () => void this.commit(key, { kind: "later", previous: action }, row));
+    const occurrence = plan.meeting(key, action.id);
+    if (occurrence && this.plugin.feed.available && this.plugin.calendarData.events.some(e => e.id === occurrence)) {
+      meta.createEl("button", { cls: "cdh-link-btn cdh-open-meeting", text: "会议" }).addEventListener("click", () => {
+        const event = this.plugin.calendarData.events.find(e => e.id === occurrence);
+        if (event && this.plugin.feed.available) this.showMeeting(event, key);
+        else new Notice("本次会议已不在当前日程中。");
+      });
     }
+    if (done) return;
+    const later = () => void this.commit(key, { kind: "later", previous: action }, row);
+    const label = action.due && action.due >= today ? "延期 1 天" : "移到明天";
+    if (!mobile && !inSheet && scope !== "focus") row.createEl("button", { cls: "cdh-link-btn cdh-task-later", text: label,
+      attr: { "aria-label": `延期：${action.text}` } }).addEventListener("click", later);
+    const more = row.createEl("button", { cls: "cdh-action-more", attr: {
+      "aria-label": `行动操作：${action.text}`, title: "今日重点、状态和日期", "aria-haspopup": "menu" } });
+    setIcon(more, "ellipsis");
+    more.addEventListener("click", () => {
+      const menu = new Menu();
+      if (!mobile) menu.setUseNativeMenu(false);
+      const option = (label: string, icon: string, run: () => void) => menu.addItem(item => item.setTitle(label).setIcon(icon).onClick(() => {
+        if (plan !== this.plugin.work.plan || !this.plugin.settings.followUps[key]?.includes(action)) {
+          new Notice("行动已变化，请刷新后重新选择。"); return;
+        }
+        run();
+      }));
+      const focus = focusCommand(this.plugin, { key, id: action.id });
+      option(focus.label, focus.icon, focus.run);
+      if (project) option("编辑内容与日期", "pencil", inSheet ? open : () => this.openAction(key, action.id));
+      option(label, "calendar-clock", later);
+      menu.addSeparator();
+      for (const next of ["doing", "waiting", "decision"] as const) {
+        if (next === state) continue;
+        option(`改为${actionStateLabels[next]}`, next === "doing" ? "play" : next === "waiting" ? "clock" : "scale", () => {
+          try { plan.setState(key, action.id, next); }
+          catch (e) { new Notice((e as Error).message); return; }
+          this.plugin.engine.trigger("plan-updated", key, true);
+          new Notice(`已改为${actionStateLabels[next]} · 仅本机`);
+        });
+      }
+      const { right, bottom } = more.getBoundingClientRect();
+      menu.showAtPosition({ x: right, y: bottom, left: true }, more.ownerDocument);
+    });
   }
 
   edit(key: string, id: string): boolean {
@@ -379,38 +429,135 @@ export class FollowUpView {
     return true;
   }
 
-  renderDue(parent: HTMLElement, active: Entry[]): void {
-    if (!active.length) return;
+  private addAction(host: HTMLElement): void {
+    const button = host.createEl("button", { cls: "cdh-link-btn cdh-add-task", attr: { "aria-haspopup": "dialog", "aria-label": "添加行动" } });
+    setIcon(button.createSpan({ cls: "cdh-xs-svg" }), "plus");
+    button.createSpan({ text: "行动" });
+    button.addEventListener("click", () => new ActionComposer(this.plugin, {}).open());
+  }
+
+  renderDue(parent: HTMLElement, today: TodayQueue, meeting: (host: HTMLElement, item: CalendarEventItem) => void): void {
     const head = parent.createDiv({ cls: "cdh-fb-head" });
-    head.createSpan({ cls: "cdh-block-title", text: `优先处理 · ${active.length}` });
-    head.createEl("button", { cls: "cdh-link-btn", text: "全部行动" }).addEventListener("click", this.openAgenda);
-    const list = parent.createDiv({ cls: "cdh-action-list" });
-    renderBatch(list, active, 5, item => this.renderRow(list, item, () => this.openProject(item.key)));
+    head.createSpan({ cls: "cdh-block-title", text: "今日重点" });
+    const adjust = head.createEl("button", { cls: "cdh-cc-btn cdh-plan-focus", text: today.focus.length ? "调整" : "选重点",
+      attr: { "aria-haspopup": "dialog", "aria-label": "选择或调整今日重点" } });
+    adjust.addEventListener("click", () => new DailyFocus(this.plugin).open());
+    this.addAction(head);
+    if (!today.focus.length) {
+      const carry = this.plugin.work.plan.yesterday(localDay());
+      const msg = carry.length ? "昨天的重点可在「选重点」中续选。" : `最多选 ${FOCUS_LIMIT} 件项目或行动，不改到期日。`;
+      parent.createDiv({ cls: "cdh-focus-guide", text: msg });
+    }
+    today.focus.forEach((group, index) => this.renderGroup(parent, group, meeting, index + 1));
+    const shortcuts = parent.createDiv({ cls: "cdh-day-shortcuts" });
+    const shortcut = (label: string, filter: ActionFilter) => {
+      shortcuts.createEl("button", { text: label, cls: "cdh-link-btn", attr: { "data-filter": filter } })
+        .addEventListener("click", () => this.openAgenda(filter));
+    };
+    if (today.waiting) shortcut(`等回复 ${today.waiting}`, "waiting");
+    if (today.decision) shortcut(`待决策 ${today.decision}`, "decision");
+    shortcut("全部行动", "open");
+    if (today.remaining) {
+      const title = parent.createDiv({ cls: "cdh-due-title", text: today.focus.length ? "其余到期行动" : "到期行动" });
+      title.createSpan({ cls: "cdh-muted-text", text: String(today.remaining) });
+      const list = parent.createDiv({ cls: "cdh-due-groups" });
+      renderBatch(list, today.due, 5, group => this.renderGroup(list, group, meeting));
+    }
+  }
+
+  renderGroup(host: HTMLElement, group: DayGroup, meeting: (host: HTMLElement, item: CalendarEventItem) => void, rank?: number): void {
+    const { key, actions, meetings, updates } = group;
+    const parent = host.createDiv({ cls: `cdh-day-project${rank ? " is-focus" : ""}` });
+    const project = key && this.plugin.engine.getCompany(key);
+    const focusedTask = rank && actions.length;
+    if (!focusedTask && key) {
+      const meta = parent.createDiv({ cls: "cdh-day-project-head" });
+      if (rank) meta.createSpan({ cls: "cdh-focus-rank", text: String(rank) });
+      if (project) {
+        const link = meta.createEl("button", { cls: "cdh-day-project-name", text: project.name, attr: { title: "打开项目档案" } });
+        link.addEventListener("click", () => this.openProject(key));
+      } else meta.createSpan({ cls: "cdh-muted-text", text: `${actions[0]?.project ?? key}（未索引）` });
+      if (updates) this.updatesLink(meta, key, updates);
+      if (rank && project) meta.createEl("button", { cls: "cdh-link-btn cdh-plan-add", text: "加行动" })
+        .addEventListener("click", () => new ActionComposer(this.plugin, { key }).open());
+    }
+    if (actions.length) {
+      const list = parent.createDiv({ cls: "cdh-action-list" });
+      if (rank) list.createSpan({ cls: "cdh-focus-rank", text: String(rank) });
+      renderBatch(list, actions, 5, action => this.renderRow(list, { key, action }, () => this.openProject(key), rank ? "focus" : "due"));
+      if (focusedTask && updates) this.updatesLink(list, key, updates);
+    }
+    if (meetings.length) {
+      const show = (list: HTMLElement) => renderBatch(list, meetings, 3, event => meeting(list, event));
+      if (rank || actions.length) {
+        const detail = parent.createEl("details", { cls: "cdh-day-related" });
+        detail.createEl("summary", { text: `待核对纪要 · ${meetings.length} 场` });
+        detail.addEventListener("toggle", () => {
+          if (detail.open && detail.childElementCount === 1) show(detail.createDiv());
+        });
+      } else show(parent);
+    }
+  }
+
+  private updatesLink(host: HTMLElement, key: string, count: number): void {
+    const updates = host.createEl("button", { cls: "cdh-link-btn cdh-day-updates", text: `${count} 条动态` });
+    updates.addEventListener("click", () => this.openProject(key, true));
   }
 
   renderAgenda(parent: HTMLElement, entries: Entry[], date: string | null, full: boolean): void {
-    const today = localDay();
+    const today = localDay(), { plan } = this.plugin.work;
     const box = parent.createDiv({ cls: `cdh-focus-box cdh-action-agenda ${full ? "is-full" : ""}` });
     const filtered = date ? entries.filter(e => e.action.due === date) : entries;
-    const open = filtered.filter(e => !e.action.completedAt);
     const head = box.createDiv({ cls: "cdh-fb-head" });
-    head.createSpan({ cls: "cdh-fb-title", text: `${date ? date.slice(5) + " " : ""}跟进行动${open.length ? ` · ${open.length}` : ""}` });
-    const all = head.createEl("button", { cls: "cdh-link-btn", text: full && !date ? "去看板添加" : "全部行动" });
-    all.addEventListener("click", full && !date ? this.pickProject : this.openAgenda);
-    if (!open.length) box.createDiv({ cls: "cdh-empty-small", text: date ? "当天没有待办" : "在项目档案里添加行动，或点看板卡片上的加号。" });
-    const group = (label: string, items: Entry[]) => {
+    const open = filtered.filter(e => !e.action.completedAt);
+    head.createSpan({ cls: "cdh-fb-title", text: `${date ? date.slice(5) + " " : ""}跟进行动${!full && open.length ? ` · ${open.length}` : ""}` });
+    if (!full || date) {
+      head.createEl("button", { cls: "cdh-link-btn", text: full ? "清除日期" : "全部行动" })
+        .addEventListener("click", () => this.openAgenda(full ? this.filter : "open"));
+    }
+    if (full) this.addAction(head);
+    const group = (host: HTMLElement, label: string, items: Entry[]) => {
       if (!items.length) return;
-      if (label) box.createDiv({ cls: "cdh-action-group", text: `${label} · ${items.length}` });
-      const list = box.createDiv({ cls: "cdh-action-list" });
+      if (label) host.createDiv({ cls: "cdh-action-group", text: `${label} · ${items.length}` });
+      const list = host.createDiv({ cls: "cdh-action-list" });
       renderBatch(list, items, full ? 12 : 5, entry => this.renderRow(list, entry, () => this.openProject(entry.key)));
     };
-    if (!full || date) group("", open);
-    else {
-      group("逾期", open.filter(e => e.action.due && e.action.due < today));
-      group("今天", open.filter(e => e.action.due === today));
-      group("接下来", open.filter(e => e.action.due > today));
-      group("未排期", open.filter(e => !e.action.due));
+    if (!full) {
+      if (!open.length) box.createDiv({ cls: "cdh-empty-small", text: date ? "当天没有待办" : "在「全部行动」里添加下一步。" });
+      group(box, "", open);
+      return;
     }
-    if (full) group("已完成", filtered.filter(e => e.action.completedAt));
+    const counts = { open: open.length, done: filtered.length - open.length, doing: 0, waiting: 0, decision: 0 };
+    for (const { key, action } of open) counts[plan.state(key, action.id)]++;
+    const controls = box.createDiv({ cls: "cdh-action-filters", attr: { role: "group", "aria-label": "筛选行动" } });
+    const rows = box.createDiv({ cls: "cdh-agenda-results" });
+    const draw = () => {
+      const filter = this.filter;
+      for (const btn of Array.from(controls.children)) {
+        btn.setAttribute("aria-pressed", String(btn.getAttribute("data-filter") === filter));
+      }
+      rows.empty();
+      if (!counts[filter]) {
+        const msg = date ? "这一天没有符合条件的行动。" : filter === "done" ? "尚未完成行动。" : filter === "open" ?
+          "没有未完成的行动。点「+ 行动」记下下一步。" : `没有「${actionStateLabels[filter]}」的行动。可在行动菜单中调整状态。`;
+        rows.createDiv({ cls: "cdh-empty-small", text: msg });
+        return;
+      }
+      if (filter === "done") { group(rows, "", filtered.filter(e => e.action.completedAt)); return; }
+      const active = filter === "open" ? open : open.filter(({ key, action }) => plan.state(key, action.id) === filter);
+      if (date) { group(rows, "", active); return; }
+      group(rows, "逾期", active.filter(e => e.action.due && e.action.due < today));
+      group(rows, "今天", active.filter(e => e.action.due === today));
+      group(rows, "接下来", active.filter(e => e.action.due > today));
+      group(rows, "未排期", active.filter(e => !e.action.due));
+    };
+    const names = { open: "待办", ...actionStateLabels, done: "已完成" };
+    for (const id of ["open", "doing", "waiting", "decision", "done"] as const) {
+      const btn = controls.createEl("button", { cls: "cdh-filter-state", attr: { "data-filter": id } });
+      btn.createSpan({ text: names[id] });
+      btn.createSpan({ text: String(counts[id]) });
+      btn.addEventListener("click", () => { this.filter = id; draw(); });
+    }
+    draw();
   }
 }

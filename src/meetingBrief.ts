@@ -6,19 +6,35 @@ import { availableMeetingNote, chooseMeetingProject, currentMeeting, meetingProj
 import { watchMobileEditing } from "./mobileEditing";
 import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
 import { localDay, renderBatch } from "./ui";
-import { compareActions } from "./workflow";
+import { compareActions, dueLabel, type FollowUp } from "./workflow";
+import { actionStateLabels } from "./dayPlan";
 import { noteActions } from "./navigation";
 
 interface BriefActions {
+  actionProject?: string;
   open(path: string, newTab: boolean): void;
   preview(path: string): void;
   project(key: string): void;
+  openAction(key: string, id: string): void;
   followUp(key: string, event: CalendarEventItem): void;
   join(event: CalendarEventItem): void;
 }
 
 export function meetingPhase(event: CalendarEventItem, now = Date.now()): "before" | "during" | "after" {
   return now < event.startMs ? "before" : now < event.endMs ? "during" : "after";
+}
+
+/** An explicit occurrence wins even if the same minutes are later linked elsewhere. */
+export function isMeetingAction(plugin: CdhDealHubPlugin, event: CalendarEventItem, key: string, action: FollowUp): boolean {
+  const occurrence = plugin.work.plan.meeting(key, action.id);
+  if (occurrence !== undefined) return occurrence === event.id;
+  const review = event.review;
+  if (review?.state !== "linked" || !review.path || !action.source) return false;
+  const saved = plugin.work.locations.get(key, action);
+  // A null local path means the original was removed, not that it can be reused.
+  if ((saved ? saved.path : action.source.path) !== review.path) return false;
+  const note = plugin.engine.getNote(review.path);
+  return !!note && note.companyKey === key && availableMeetingNote(note);
 }
 
 type ProjectFile = NoteRecord | AttachmentRecord;
@@ -53,6 +69,7 @@ class MeetingBriefModal extends Modal {
 
   constructor(private plugin: CdhDealHubPlugin, private event: CalendarEventItem, private actions: BriefActions) {
     super(plugin.app);
+    this.choice = actions.actionProject;
   }
 
   onOpen(): void {
@@ -154,7 +171,7 @@ class MeetingBriefModal extends Modal {
       this.contentEl.querySelector<HTMLButtonElement>(".cdh-meeting-project-link")?.focus({ preventScroll: true });
     };
     if (!company) {
-      const hint = phase === "after" ? "选择项目后可查看资料、创建跟进。" : "选择项目后可查看相关资料。";
+      const hint = phase === "after" ? "选择项目后可查看资料、创建跟进。" : "选择项目后可查看待决策和等回复的行动。";
       project.createDiv({ cls: "cdh-fb-title", text: this.choice === "" ? "选择项目" : "未匹配到项目" });
       project.createDiv({ cls: "cdh-muted-text", text: `${hint}选择只对本次有效。` });
       chooseMeetingProject(project, plugin.engine, choose);
@@ -189,10 +206,58 @@ class MeetingBriefModal extends Modal {
           actions.followUp(company.key, current);
         });
       }
+      this.renderActions(event, company.key, phase === "after", localDay(new Date(now)), item => {
+        if (!latest()) return;
+        if (!plugin.settings.followUps[company.key]?.includes(item)) {
+          feedback.setText("行动已变化，请重新打开简报。");
+          feedback.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        this.close();
+        actions.openAction(company.key, item.id);
+      });
       this.renderProject(event, company, feedback, now);
     }
     const footer = root.createDiv({ cls: "cdh-modal-footer" });
     footer.createEl("button", { cls: "cdh-ghost-btn", text: "关闭" }).addEventListener("click", () => this.close());
+  }
+
+  private renderActions(event: CalendarEventItem, key: string, after: boolean, today: string, open: (item: FollowUp) => void): void {
+    const { plugin, contentEl: root } = this;
+    const primary: FollowUp[] = [], other: FollowUp[] = [];
+    let completed = 0;
+    for (const item of plugin.settings.followUps[key] ?? []) {
+      if (after ? isMeetingAction(plugin, event, key, item) :
+          !item.completedAt && plugin.work.plan.state(key, item.id) !== "doing") {
+        primary.push(item);
+        if (item.completedAt) completed++;
+      } else if (!item.completedAt) other.push(item);
+    }
+
+    const list = (host: HTMLElement, items: FollowUp[]) => {
+      renderBatch(host, items.sort(compareActions), 5, item => {
+        const state = item.completedAt ? "done" : plugin.work.plan.state(key, item.id);
+        const row = host.createEl("button", { cls: `cdh-meeting-action is-${state}` });
+        row.createSpan({ cls: "cdh-meeting-state", text: state === "done" ? "已完成" : actionStateLabels[state] });
+        row.createSpan({ cls: "cdh-meeting-action-text", text: item.text });
+        const overdue = !item.completedAt && item.due && item.due < today;
+        row.createSpan({ cls: `cdh-date-text${overdue ? " is-overdue" : ""}`,
+          text: item.completedAt ? (item.due ? `原定 ${item.due}` : "未排期") : dueLabel(item.due, today) });
+        row.addEventListener("click", () => open(item));
+      });
+    };
+    const tasks = root.createDiv({ cls: "cdh-meeting-section cdh-meeting-actions" });
+    tasks.createDiv({ cls: "cdh-fb-title", text: after ?
+      `本次跟进 · ${primary.length - completed} 未完成 · ${completed} 已完成` : `会上确认 · ${primary.length}` });
+    if (primary.length) list(tasks, primary);
+    else tasks.createDiv({ cls: "cdh-muted-text", text: after ?
+      "暂无本次跟进。点「创建跟进」记录下一步。" : "暂无待决策或等回复的行动。" });
+    if (!other.length) return;
+    const more = root.createEl("details", { cls: "cdh-meeting-other" });
+    more.createEl("summary", { text: `项目其他未完成行动 · ${other.length}` });
+    more.addEventListener("toggle", () => {
+      if (more.open && more.childElementCount === 1) list(more, other);
+    });
   }
 
   private renderProject(event: CalendarEventItem, company: CompanyEntity, feedback: HTMLElement, now: number): void {
@@ -210,16 +275,6 @@ class MeetingBriefModal extends Modal {
       exclude.add(inferred.path);
       this.fileRow(history, inferred, `仅供参考 · 同项目未确认 · ${inferred.date}`, feedback);
     }
-    const tasks = root.createDiv({ cls: "cdh-meeting-section" });
-    const items = (plugin.settings.followUps[company.key] ?? []).filter(item => !item.completedAt).sort(compareActions);
-    tasks.createDiv({ cls: "cdh-fb-title", text: `待跟进 · ${items.length}` });
-    const today = localDay(new Date(now));
-    renderBatch(tasks, items, 5, item => {
-      const row = tasks.createDiv({ cls: "cdh-meeting-line" });
-      row.createSpan({ text: item.text });
-      const overdue = item.due && item.due < today;
-      row.createSpan({ cls: `cdh-date-text${overdue ? " is-overdue" : ""}`, text: item.due ? `${overdue ? "逾期 · " : ""}${item.due}` : "未排期" });
-    });
     const updates = root.createDiv({ cls: "cdh-meeting-section" });
     updates.createDiv({ cls: "cdh-fb-title", text: "项目最近更新" });
     const files = recentMeetingUpdates(company, exclude, now);

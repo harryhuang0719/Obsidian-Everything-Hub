@@ -2,10 +2,99 @@ import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
 import type { BoardStage, CompanyEntity } from "./types";
 import { getStageMeta } from "./types";
-import { changeSummary } from "./workflow";
+import { changeSummary, compareActions, type FollowUp } from "./workflow";
+import type { ActionState, FocusRef } from "./dayPlan";
 import { followUpDays, quietProjects } from "./board";
 import { pendingMeeting } from "./meetingArchive";
 import { localDay, renderBatch } from "./ui";
+
+export interface ActionEntry { key: string; action: FollowUp }
+export type ActionFilter = ActionState | "open" | "done";
+
+export function actionEntries(items: Record<string, FollowUp[]>, includeDone: boolean): ActionEntry[] {
+  const entries: ActionEntry[] = [];
+  for (const [key, group] of Object.entries(items)) {
+    for (const action of group) if (includeDone || !action.completedAt) entries.push({ key, action });
+  }
+  return entries.sort((a, b) => compareActions(a.action, b.action));
+}
+
+export function liveFocus(items: Record<string, FollowUp[]>, refs: readonly FocusRef[]): FocusRef[] {
+  return refs.filter(({ key, id }) => !id || (Object.hasOwn(items, key) && items[key].some(a => a.id === id && !a.completedAt)));
+}
+
+export interface DayGroup {
+  key: string;
+  actions: FollowUp[];
+  meetings: CalendarEventItem[];
+  updates: number;
+}
+
+/** One home per signal, not one task per project. Never mark the source read
+ * or claim a meeting because a title or note happens to look similar. */
+export function todayQueue(plugin: CdhDealHubPlugin, day: string, pending: readonly CalendarEventItem[], rail: ReadonlySet<string>) {
+  const { work: { plan, today: { hidden } }, settings: { followUps } } = plugin;
+  const showTasks = !hidden.includes("due"), showFeed = !hidden.includes("feed");
+  const focus: DayGroup[] = [], due: DayGroup[] = [], meetings: DayGroup[] = [];
+  const owners = new Map<string, DayGroup>();
+  const group = (list: DayGroup[], key: string) => {
+    const result: DayGroup = { key, actions: [], meetings: [], updates: 0 };
+    list.push(result);
+    if (key && list !== focus) owners.set(key, result);
+    return result;
+  };
+  const selected = new Set<FollowUp>();
+  if (showTasks) for (const { key, id } of liveFocus(followUps, plan.focus(day))) {
+    const row = group(focus, key);
+    if (id) {
+      const action = followUps[key].find(a => a.id === id)!;
+      selected.add(action);
+      row.actions.push(action);
+    }
+  }
+  let late = 0, dueCount = 0, waiting = 0, decision = 0;
+  const tasks: ActionEntry[] = [];
+  for (const [key, list] of Object.entries(followUps)) {
+    for (const action of list) {
+      if (action.completedAt) continue;
+      const state = plan.state(key, action.id);
+      if (state === "waiting") waiting++;
+      if (state === "decision") decision++;
+      if (!action.due || action.due > day) continue;
+      dueCount++;
+      if (action.due < day) late++;
+      if (showTasks && !selected.has(action)) tasks.push({ key, action });
+    }
+  }
+  // Rank a project by its earliest deadline. A second task stays independently actionable.
+  tasks.sort((a, b) => compareActions(a.action, b.action));
+  for (const { key, action } of tasks) {
+    const row = owners.get(key) ?? group(due, key);
+    row.actions.push(action);
+  }
+  for (const row of focus) if (!owners.has(row.key)) owners.set(row.key, row);
+  if (!hidden.includes("meetings")) {
+    const seen = new Set(rail);
+    for (const event of pending) {
+      if (!pendingMeeting(event) || seen.has(event.id)) continue;
+      seen.add(event.id);
+      const key = event.matchedCompany?.key ?? "";
+      const row = owners.get(key) ?? group(meetings, key);
+      row.meetings.push(event);
+    }
+  }
+  const folded = new Set<string>();
+  if (showFeed) for (const [key, row] of owners) {
+    const changes = plugin.activity.changes.get(key);
+    if (changes?.length && plugin.engine.getCompany(key)) {
+      row.updates = changes.length;
+      folded.add(key);
+    }
+  }
+  return { focus, due, meetings, folded, represented: owners, late, dueCount, remaining: tasks.length, waiting, decision };
+}
+
+export type TodayQueue = ReturnType<typeof todayQueue>;
 
 interface Lead {
   company: CompanyEntity;
@@ -16,7 +105,7 @@ interface Lead {
 }
 
 /** The radar explains the signal, not an invented probability of investment. */
-export function projectRadar(plugin: CdhDealHubPlugin, now: number, limit: number) {
+export function projectRadar(plugin: CdhDealHubPlugin, now: number, limit: number, today?: TodayQueue) {
   const mode = plugin.getVaultMode();
   const quiet = quietProjects(plugin, now);
   const pins = new Set(plugin.settings.pinnedCompanies);
@@ -29,6 +118,7 @@ export function projectRadar(plugin: CdhDealHubPlugin, now: number, limit: numbe
     const changes = plugin.activity.changes.get(key);
     const stale = quiet(company, stage);
     if (stale) waiting++;
+    if (today && (today.represented.has(key) || (changes?.length && !plugin.work.today.hidden.includes("feed")))) continue;
     const important = pins.has(key) || stage === "dd" || stage === "active";
     const edited = Object.hasOwn(plugin.settings.stageOverrides, key);
     if (!changes?.length && !stale && !edited && !pins.has(key)) continue;

@@ -10,7 +10,7 @@ class MarkdownView {}
 const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
-      "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
+      "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "dayPlan", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
       "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
@@ -982,6 +982,136 @@ test("concurrent moves keep both choices; a selected stage supersedes both versi
   await b.sync.refresh(b.data, true);
   assert.equal(b.sync.conflicts.length, 0);
   assert.equal(b.data.stageOverrides.sample, "dd");
+});
+
+test("priorities keep their own order, expire at midnight and carry only by choice across a year boundary", () => {
+  const { api, app } = notebook({ team: false });
+  const plan = new api.WorkspaceMemory(app, "general").plan;
+  const first = { key: "a", id: "same" }, project = { key: "a" }, other = { key: "b", id: "same" };
+  const dec = "2026-12-31", jan = "2027-01-01";
+  plan.toggle(dec, first);
+  plan.toggle(dec, project);
+  plan.toggle(dec, other);
+  plan.move(dec, other, -1);
+  plan.move(dec, first, -1);
+  assert.throws(() => plan.toggle(dec, { key: "fourth" }), /3/);
+  const restored = new api.WorkspaceMemory(app, "general").plan;
+  assert.deepEqual(restored.focus(dec), [first, other, project]);
+  assert.deepEqual(restored.focus(jan), []);
+  assert.deepEqual(restored.yesterday(jan), [first, other, project]);
+  restored.toggle(jan, other);
+  assert.deepEqual(restored.yesterday(jan), [first, project]);
+  assert.deepEqual(new api.WorkspaceMemory(app, "cdh").plan.focus(jan), []);
+  restored.toggle("2027-01-02", project);
+  assert.deepEqual(restored.focus(dec), []);
+  assert.deepEqual(restored.yesterday("2027-01-02"), [other]);
+});
+
+test("local task marks survive deferral and reopening; completion and deletion free exactly their own priority slots", () => {
+  const { api, app } = notebook({ team: true });
+  const plan = new api.DayPlan(app, "cdh"), day = "2026-12-27", now = new Date(2026, 11, 27, 12);
+  const make = project => api.editActions([], project, { kind: "save", text: "private promise", due: "" }, now, "shared-id");
+  const all = { a: make("project alpha"), b: make("project beta") };
+  plan.setState("a", "shared-id", "waiting", "event:2");
+  plan.setState("b", "shared-id", "decision");
+  for (const key of ["a", "b"]) plan.toggle(day, { key, id: "shared-id" });
+  plan.toggle(day, { key: "a" });
+  const edit = kind => { all.a = api.editActions(all.a, "project alpha", { kind, previous: all.a[0] }, now); plan.reconcile(day, all); };
+  edit("later");
+  assert.equal(all.a[0].due, "2026-12-28");
+  assert.equal(plan.state("a", "shared-id"), "waiting");
+  assert.equal(plan.state("b", "shared-id"), "decision");
+  assert.equal(plan.meeting("b", "shared-id"), undefined);
+  edit("toggle");
+  assert.deepEqual(plan.focus(day), [{ key: "b", id: "shared-id" }, { key: "a" }]);
+  edit("toggle");
+  assert.equal(plan.state("a", "shared-id"), "waiting");
+  plan.setState("a", "shared-id", "doing");
+  assert.equal(new api.DayPlan(app, "cdh").meeting("a", "shared-id"), "event:2");
+  assert.deepEqual(Object.keys(all.a[0]).sort(), ["completedAt", "due", "id", "project", "source", "text"]);
+  assert.equal(JSON.stringify(app.loadLocalStorage("cdh-deal-hub:day-plan:cdh:v1")).includes("private promise"), false);
+  edit("remove");
+  assert.equal(plan.meeting("a", "shared-id"), undefined);
+  plan.remove("b", "shared-id");
+  assert.deepEqual(plan.focus(day), [{ key: "a" }]);
+  assert.equal(plan.state("b", "shared-id"), "doing");
+});
+
+test("an unavailable device store must not silently change a priority or its action label", () => {
+  const { api, app } = notebook({ team: false });
+  const day = "2026-12-27", ref = { key: "one", id: "today" };
+  const plan = new api.DayPlan(app, "general");
+  plan.toggle(day, ref);
+  plan.setState(ref.key, ref.id, "waiting");
+  app.saveLocalStorage = () => {};
+  assert.throws(() => plan.toggle(day, ref), /保存/);
+  assert.throws(() => plan.setState(ref.key, ref.id, "decision"), /保存/);
+  assert.deepEqual(plan.focus(day), [ref]);
+  assert.equal(plan.state(ref.key, ref.id), "waiting");
+  app.loadLocalStorage = () => ({ days: { bad: [ref] }, marks: {} });
+  assert.throws(() => new api.DayPlan(app, "general").toggle(day, ref), /读取/);
+});
+
+test("Today folds signals by exact project and occurrence while retaining all due work, hidden-module fallbacks and unread receipts", () => {
+  const { api, app } = notebook({ team: false });
+  const work = new api.WorkspaceMemory(app, "general"), day = "2026-12-27";
+  const item = (id, due = day) => ({ id, text: "相同的行动", due, completedAt: 0 });
+  const followUps = { a: [item("one"), item("two"), item("three", "2026-12-23")], b: [item("one"), item("future", "2027-01-10")], c: [item("todo", "")] };
+  const changes = new Map([["a", [{ path: "A" }, { path: "B" }]], ["b", [{ path: "C" }]], ["else", [{ path: "D" }]]]);
+  const plugin = { work, settings: { followUps }, engine: { getCompany: key => ({ key }) }, activity: { changes } };
+  const meeting = (key, id, state = "pending") => ({ id, summary: "同名周会", matchedCompany: key ? { key } : null, review: { state } });
+  const events = [meeting("a", "first"), meeting("a", "second", "candidate"), meeting("a", "first"), meeting("b", "rail"),
+    meeting("b", "linked", "linked"), meeting("c", "other"), meeting(null, "unknown1"), meeting(null, "unknown2")];
+  const collect = () => api.todayQueue(plugin, day, events, new Set(["rail"]));
+  work.plan.toggle(day, { key: "a", id: "one" });
+  work.plan.toggle(day, { key: "c" });
+  work.plan.setState("a", "one", "decision");
+  work.plan.setState("c", "todo", "waiting");
+  const q = collect();
+  assert.deepEqual(q.focus.map(g => [g.key, g.actions.map(a => a.id)]), [["a", ["one"]], ["c", []]]);
+  assert.deepEqual(q.due.map(g => [g.key, g.actions.map(a => a.id)]), [["a", ["three", "two"]], ["b", ["one"]]]);
+  assert.deepEqual([q.remaining, q.dueCount, q.late, q.waiting, q.decision], [3, 4, 1, 1, 1]);
+  assert.deepEqual(q.due[0].meetings.map(e => e.id), ["first", "second"]);
+  assert.deepEqual(q.focus[1].meetings.map(e => e.id), ["other"]);
+  assert.deepEqual(q.meetings.map(g => g.meetings[0].id), ["unknown1", "unknown2"]);
+  assert.deepEqual(q.folded, new Set(["a", "b"]));
+  assert.equal(q.focus[0].updates, 0);
+  assert.equal(q.due[0].updates, 2);
+  work.today.hidden.push("due");
+  const fallback = collect();
+  assert.equal(fallback.focus.length + fallback.due.length, 0);
+  assert.deepEqual(fallback.meetings.flatMap(g => g.meetings.map(e => e.id)), ["first", "second", "other", "unknown1", "unknown2"]);
+  assert.deepEqual(fallback.folded, new Set(["a"]));
+  work.today.hidden.push("meetings");
+  assert.equal(collect().folded.size, 0);
+  work.today.hidden = ["feed"];
+  assert.equal(collect().due[0].updates, 0);
+  followUps.a[0].completedAt = 123;
+  delete followUps.b;
+  assert.deepEqual(collect().focus.map(g => g.key), ["c"]);
+  assert.deepEqual([...changes.values()].map(group => group.length), [2, 1, 1]);
+});
+
+test("briefs use an explicit occurrence before a confirmed source and never infer a task by meeting title or a reused path", () => {
+  const { api, app, project } = notebook({ team: false });
+  const p = project("小川", ["资料/会议.md"]), work = new api.WorkspaceMemory(app, "general");
+  const note = p.notes[0], source = { label: note.title, mtime: note.mtime, path: note.path };
+  const task = { id: "one", text: "周会", due: "", completedAt: 0, source };
+  const meeting = (id, path, state = "linked") => ({ id, summary: "周会", review: { state, path } });
+  const plugin = { work, engine: { getNote: path => ({ ...note, path }) } };
+  const matches = event => api.isMeetingAction(plugin, event, p.key, task);
+  assert.equal(matches(meeting("first", source.path, "candidate")), false);
+  assert.equal(matches(meeting("first", source.path)), true);
+  assert.equal(api.isMeetingAction(plugin, meeting("first", source.path), "other", task), false);
+  work.locations.track(p.key, task.id, source);
+  work.locations.movePath(source.path, "资料/新名.md");
+  assert.equal(matches(meeting("first", source.path)), false);
+  assert.equal(matches(meeting("first", "资料/新名.md")), true);
+  work.locations.movePath("资料/新名.md");
+  assert.equal(matches(meeting("first", source.path)), false);
+  work.plan.setState(p.key, task.id, "waiting", "second");
+  assert.equal(matches(meeting("second", undefined, "pending")), true);
+  assert.equal(matches(meeting("first", source.path)), false);
 });
 
 test("today promotes live work meetings over all-day, ended and later events", () => {

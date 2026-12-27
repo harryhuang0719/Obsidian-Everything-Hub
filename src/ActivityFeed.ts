@@ -6,6 +6,7 @@ import { localDay, renderBatch } from "./ui";
 import { noteActions } from "./navigation";
 
 type FeedItem = { company: CompanyEntity; item: ProjectChange };
+interface DailyCoverage { projects: ReadonlySet<string>; paths: ReadonlySet<string> }
 const labels: Record<ChangeStatus, string> = { unread: "未读", later: "稍后", read: "已读" };
 
 /** The daily brief and the sheet share one triage path. A view is not a read receipt. */
@@ -25,7 +26,7 @@ export class ActivityFeed {
     this.sheet = preferLater && later.has(key) ? "later" : changes.has(key) ? "unread" : later.has(key) ? "later" : "read";
   }
 
-  render(host: HTMLElement, company?: CompanyEntity, term = ""): void {
+  render(host: HTMLElement, company?: CompanyEntity, term = "", covered?: DailyCoverage): void {
     const { changes, later, reviewed } = this.plugin.activity;
     const sources = { unread: changes, later, read: reviewed };
     const header = host.createDiv({ cls: "cdh-fb-head cdh-feed-head" });
@@ -33,6 +34,7 @@ export class ActivityFeed {
     const toggle = header.createDiv({ cls: "cdh-seg-group cdh-feed-filters" });
     const list = host.createDiv({ cls: "cdh-feed-list" });
     const status = () => company ? this.sheet : this.daily;
+    let showAll = false;
     const render = () => {
       list.empty();
       const state = status();
@@ -41,16 +43,29 @@ export class ActivityFeed {
         button.setAttribute("aria-pressed", String(button.dataset.status === state));
       }
       const items: FeedItem[] = [];
+      let merged = 0;
       for (const [key, group] of sources[state]) {
         if (company && key !== company.key) continue;
+        if (state === "unread" && !showAll && covered?.projects.has(key)) { merged += group.length; continue; }
         const project = this.plugin.engine.getCompany(key);
         if (!project) continue;
         for (const item of group) {
+          if (state === "unread" && !showAll && covered?.paths.has(item.path)) { merged++; continue; }
           if (!term || `${item.label} ${item.member}`.toLowerCase().includes(term)) items.push({ company: project, item });
         }
       }
+      if (state === "unread" && (merged || showAll)) {
+        const more = list.createEl("button", { cls: "cdh-link-btn cdh-merged-updates",
+          text: showAll ? "收起已合并动态" : `已合并 ${merged} 条未读 · 展开全部`, attr: { "aria-expanded": String(showAll) } });
+        more.addEventListener("click", () => {
+          showAll = !showAll;
+          render();
+          list.querySelector<HTMLElement>(".cdh-merged-updates")?.focus({ preventScroll: true });
+        });
+      }
       if (!items.length) {
-        if (!company && state === "unread") this.renderRecent(list);
+        if (merged) return;
+        if (!company && state === "unread") this.renderRecent(list, covered);
         else list.createDiv({ cls: "cdh-day-clear", text: term ? "没有匹配的动态" :
           state === "later" ? "点击动态旁的「稍后」，把它留在这里。" : state === "read" ? "这里保留最近 50 条已读记录。" : "本项目没有未读动态。" });
         return;
@@ -113,13 +128,13 @@ export class ActivityFeed {
     if (status && status !== "read") action("标为已读", "check", () => this.mark(entry, "read"));
   }
 
-  private renderRecent(host: HTMLElement): void {
+  private renderRecent(host: HTMLElement, covered?: DailyCoverage): void {
     const cutoff = Date.now() - 7 * 86400_000;
     const latest: Array<{ company: CompanyEntity; note: NoteRecord }> = [];
     for (const company of this.plugin.engine.getAllCompanies()) {
       let note: NoteRecord | undefined;
       for (const n of company.notes) {
-        if (n.mtime < cutoff || n.path.startsWith("1. Inbox/") || (note && n.mtime <= note.mtime)) continue;
+        if (n.mtime < cutoff || covered?.paths.has(n.path) || n.path.startsWith("1. Inbox/") || (note && n.mtime <= note.mtime)) continue;
         if (this.plugin.activity.later.get(company.key)?.some(item => item.path === n.path)) continue;
         note = n;
       }

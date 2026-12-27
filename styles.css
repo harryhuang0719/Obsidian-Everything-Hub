@@ -730,7 +730,7 @@
 
 /* Agenda: calendar band, day lists and a quieter follow-up column */
 .cdh-date-strip {
-  display: grid; grid-template-columns: repeat(11, minmax(48px, 1fr)); gap: 5px; overflow-x: auto; padding: 4px;
+  display: grid; grid-template-columns: repeat(15, minmax(48px, 1fr)); gap: 5px; overflow-x: auto; padding: 4px;
   border-radius: var(--r-tray); background: var(--cdh-tray-bg); margin: 0 0 20px;
 }
 .cdh-date-cell {
@@ -1541,7 +1541,6 @@ body:is(.has-leading-rail,.has-trailing-rail) .workspace-leaf-content[data-type=
 }
 body.has-trailing-rail .mod-beside-rail .cdh-phone { --cdh-right: 0px; }
 body.has-leading-rail .mod-beside-rail .cdh-phone { --cdh-left: 0px; }
-.cdh-phone .cdh-date-strip { grid-template-columns: repeat(15, minmax(48px, 1fr)); }
 .cdh-phone .cdh-body:not([data-tab="board"]) { padding-bottom: 10px; }
 .cdh-hub-container.cdh-mobile.is-typing > :is(.cdh-nav,.cdh-header) { display: none; }
 .cdh-mobile.is-typing .cdh-body { padding-top: 5px; scroll-padding-bottom: 12px; }
@@ -3258,6 +3257,131 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
   .cdh-stacked:not(.cdh-phone) .cdh-nav .cdh-nav-icon { display: none; }
   .cdh-hub-container.cdh-stacked:not(.cdh-phone) .cdh-nav button.cdh-nav-btn { font-size: 12px; }
 }
+
+/* One daily reading order. The ordinal is the user's priority, independent of stage and deadline. */
+.cdh-day-project, .cdh-day-project .cdh-action-list { min-width: 0; }
+.cdh-day-project { padding-block: 6px; }
+.cdh-day-project + .cdh-day-project { border-top: 1px solid var(--cdh-hairline); }
+.cdh-day-column .cdh-today-due > .cdh-fb-head { gap: 5px; }
+.cdh-hub-container .cdh-today-due button.cdh-plan-focus { --btn-bg: var(--cdh-tint); --btn-ink: var(--cdh-accent); padding-inline: 10px; }
+.cdh-focus-guide, .cdh-focus-summary { font-size: 12.5px; line-height: 1.55; color: var(--cdh-ink-3); }
+.cdh-day-shortcuts, .cdh-due-title, .cdh-day-project-head, .cdh-day-project.is-focus .cdh-action-list {
+  display: flex; align-items: center; min-width: 0; gap: 6px 10px;
+}
+.cdh-day-project.is-focus .cdh-action-list, .cdh-day-shortcuts { flex-wrap: wrap; }
+.cdh-day-project.is-focus .cdh-action-row { flex: 1 1 210px; }
+.cdh-day-project.is-focus .cdh-day-updates, .cdh-day-shortcuts > :last-child { margin-inline-start: auto; }
+.cdh-day-shortcuts { gap: 1px 8px; padding-block: 6px; }
+.cdh-day-shortcuts:has(> :only-child) { padding-block: 1px; }
+.cdh-day-shortcuts button.cdh-link-btn, .cdh-day-project-head button.cdh-link-btn { padding-inline: 3px; }
+.cdh-due-title { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--cdh-hairline-strong); font-size: 14px; font-weight: 650; gap: 6px; }
+.cdh-focus-rank {
+  display: inline-grid; place-items: center; flex: none; min-width: 21px; height: 21px; padding-inline: 4px;
+  font-weight: 680; font-size: 12px; line-height: 1; color: var(--cdh-on-accent); background: var(--cdh-action); border-radius: 6px;
+}
+.cdh-hub-container .cdh-day-project-head button.cdh-day-project-name {
+  flex: 1; min-width: 0; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere;
+  padding: 3px 0; text-align: start; font-size: 13px; font-weight: 650; --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint);
+}
+.cdh-day-project-head .cdh-muted-text { flex: 1; overflow-wrap: anywhere; }
+.cdh-day-project.is-focus button:is(.cdh-day-project-name,.cdh-task-name) { font-size: 14px; font-weight: 620; }
+.cdh-hub-container .cdh-day-column button.cdh-merged-updates {
+  font-size: 12px; padding-inline: 0; text-align: start; max-width: 100%; white-space: normal;
+}
+.cdh-day-related > summary, .cdh-meeting-other > summary { color: var(--cdh-accent); font-size: 12.5px; font-weight: 550; line-height: 1.5; padding-block: 6px; cursor: pointer; }
+.cdh-day-related > summary::marker, .cdh-meeting-other > summary::marker { color: var(--cdh-amber); }
+.cdh-day-project .cdh-action-row { padding-block: 4px; }
+.cdh-day-project .cdh-action-row + .cdh-action-row { border: 0; }
+.cdh-hub-container button.cdh-action-more { --cdh-icon-size: 16px; --btn-ink: var(--cdh-ink-2); --btn-hover: var(--cdh-tint); width: 30px; padding: 0; }
+.cdh-priority-mark, .is-waiting :is(.cdh-task-state,.cdh-meeting-state) { color: var(--cdh-accent); }
+.is-decision :is(.cdh-task-state,.cdh-meeting-state) { color: var(--cdh-pb); }
+.cdh-task-state { font-weight: 620; }
+.cdh-action-row .cdh-task-meta { overflow-wrap: anywhere; }
+.cdh-hub-container .cdh-task-meta button.cdh-open-meeting { padding-inline: 3px; font-size: inherit; }
+.cdh-action-editor .cdh-inline-edit-actions { align-items: center; }
+.cdh-action-editor .cdh-inline-edit-actions select.cdh-action-state { flex: 0 0 auto; min-width: 82px; margin-inline-end: auto; }
+.cdh-action-editor .cdh-action-remove { margin-inline-end: 0; }
+.cdh-action-filters { display: flex; gap: 3px; flex-wrap: wrap; align-items: stretch; padding-block: 4px 8px; border-bottom: 1px solid var(--cdh-hairline); }
+.cdh-hub-container .cdh-action-filters button.cdh-filter-state { font-size: 12.5px; padding-inline: 9px; --btn-ink: var(--cdh-ink-2); }
+.cdh-hub-container .cdh-action-filters button[aria-pressed="true"] { --btn-bg: var(--cdh-action); --btn-hover: var(--cdh-action-hover); --btn-ink: var(--cdh-on-accent); font-weight: 650; }
+.cdh-filter-state span:last-child { font-variant-numeric: tabular-nums; }
+.cdh-action-agenda { container: task-view / inline-size; }
+.cdh-agenda-results > .cdh-empty-small { padding-block: 16px; }
+@container task-view (max-width: 465px) {
+  .cdh-action-filters { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 2px; }
+  .cdh-hub-container .cdh-action-filters button.cdh-filter-state { flex-direction: column; gap: 0; padding: 4px 0; font-size: 12px; min-width: 0; }
+  .cdh-action-agenda .cdh-task-later { display: none; }
+}
+
+/* Pick by task or project; only the results scroll while ranking. */
+.cdh-focus-picker-modal .cdh-focus-picker { display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+.cdh-focus-picker .cdh-priorities:empty, .cdh-focus-picker .cdh-focus-query:disabled, .cdh-focus-picker .cdh-focus-results:empty { display: none; }
+.cdh-focus-picker input.cdh-focus-query { width: 100%; flex: none; min-height: 38px; font-size: 14px; }
+.cdh-focus-picker .cdh-fr-info { min-width: 0; text-align: start; }
+.cdh-focus-picker :is(.cdh-fr-name,.cdh-muted-text) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdh-focus-picker .cdh-order-row { gap: 4px; }
+.cdh-focus-picker .cdh-focus-rank { margin-inline-end: 5px; }
+.cdh-focus-picker .cdh-focus-results { flex: 0 1 auto; min-height: 76px; max-height: min(45dvh, 350px); overflow: auto; overscroll-behavior: contain; }
+.cdh-focus-picker button.cdh-focus-option { justify-content: space-between; width: 100%; text-align: start; padding: 8px; --btn-hover: var(--cdh-tint); --btn-ink: var(--cdh-accent); }
+.cdh-focus-picker .cdh-focus-option:focus-visible { outline-offset: -2px !important; }
+.cdh-focus-picker .cdh-inline-edit-actions { margin: 0; }
+.cdh-focus-picker .cdh-inline-edit-actions .cdh-btn-primary { padding-inline: 22px; }
+.cdh-focus-picker .cdh-priorities { padding-bottom: 5px; border-bottom: 1px solid var(--cdh-hairline); }
+.cdh-focus-picker-modal.is-typing .cdh-focus-picker .cdh-priorities,
+.cdh-focus-picker-modal.cdh-tight-edit .cdh-focus-summary { display: none; }
+
+/* Meeting outcomes stay distinct from this project's other open work. */
+.cdh-meeting-brief { container: brief / inline-size; }
+.cdh-meeting-brief button.cdh-meeting-action {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; width: 100%; min-width: 0; gap: 3px 12px;
+  text-align: start; padding: 7px 2px; white-space: normal; font-size: 13px; --btn-hover: var(--cdh-tint); --btn-ink: var(--cdh-ink-1);
+}
+.cdh-meeting-state { color: var(--cdh-ink-2); font-size: 12px; font-weight: 600; }
+.cdh-meeting-action-text { overflow-wrap: anywhere; }
+.cdh-meeting-action.is-done .cdh-meeting-state { color: var(--cdh-green); }
+.cdh-meeting-action .is-overdue { color: var(--cdh-warn); }
+.cdh-meeting-other[open] { padding-bottom: 6px; }
+@container brief (max-width: 430px) {
+  .cdh-meeting-brief button.cdh-meeting-action { grid-template-columns: auto minmax(0,1fr); align-items: baseline; gap: 2px 10px; }
+  .cdh-meeting-action .cdh-date-text { grid-column: 2; }
+}
+.cdh-hub-container.cdh-mobile button:is(.cdh-action-more,.cdh-filter-state,.cdh-plan-focus,.cdh-add-task,.cdh-day-project-name),
+.cdh-mobile .cdh-task-meta button.cdh-link-btn, .is-mobile .cdh-focus-picker button[class*="cdh-"] { min-width: 44px; min-height: 44px; }
+.cdh-mobile .cdh-day-related > summary, .is-mobile .cdh-meeting-other > summary { padding-block: 12px; }
+.is-mobile .cdh-action-editor .cdh-inline-edit-actions select.cdh-action-state,
+.is-mobile .cdh-focus-picker input.cdh-focus-query { font-size: 16px; min-height: 44px; }
+.cdh-hub-container.cdh-dense .cdh-day-project .cdh-task-name { font-size: var(--cdh-mobile-body); }
+.cdh-dense .cdh-day-project { padding-block: 2px; }
+.cdh-dense .cdh-day-project .cdh-action-row { padding-block: 3px; gap: 4px; }
+.cdh-dense .cdh-day-project .cdh-task-meta { font-size: var(--cdh-mobile-meta); }
+.cdh-dense .cdh-day-project.is-focus .cdh-action-list, .cdh-dense .cdh-day-project-head { gap: 2px 5px; }
+.cdh-dense .cdh-day-shortcuts { gap: 0 4px; padding-block: 0; }
+@media (max-width: 460px), (max-height: 480px) {
+  .cdh-focus-picker-modal .cdh-focus-picker { gap: 5px; }
+  .cdh-focus-picker .cdh-order-row { gap: 2px; }
+  .cdh-focus-picker .cdh-priorities { padding-block: 0; }
+  .cdh-focus-picker-modal.cdh-tight-edit .modal-header { display: none; }
+  .is-mobile .cdh-action-editor .cdh-inline-edit-actions { gap: 4px; }
+  .is-mobile .cdh-action-editor .cdh-inline-edit-actions button { padding-inline: 6px; }
+}
+
+/* Preserve the search hit and 完成 above the iOS keyboard, including landscape. */
+.modal.cdh-focus-picker-modal .cdh-focus-picker .cdh-focus-results { flex-shrink: 1; }
+.modal.cdh-focus-picker-modal.cdh-tight-edit .cdh-focus-picker {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: auto minmax(0,1fr) auto;
+  gap: 4px 8px; padding-block: 4px;
+}
+.cdh-focus-picker-modal.cdh-tight-edit .cdh-inline-edit-actions { grid-area: 1 / 2; }
+.cdh-focus-picker-modal.cdh-tight-edit .cdh-focus-query { grid-area: 1 / 1; }
+.cdh-focus-picker-modal.cdh-tight-edit .cdh-focus-results { grid-area: 2 / 1 / 3 / -1; min-height: 0; }
+.cdh-focus-picker-modal.cdh-tight-edit .cdh-action-error { grid-area: 3 / 1 / 4 / -1; }
+.cdh-hub-container.cdh-mobile .cdh-task-body { position: relative; min-height: 44px; align-content: center; }
+.cdh-hub-container.cdh-mobile .cdh-task-body button.cdh-task-name { min-height: 0; display: block; line-height: 1.45; }
+.cdh-mobile .cdh-task-body button.cdh-task-name::after { position: absolute; inset: 0; content: ""; }
+.cdh-mobile .cdh-task-meta button { position: relative; }
+.cdh-day-project .cdh-task-meta { align-items: center; }
+.cdh-day-section > .cdh-due-title:first-child { margin-top: 0; border-top: none; padding-top: 0; }
+.cdh-day-column > .cdh-today-due:has(.cdh-day-project.is-focus) .cdh-day-shortcuts { margin-top: 3px; }
 
 @media (prefers-reduced-transparency: reduce) {
   .cdh-hub-container :is(.cdh-glass-pill,.cdh-drawer,.cdh-toast) { background: var(--cdh-card-bg); backdrop-filter: none; }

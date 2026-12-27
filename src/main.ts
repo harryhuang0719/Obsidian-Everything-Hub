@@ -683,7 +683,7 @@ export default class CdhDealHubPlugin extends Plugin {
     new AssignNoteModal(this, preset).open();
   }
 
-  public showRelationships(key: string): void {
+  public showRelationships(key: string, notePath?: string): void {
     const open = async (path: string) => {
       const file = this.app.vault.getFileByPath(path);
       if (!file) { new Notice("找不到原件，请检查本机同步状态。"); return; }
@@ -693,7 +693,7 @@ export default class CdhDealHubPlugin extends Plugin {
     new RelationshipModal(this, key, {
       project: next => void this.openProject(next), open: path => void open(path),
       preview: path => openFilePreview(this, path, original => void open(original)),
-    }).open();
+    }, notePath).open();
   }
 
   // A newly created file can become active before Obsidian emits its metadata.
@@ -766,7 +766,7 @@ export default class CdhDealHubPlugin extends Plugin {
       checkCallback: checking => {
         const key = currentProject();
         if (!key || !this.engine.isMetadataReady) return false;
-        if (!checking) this.showRelationships(key);
+        if (!checking) this.showRelationships(key, activeNote()?.path);
         return true;
       },
     });
@@ -799,6 +799,7 @@ export default class CdhDealHubPlugin extends Plugin {
       if (!project) return;
       const path = file.path;
       menu.addItem(item => item.setIcon("folder-open").setTitle("打开所属项目档案").onClick(() => this.openProject(project.key)));
+      menu.addItem(item => item.setIcon("network").setTitle("查看关联笔记图").onClick(() => this.showRelationships(project.key, path)));
       menu.addItem(item => item.setIcon("columns-2").setTitle(this.workspaceFor(project.key) ? "回到项目工作区" : "打开项目工作区")
         .onClick(() => this.openProjectWorkspace(project.key, path)));
       menu.addItem(item => item.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => this.newProjectNote(project.key, { source: path })));

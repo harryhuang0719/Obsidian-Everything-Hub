@@ -4,6 +4,7 @@ import { cleanCompanyDisplay, makeCompanyKey } from "./normalizer";
 import { isNoteTemplate } from "./noteTemplates";
 import type { CompanyEntity, NoteRecord } from "./types";
 import type { VaultProfile } from "./vaultProfile";
+import { NoteNetwork } from "./noteNetwork";
 
 export type RelationGroup = "people" | "links" | "chain" | "peers" | "notes";
 export interface RelationEvidence {
@@ -16,9 +17,10 @@ export interface RelationNode {
   label: string;
   name: string;
   projectKey?: string;
+  note?: NoteRecord;
   evidence: RelationEvidence[];
 }
-export type RelationshipGraph = Record<RelationGroup, RelationNode[]> & { limited: boolean };
+export type RelationshipGraph = Record<RelationGroup, RelationNode[]> & { limited: boolean; network: NoteNetwork };
 
 /** A project can appear both as a business relationship and as a wikilink.
  * Present it once in the overview, retaining both kinds of evidence. */
@@ -32,7 +34,7 @@ export function overviewNodes(graph: RelationshipGraph): RelationNode[] {
       overview[index] = { ...previous, label: `${previous.label} / ${node.label}`, evidence: previous.evidence.concat(node.evidence) };
     }
   }
-  return overview.concat(graph.notes.slice(0, 2));
+  return overview.concat(graph.notes.slice(0, 2).filter(node => !node.projectKey));
 }
 
 // Only named properties create business edges. In particular, company, tags,
@@ -63,19 +65,49 @@ const MAX_NOTES = 512;
 const MAX_EVIDENCE = 32;
 const MAX_LINK_WORK = 100_000;
 
+function usableNote(app: App, note: NoteRecord) {
+  return !note.isIndexOrUtility && !isNoteTemplate(app, note.path) && app.vault.getFileByPath(note.path);
+}
+
+/** Opt-in only. No vault enumeration, full text, unresolved stubs or reverse
+ * link index. Both endpoints must be indexed, usable notes in this vault. */
+export function* buildVaultNetwork(app: App, engine: Pick<VaultIndexEngine, "getNote">,
+  project: CompanyEntity): Generator<void, NoteNetwork> {
+  const network = new NoteNetwork(project, true);
+  const links = app.metadataCache.resolvedLinks;
+  let work = 0;
+  for (const path in links) {
+    if (++work > MAX_LINK_WORK) { network.limited = true; break; }
+    if (work % 128 === 0) yield;
+    const source = engine.getNote(path);
+    if (!source || !usableNote(app, source)) continue;
+    for (const dest in links[path]) {
+      if (++work > MAX_LINK_WORK) { network.limited = true; return network; }
+      if (work % 128 === 0) yield;
+      if (path === dest || !(links[path][dest] > 0)) continue;
+      const target = engine.getNote(dest);
+      if (!target || (!network.files.has(dest) && !usableNote(app, target))) continue;
+      network.link(source, target);
+      if (network.limited) return network;
+    }
+  }
+  return network;
+}
+
 /** One disposable neighborhood. The caller schedules the chunks and can stop
  * advancing the generator when its modal closes. No reverse vault index. */
 export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "getNote" | "getCompany" | "getAllCompanies">,
   profile: Pick<VaultProfile, "canonicalCompany">, project: CompanyEntity): Generator<void, RelationshipGraph> {
-  const graph: RelationshipGraph = { people: [], links: [], chain: [], peers: [], notes: [], limited: false };
+  const graph: RelationshipGraph = { people: [], links: [], chain: [], peers: [], notes: [], limited: false, network: new NoteNetwork(project) };
   const nodes = new Map<string, RelationNode>();
   const own = new Map<string, NoteRecord>();
   const add = (group: RelationGroup, id: string, label: string, name: string, proof: RelationEvidence, projectKey?: string) => {
     const key = `${group}:${id}`;
     let node = nodes.get(key);
     if (!node) {
-      if (graph[group].length >= MAX_NOTES) { graph.limited = true; return; }
+      if (graph[group].length >= (group === "notes" ? MAX_NOTES * 2 : MAX_NOTES)) { graph.limited = true; return; }
       node = { group, name, label, evidence: [], projectKey };
+      if (group === "notes") node.note = proof.target?.path === id ? proof.target : proof.source;
       nodes.set(key, node);
       graph[group].push(node);
     } else if (node.label !== label) {
@@ -86,7 +118,6 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
       node.evidence.push(proof);
     }
   };
-  const usable = (note: NoteRecord) => !note.isIndexOrUtility && !isNoteTemplate(app, note.path) && app.vault.getFileByPath(note.path);
   const property = (source: NoteRecord, field: string, label: string, value: string) => {
     const raw = value.trim();
     const wiki = raw.match(/^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]$/);
@@ -112,10 +143,11 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
     if (i >= MAX_NOTES) { graph.limited = true; break; }
     if (i % 16 === 0) yield;
     const source = project.notes[i];
-    const file = usable(source);
+    const file = usableNote(app, source);
     if (!file) continue;
     if (source.sector === project.sector) sectorSource ??= source;
     own.set(source.path, source);
+    graph.network.addFile(source);
     add("notes", source.path, "项目笔记", source.title, { source, reason: `所属项目：${project.name}` });
     const fm: Record<string, unknown> = app.metadataCache.getFileCache(file)?.frontmatter ?? { participants: source.participants };
     let count = 0;
@@ -138,19 +170,21 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
   if (!own.size) return graph;
 
   // Read outgoing edges first, then stream incoming edges from Obsidian's
-  // existing cache. Keep only incident, resolved, cross-project note pairs.
+  // existing cache. Include same-project links without treating them as project-to-project claims.
   const links = app.metadataCache.resolvedLinks;
   let incident = 0;
   const connect = (local: NoteRecord, path: string, outgoing: boolean) => {
     const other = engine.getNote(path);
     if (!other || other.companyKey === project.key) return;
     if (++incident > 8192) { graph.limited = true; return; }
-    if (!usable(other)) return;
+    if (!usableNote(app, other)) return;
+    if (outgoing) graph.network.link(local, other);
+    else graph.network.link(other, local);
     const company = other.companyKey ? engine.getCompany(other.companyKey) : undefined;
     const label = outgoing ? "本项目链出" : "链入本项目";
     const proof = { reason: label, source: outgoing ? local : other, target: outgoing ? other : local };
     if (company) add("links", company.key, label, company.name, proof, company.key);
-    else add("notes", path, label, other.title, proof);
+    if (graph.network.files.has(path)) add("notes", path, label, other.title, proof, company?.key);
   };
   let work = 0;
   outgoing: for (const [path, local] of own) {
@@ -158,7 +192,10 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
     for (const to in targets) {
       if (++work > MAX_LINK_WORK) { graph.limited = true; break outgoing; }
       if (work % 256 === 0) yield;
-      if (targets[to] > 0 && !own.has(to)) connect(local, to, true);
+      if (to === path || !(targets[to] > 0)) continue;
+      const sibling = own.get(to);
+      if (sibling) graph.network.link(local, sibling);
+      else connect(local, to, true);
     }
   }
   incoming: for (const path in links) {
@@ -187,7 +224,7 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
         for (const target of peer.notes) {
           if (++checked > 16_384) { graph.limited = true; break peers; }
           if (checked % 128 === 0) yield;
-          if (target.sector !== project.sector || !usable(target)) continue;
+          if (target.sector !== project.sector || !usableNote(app, target)) continue;
           add("peers", peer.key, "同赛道", peer.name, { source, target, reason: `看板分类：${project.sector}` }, peer.key);
           break;
         }
@@ -197,5 +234,7 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
   for (const group of [graph.people, graph.links, graph.chain]) {
     group.sort((a, b) => b.evidence.length - a.evidence.length || b.evidence[0].source.dateMs - a.evidence[0].source.dateMs);
   }
+  graph.network.addProperties(graph.people, "people");
+  graph.network.addProperties(graph.chain, "chain");
   return graph;
 }

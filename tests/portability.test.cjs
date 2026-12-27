@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
+      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -329,6 +329,72 @@ test("a stale core template path falls back to the team's designated read-only l
     const other = add(`${place}/来源.md`, "内容");
     await assert.rejects(api.readNoteTemplate(app, profile, place, other.path));
   }
+});
+
+function finishGraph(task) {
+  let result = task.next();
+  while (!result.done) result = task.next();
+  return result.value;
+}
+
+test("project network distinguishes real note links, membership and properties, including same-project reciprocal links", () => {
+  const { api, app, entries, profile, project, library } = notebook({ team: false });
+  const a = project("河岸", ["Active Deals/河岸/记录.md", "Active Deals/河岸/复盘.md"]);
+  const b = project("青山", ["Active Deals/青山/记录.md", "Active Deals/青山/补充.md"]);
+  const c = project("北辰", ["Active Deals/北辰/同赛道.md"]);
+  for (const p of [a, b, c]) for (const n of p.notes) n.sector = p.sector = "Robotics";
+  const [one, two] = a.notes, [three, four] = b.notes;
+  entries.get(two.path).meta = { 参与人: ["方工", "方工"], 供应商: ["青山"] };
+  app.metadataCache.resolvedLinks = {
+    [one.path]: { [two.path]: 3, [one.path]: 2, [three.path]: 1, [four.path]: 0, "失效.md": 1 },
+    [two.path]: { [one.path]: 1 }, [three.path]: { [four.path]: 1 }, [four.path]: { [two.path]: 1 },
+  };
+  app.vault.read = app.vault.cachedRead = () => { throw new Error("no body reads"); };
+  const { engine } = library(a, b, c);
+  const graph = finishGraph(api.buildRelationships(app, engine, profile, a));
+  const net = graph.network, id = n => net.files.get(n.path);
+  assert.notEqual(id(one), id(three));
+  assert.equal(net.neighborhood(id(one)).get(id(two)), "双向");
+  assert.equal(net.neighborhood(id(one)).get(id(three)), "链出");
+  assert.equal(net.neighborhood(id(two)).get(id(four)), "链入");
+  assert.deepEqual(new Set(graph.notes.map(node => node.note.path)), new Set([one.path, two.path, three.path, four.path]));
+  assert.equal(graph.notes.find(node => node.note === four).projectKey, b.key);
+  assert.equal(net.neighborhood(id(two)).get(0), "所属项目");
+  assert.equal(net.links, 4);
+  assert.equal(net.neighborhood(id(three)).has(id(four)), false);
+  assert.equal(net.files.has(c.notes[0].path), false);
+  const person = net.points.findIndex(p => p.kind === "people" && p.name === "方工");
+  assert.deepEqual([...net.neighborhood(person).keys()], [id(two)]);
+  const supplier = net.points.find(p => p.kind === "chain");
+  assert.equal(supplier.relation.evidence[0].reason, "供应商：青山");
+  const vault = finishGraph(api.buildVaultNetwork(app, engine, a));
+  assert.equal(vault.links, 5);
+  assert.equal(vault.neighborhood(vault.files.get(three.path)).get(vault.files.get(four.path)), "链出");
+  assert.ok(vault.edges.every(e => e.kind === "link"));
+  assert.equal(vault.files.has(c.notes[0].path), false);
+  entries.delete(four.path);
+  assert.equal(finishGraph(api.buildVaultNetwork(app, engine, a)).files.has(four.path), false);
+});
+
+test("network caps never insert dangling endpoints or create links for isolated notes", () => {
+  const { api, app, project, profile, library } = notebook({ team: false });
+  const p = project("试验", ["Active Deals/试验/独立笔记.md"]);
+  const { engine } = library(p);
+  const local = finishGraph(api.buildRelationships(app, engine, profile, p)).network;
+  assert.equal(local.files.size, 1);
+  assert.equal(local.links, 0);
+  assert.equal(finishGraph(api.buildVaultNetwork(app, engine, p)).points.length, 0);
+  const many = new api.NoteNetwork(p, true);
+  for (let i = 0; i < 2200; i++) many.link(p.notes[0], { ...p.notes[0], path: `目标${i}.md` });
+  assert.ok(many.limited && many.files.size < 2200);
+  assert.ok(many.edges.every(e => many.points[e.from]?.file && many.points[e.to]?.file));
+  assert.equal(many.points.length, many.links + 1);
+  const cluster = new api.NoteNetwork(p);
+  for (let i = 0; i < 34; i++) cluster.link(p.notes[0], { ...p.notes[0], path: `会议${i}.md` });
+  const first = finishGraph(api.layoutNetwork(cluster));
+  assert.ok(first.every(Number.isFinite));
+  assert.deepEqual(first, finishGraph(api.layoutNetwork(cluster)));
+  assert.equal(new Set(cluster.points.map((_, i) => `${first[2*i]},${first[2*i+1]}`)).size, cluster.points.length);
 });
 
 test("relationship nodes retain real inbound/outbound evidence, separating sector peers from explicit supply claims", () => {

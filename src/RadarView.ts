@@ -125,7 +125,7 @@ export class ContextRadarView extends ItemView {
     actions.createEl("button", { text: "工作区", cls: "cdh-link-btn" })
       .addEventListener("click", () => void this.plugin.openProjectWorkspace(comp.key, source));
     actions.createEl("button", { text: "关系图", cls: "cdh-link-btn" })
-      .addEventListener("click", () => this.plugin.showRelationships(comp.key));
+      .addEventListener("click", () => this.plugin.showRelationships(comp.key, source));
 
     const badges = cHead.createDiv({ cls: "cdh-drawer-badges" });
     badges.createSpan({ text: stMeta.label, cls: "cdh-stage-chip" });

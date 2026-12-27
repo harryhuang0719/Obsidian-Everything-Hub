@@ -838,7 +838,7 @@ export class DealHubView extends ItemView {
     return new ProjectDesk(this.plugin, this.leaf, key, {
       back: () => this.openCompanyDrawer(key), close: () => this.closeCompanyDrawer(),
       switchProject: () => new ProjectSwitcher(this.plugin, this).open(),
-      assign: () => this.plugin.assignNote({ key }), relations: () => this.plugin.showRelationships(key),
+      assign: () => this.plugin.assignNote({ key }), relations: () => this.plugin.showRelationships(key, this.desk?.path),
       copy: link => this.copyLink(link, "笔记链接已复制"), original: path => void this.openNoteFile(path, true),
     }, preferred);
   }
@@ -4371,6 +4371,7 @@ export class DealHubView extends ItemView {
           menu.addItem(i => i.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => {
             this.plugin.newProjectNote(comp.key, { source: n.path });
           }));
+          menu.addItem(i => i.setIcon("network").setTitle("查看关联笔记图").onClick(() => this.plugin.showRelationships(comp.key, n.path)));
           menu.addItem(i => i.setIcon("link").setTitle("复制内部链接").onClick(() =>
             this.copyLink(this.app.fileManager.generateMarkdownLink(file, ""), "笔记链接已复制")));
           menu.addItem(i => i.setIcon("square-arrow-out-up-right").setTitle("在新标签页打开").onClick(() => {

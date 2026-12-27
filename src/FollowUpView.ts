@@ -30,6 +30,8 @@ export class FollowUpView {
     private openSource: (path: string) => void,
   ) {}
 
+  hasDraft(key: string): boolean { return this.drafts.has(key); }
+
   entries(): Entry[] {
     const entries: Entry[] = [];
     for (const [key, list] of Object.entries(this.plugin.settings.followUps)) {
@@ -116,7 +118,7 @@ export class FollowUpView {
       const list = host.createDiv({ cls: "cdh-action-list" });
       renderBatch(list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), true));
     } else if (!draft && !done) {
-      host.createDiv({ cls: "cdh-muted-text", text: "安排跟进日期后，可在日程中查看。" });
+      add.title = "添加跟进行动并安排日程";
     }
     if (done) {
       const toggle = host.createEl("button", { cls: "cdh-link-btn cdh-completed-toggle", text: `${this.showDone ? "收起" : "查看"}已完成 · ${done}`,

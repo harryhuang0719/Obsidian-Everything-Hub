@@ -1,7 +1,7 @@
 import { Modal, TFile, TFolder, setIcon } from "obsidian";
 import { DASHBOARD_ROOT } from "./runtime";
 import type CdhDealHubPlugin from "./main";
-import type { BoardPreset } from "./workspaceMemory";
+import { todayLayout, type BoardPreset, type TodayBlock } from "./workspaceMemory";
 import { SCOPE_LABELS, SORT_LABELS } from "./board";
 import { getStageMeta } from "./types";
 import { watchMobileEditing } from "./mobileEditing";
@@ -146,4 +146,73 @@ export class WorkspaceTools extends Modal {
     this.stopEditing?.();
     this.contentEl.empty();
   }
+}
+
+/** Changes are provisional until Apply, including a reset or a visibility toggle. */
+export class TodayLayoutModal extends Modal {
+  constructor(private plugin: CdhDealHubPlugin, private applied: () => void) { super(plugin.app); }
+
+  onOpen(): void {
+    const root = this.contentEl, work = this.plugin.work;
+    this.setTitle("今日布局");
+    this.modalEl.addClass("cdh-note-sheet");
+    root.addClass("cdh-intake-modal", "cdh-work-tools", "cdh-today-settings");
+    const general = work.mode === "general";
+    const names: Record<TodayBlock, string> = {
+      due: "优先处理", projects: general ? "Eigen 进展" : "重点项目", meetings: "待核对纪要",
+      inbox: "待整理文件", feed: general ? "项目与空间动态" : "团队与项目动态",
+    };
+    root.createDiv({ cls: "cdh-modal-desc", text: "仅此设备和当前库。日程与提醒固定在上方，无内容的模块自动略过。" });
+    let draft = todayLayout(work.mode, work.today);
+    const list = root.createDiv({ cls: "cdh-order-list" });
+    const message = root.createDiv({ cls: "cdh-tool-message", attr: { role: "status" } });
+    const render = () => {
+      list.empty();
+      draft.order.forEach((id, index) => {
+        const row = list.createDiv({ cls: "cdh-tool-item cdh-order-row", attr: { "data-block": id } });
+        const label = row.createEl("label");
+        const visible = label.createEl("input", { type: "checkbox" });
+        visible.checked = !draft.hidden.includes(id);
+        label.createSpan({ text: names[id] });
+        visible.addEventListener("change", () => {
+          if (visible.checked) draft.hidden = draft.hidden.filter(other => other !== id);
+          else draft.hidden.push(id);
+          message.setText(`${visible.checked ? "显示" : "隐藏"}「${names[id]}」`);
+        });
+        for (const step of [-1, 1]) {
+          const to = index + step;
+          const title = `${step < 0 ? "上移" : "下移"}${names[id]}`;
+          const button = row.createEl("button", { cls: "cdh-order-move", attr: { "aria-label": title, title, "data-step": String(step) } });
+          setIcon(button, step < 0 ? "chevron-up" : "chevron-down");
+          button.disabled = to < 0 || to >= draft.order.length;
+          button.addEventListener("click", () => {
+            draft.order[index] = draft.order[to];
+            draft.order[to] = id;
+            render();
+            const next = list.children[to];
+            const control = next.querySelector<HTMLElement>(`[data-step="${step}"]:not(:disabled)`) ?? next.querySelector<HTMLElement>("button:not(:disabled)");
+            control?.focus({ preventScroll: true });
+            next.scrollIntoView({ block: "nearest" });
+            message.setText(`「${names[id]}」已移至第 ${to + 1} 位`);
+          });
+        }
+      });
+    };
+    render();
+    const footer = root.createDiv({ cls: "cdh-modal-footer" });
+    footer.createEl("button", { cls: "cdh-link-btn cdh-layout-default", text: "恢复默认" }).addEventListener("click", () => {
+      draft = todayLayout(work.mode);
+      render();
+      message.setText("已恢复默认顺序和显示项，应用后生效。");
+    });
+    footer.createEl("button", { cls: "cdh-btn-secondary cdh-layout-cancel", text: "取消" }).addEventListener("click", () => this.close());
+    footer.createEl("button", { cls: "cdh-btn-primary cdh-layout-apply", text: "应用" }).addEventListener("click", () => {
+      if (work !== this.plugin.work) { this.close(); return; }
+      work.setToday(draft);
+      this.close();
+      this.applied();
+    });
+  }
+
+  onClose(): void { this.contentEl.empty(); }
 }

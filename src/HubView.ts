@@ -6,16 +6,17 @@ import { ActivityFeed } from "./ActivityFeed";
 import { eigenHeadline, eigenUpdates } from "./eigen";
 import { MeetingReviewModal, pendingMeeting, reviewLabel } from "./meetingArchive";
 import type { BoardPosition, BoardPreset, MobilePlace } from "./workspaceMemory";
-import { WorkspaceTools } from "./workspaceTools";
+import { TodayLayoutModal, WorkspaceTools } from "./workspaceTools";
 import { focusMeeting, projectRadar, renderWeek } from "./workday";
 import { renderEigenDesk, renderEigenDigest } from "./EigenDesk";
 import { openMeetingBrief } from "./meetingBrief";
 import { renderProjectTrail } from "./projectTrail";
 import { ProjectDesk } from "./projectDesk";
+import { ProjectSwitcher } from "./QuickModal";
 import { canPreview, openFilePreview } from "./filePreview";
 import { LaneLayout } from "./laneLayout";
 import { changeSummary, dueLabel } from "./workflow";
-import { actionable, formatFileSize, localDay, renderBatch } from "./ui";
+import { actionable, formatFileSize, localDay, projectHeading, renderBatch } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
 import { CalendarEventItem } from "./calendarService";
 import { macCalendar, mobile, phone, modKey, shortcut } from "./runtime";
@@ -54,6 +55,11 @@ export const VIEW_TYPE_HUB = "cdh-deal-hub-view";
 export type TabId = "today" | "board" | "agenda" | "search" | "team" | "archive";
 type BoardSubMode = "kanban" | "sectors";
 export type DetailTab = "notes" | "files" | "updates" | "review" | "timeline" | "materials";
+type ProjectLocation = NonNullable<MobilePlace["sheet"]> & {
+  query: string;
+  page: number;
+  meetingsOpen: boolean;
+};
 type ArchiveFeedFilter = "all" | "owner" | "attachments" | "review" | "eigen" | "quant" | "deals";
 
 const INITIAL_SEARCH: SearchFilter = {
@@ -259,7 +265,9 @@ export class DealHubView extends ItemView {
   private stopEditing?: () => void;
   private detailTimer?: number;
   private returnFocus: HTMLElement | null = null;
-  private drawerHistory: string[] = [];
+  private drawerHistory: ProjectLocation[] = [];
+  private detailPage = 1;
+  private meetingsOpen = false;
   private detailTab: DetailTab = "notes";
   private detailQuery = "";
   private actions: FollowUpView;
@@ -799,6 +807,7 @@ export class DealHubView extends ItemView {
   }
 
   public get activeProjectKey(): string | null { return this.selectedCompanyKey; }
+  public hasProjectDraft(key: string): boolean { return this.memoDrafts.has(key) || this.actions.hasDraft(key); }
 
   private showActions(menu: Menu, button: HTMLButtonElement): void {
     const { right, bottom } = button.getBoundingClientRect();
@@ -828,6 +837,7 @@ export class DealHubView extends ItemView {
   private makeDesk(key: string, preferred?: string): ProjectDesk {
     return new ProjectDesk(this.plugin, this.leaf, key, {
       back: () => this.openCompanyDrawer(key), close: () => this.closeCompanyDrawer(),
+      switchProject: () => new ProjectSwitcher(this.plugin, this).open(),
       assign: () => this.plugin.assignNote({ key }), relations: () => this.plugin.showRelationships(key),
       copy: link => this.copyLink(link, "笔记链接已复制"), original: path => void this.openNoteFile(path, true),
     }, preferred);
@@ -837,17 +847,19 @@ export class DealHubView extends ItemView {
     this.selectProject(companyKey, tab);
   }
 
-  private selectProject(companyKey: string, tab: DetailTab, desk?: ProjectDesk): void {
+  private selectProject(companyKey: string, tab: DetailTab, desk?: ProjectDesk, restore?: ProjectLocation): void {
     if (!this.engine.getCompany(companyKey)) {
       new Notice("找不到对应档案，请刷新索引后再试。");
       return;
     }
+    this.drawerEl.querySelector<HTMLTextAreaElement>(".cdh-memo-input:focus")?.blur();
     const onLeft = this.split && this.bodyEl.contains(this.rootEl.ownerDocument.activeElement);
-    if (!this.selectedCompanyKey || onLeft) {
+    if (!this.selectedCompanyKey || (onLeft && !restore)) {
       this.returnFocus = this.rootEl.ownerDocument.activeElement as HTMLElement | null;
       this.drawerHistory = [];
-    } else if (companyKey !== this.selectedCompanyKey) {
-      this.drawerHistory.push(this.selectedCompanyKey);
+    } else if (!restore && companyKey !== this.selectedCompanyKey) {
+      this.drawerHistory.push({ key: this.selectedCompanyKey, tab: this.detailTab, top: this.drawerEl.scrollTop,
+        query: this.detailQuery, page: this.detailPage, meetingsOpen: this.meetingsOpen, desk: !!this.desk, note: this.desk?.path });
       if (this.drawerHistory.length > 16) this.drawerHistory.shift();
     }
     this.desk?.dispose();
@@ -855,15 +867,17 @@ export class DealHubView extends ItemView {
     this.rootEl.toggleClass("cdh-work-mode", !!desk);
     this.plugin.work.visit("project", companyKey);
     this.activityFeed.selectProject(companyKey, tab === "updates" && this.activeTab === "board" && this.boardFilters.scope === "later");
-    this.detailQuery = "";
+    this.detailQuery = restore?.query ?? "";
+    this.detailPage = restore?.page ?? 1;
+    this.meetingsOpen = restore?.meetingsOpen ?? false;
     this.detailTab = tab;
     this.selectedCompanyKey = companyKey;
     this.syncDrawerMode();
     this.panelObserver?.observe(this.rootEl);
     this.renderDrawer();
-    this.lastSheetTop = this.drawerEl.scrollTop = 0;
+    this.lastSheetTop = this.drawerEl.scrollTop = restore?.top ?? 0;
     this.drawerEl.querySelector<HTMLElement>(desk ? ".cdh-desk-back" : ".cdh-drawer-close")?.focus({ preventScroll: true });
-    if (this.detailTab !== "notes") this.revealLibrary();
+    if (!restore && this.detailTab !== "notes") this.revealLibrary();
     this.syncSelectedCardHighlight();
     if (!desk && this.behindDirty) this.scheduleRender();
   }
@@ -918,7 +932,7 @@ export class DealHubView extends ItemView {
     if (!this.selectedCompanyKey) return;
     if (this.detailTimer) window.clearTimeout(this.detailTimer);
     this.drawerEl.querySelector<HTMLTextAreaElement>(".cdh-memo-input:focus")?.blur();
-    const originKey = this.drawerHistory[0] ?? this.selectedCompanyKey;
+    const originKey = this.drawerHistory[0]?.key ?? this.selectedCompanyKey;
     const origin = this.returnFocus;
     this.desk?.dispose();
     this.desk = undefined;
@@ -1441,83 +1455,110 @@ export class DealHubView extends ItemView {
     };
     if (this.weekOpen) toggleWeek();
     weekly.addEventListener("click", () => { this.weekOpen = !this.weekOpen; toggleWeek(); });
+    const customize = bar.createEl("button", { cls: "cdh-link-btn cdh-configure-day", attr: {
+      "aria-label": "调整今日布局", "aria-haspopup": "dialog", title: "调整今日模块顺序和显示内容",
+    } });
+    addSvgIcon(customize, "sliders-horizontal", "cdh-xs-svg");
+    customize.createSpan({ text: "布局" });
+    customize.addEventListener("click", () => new TodayLayoutModal(plugin, () => {
+      if (this.activeTab !== "today" || !this.rootEl.isConnected) return;
+      this.renderBody();
+      this.bodyEl.querySelector<HTMLElement>(".cdh-configure-day")?.focus({ preventScroll: true });
+    }).open());
 
     const layout = this.bodyEl.createDiv({ cls: "cdh-today-layout" });
     const left = layout.createDiv({ cls: "cdh-day-column" });
-    const right = layout.createDiv({ cls: "cdh-day-column" });
-    const actions = left.createDiv({ cls: "cdh-day-section cdh-today-due" });
-    this.actions.renderDue(actions, due);
-    if (general) {
-      renderEigenDigest(left, plugin, { open: (path, tab) => void this.openNoteFile(path, tab), all: () => {
-        this.boardFilters = clearFilters();
-        this.eigenRecent = true;
-        this.phoneLane = "dd";
-        this.focusLane("dd");
-      } });
-      const digest = left.querySelector<HTMLElement>(".cdh-eigen-digest .cdh-fb-head");
-      digest?.createEl("button", { text: "工作台", cls: "cdh-link-btn cdh-open-desk" }).addEventListener("click", () => this.showEigenDesk());
-    } else this.renderProjectRadar(left, now);
-
-    // The latest meetings already have controls on the rail. Surface candidates
-    // and earlier outstanding meetings here, not a second copy of the same cards.
-    const onRail = new Set<string>();
-    if (!this.todayCalendarCollapsed) {
-      const previous = events.filter(e => e.isPast);
-      const visible = this.bodyEl.clientWidth >= (phone ? 820 : 1181) ? 2 : 1;
-      for (const event of previous.slice(-visible)) onRail.add(event.id);
-    }
-    const queue = pending.filter(e => !onRail.has(e.id) || e.review?.state === "candidate");
-    if (queue.length) {
-      const section = right.createDiv({ cls: "cdh-day-section cdh-daily-meetings" });
-      const head = section.createDiv({ cls: "cdh-fb-head" });
-      head.createSpan({ cls: "cdh-block-title", text: "待核对纪要" });
-      head.createEl("button", { cls: "cdh-link-btn", text: `全部 ${pending.length} 场` }).addEventListener("click", () => this.openAgenda("pending"));
-      renderBatch(section, queue, phone ? 2 : 4, event => {
-        const row = section.createDiv({ cls: "cdh-daily-row" });
-        const time = row.createDiv({ cls: "cdh-daily-time" });
-        time.createSpan({ text: event.dateStr.slice(5) });
-        time.createSpan({ text: event.startTime, cls: "cdh-muted-text" });
-        const body = row.createEl("button", { cls: "cdh-fr-info cdh-day-meeting" });
-        body.createSpan({ cls: "cdh-fr-name", text: event.summary });
-        const candidate = event.review?.candidates[0];
-        const note = candidate && this.engine.getNote(candidate.path);
-        const context = note ? `候选：${note.title}` : event.matchedCompany?.name || event.calendarName;
-        if (context) body.createSpan({ cls: "cdh-muted-text", text: context });
-        body.addEventListener("click", () => this.showBrief(event));
-        this.addReviewButton(row, event);
-      });
-    }
-    if (inbox.length) {
-      const intake = right.createDiv({ cls: "cdh-day-section cdh-daily-inbox" });
-      const head = intake.createDiv({ cls: "cdh-fb-head" });
-      head.createSpan({ text: `待整理文件 · ${inbox.length}`, cls: "cdh-block-title" });
-      head.createEl("button", { text: "去归档", cls: "cdh-link-btn" }).addEventListener("click", () => this.openInbox());
-      for (const item of inbox.slice(0, 3)) {
-        const row = intake.createEl("button", { cls: "cdh-recent-file", attr: { title: item.path } });
-        row.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
-        row.createSpan({ text: item.name, cls: "cdh-fr-name" });
-        row.createSpan({ text: formatTimeAgo(item.mtime), cls: "cdh-muted-text" });
-        row.addEventListener("click", e => {
-          if (canPreview(item.path) && !e.ctrlKey && !e.metaKey) this.preview(item.path);
-          else void this.openNoteFile(item.path, e.metaKey || e.ctrlKey);
-        });
+    const { order, hidden } = plugin.work.today;
+    for (const id of order) {
+      if (hidden.includes(id)) continue;
+      const before = left.childElementCount;
+      if (id === "due" && due.length) {
+        const actions = left.createDiv({ cls: "cdh-day-section cdh-today-due" });
+        this.actions.renderDue(actions, due);
+      } else if (id === "projects") {
+        if (general) {
+          renderEigenDigest(left, plugin, { open: (path, tab) => void this.openNoteFile(path, tab), all: () => {
+            this.boardFilters = clearFilters();
+            this.eigenRecent = true;
+            this.phoneLane = "dd";
+            this.focusLane("dd");
+          } });
+          const digest = left.querySelector<HTMLElement>(".cdh-eigen-digest .cdh-fb-head");
+          digest?.createEl("button", { text: "工作台", cls: "cdh-link-btn cdh-open-desk" }).addEventListener("click", () => this.showEigenDesk());
+        } else this.renderProjectRadar(left, now);
+      } else if (id === "meetings" && pending.length) {
+        // The latest meetings already have controls on the rail. Surface candidates
+        // and earlier outstanding meetings here, not a second copy of the same cards.
+        const onRail = new Set<string>();
+        if (!this.todayCalendarCollapsed) {
+          const previous = events.filter(e => e.isPast);
+          const visible = this.bodyEl.clientWidth >= (phone ? 820 : 1181) ? 2 : 1;
+          for (const event of previous.slice(-visible)) onRail.add(event.id);
+        }
+        const queue = pending.filter(e => !onRail.has(e.id) || e.review?.state === "candidate");
+        if (queue.length) {
+          const section = left.createDiv({ cls: "cdh-day-section cdh-daily-meetings" });
+          const head = section.createDiv({ cls: "cdh-fb-head" });
+          head.createSpan({ cls: "cdh-block-title", text: "待核对纪要" });
+          head.createEl("button", { cls: "cdh-link-btn", text: `全部 ${pending.length} 场` }).addEventListener("click", () => this.openAgenda("pending"));
+          renderBatch(section, queue, phone ? 2 : 4, event => {
+            const row = section.createDiv({ cls: "cdh-daily-row" });
+            const time = row.createDiv({ cls: "cdh-daily-time" });
+            time.createSpan({ text: event.dateStr.slice(5) });
+            time.createSpan({ text: event.startTime, cls: "cdh-muted-text" });
+            const body = row.createEl("button", { cls: "cdh-fr-info cdh-day-meeting" });
+            body.createSpan({ cls: "cdh-fr-name", text: event.summary });
+            const candidate = event.review?.candidates[0];
+            const note = candidate && this.engine.getNote(candidate.path);
+            const context = note ? `候选：${note.title}` : event.matchedCompany?.name || event.calendarName;
+            if (context) body.createSpan({ cls: "cdh-muted-text", text: context });
+            body.addEventListener("click", () => this.showBrief(event));
+            this.addReviewButton(row, event);
+          });
+        }
+      } else if (id === "inbox" && inbox.length) {
+        const intake = left.createDiv({ cls: "cdh-day-section cdh-daily-inbox" });
+        const head = intake.createDiv({ cls: "cdh-fb-head" });
+        head.createSpan({ text: `待整理文件 · ${inbox.length}`, cls: "cdh-block-title" });
+        head.createEl("button", { text: "去归档", cls: "cdh-link-btn" }).addEventListener("click", () => this.openInbox());
+        for (const item of inbox.slice(0, 3)) {
+          const row = intake.createEl("button", { cls: "cdh-recent-file", attr: { title: item.path } });
+          row.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
+          row.createSpan({ text: item.name, cls: "cdh-fr-name" });
+          row.createSpan({ text: formatTimeAgo(item.mtime), cls: "cdh-muted-text" });
+          row.addEventListener("click", e => {
+            if (canPreview(item.path) && !e.ctrlKey && !e.metaKey) this.preview(item.path);
+            else void this.openNoteFile(item.path, e.metaKey || e.ctrlKey);
+          });
+        }
+      } else if (id === "feed") {
+        if (phone && before) {
+          const details = left.createEl("details", { cls: "cdh-phone-feed" });
+          details.createEl("summary", { text: unread ? `项目动态 · ${unread} 个项目有更新` : general ? "项目与空间动态" : "团队与项目动态" });
+          const host = details.createDiv({ cls: "cdh-day-section" });
+          const populate = () => {
+            this.feedExpanded = details.open;
+            if (details.open && !host.childElementCount) this.activityFeed.render(host);
+            if (!details.open) host.empty();
+          };
+          details.open = this.feedExpanded;
+          if (this.feedExpanded) populate();
+          details.addEventListener("toggle", populate);
+        } else this.activityFeed.render(left.createDiv({ cls: "cdh-day-section" }));
       }
+      if (left.childElementCount > before) (left.lastElementChild as HTMLElement).dataset.todayBlock = id;
     }
-    const feed = !due.length && left.childElementCount === 1 ? left : right;
-    if (phone && feed === right && right.childElementCount) {
-      const details = right.createEl("details", { cls: "cdh-phone-feed" });
-      details.createEl("summary", { text: unread ? `项目动态 · ${unread} 个项目有更新` : "项目与空间动态" });
-      const host = details.createDiv({ cls: "cdh-day-section" });
-      const populate = () => {
-        this.feedExpanded = details.open;
-        if (details.open && !host.childElementCount) this.activityFeed.render(host);
-        if (!details.open) host.empty();
-      };
-      details.open = this.feedExpanded;
-      if (this.feedExpanded) populate();
-      details.addEventListener("toggle", populate);
-    } else this.activityFeed.render(feed.createDiv({ cls: "cdh-day-section" }));
-    if (!right.childElementCount) { right.remove(); layout.addClass("is-single"); }
+    // Keep the same reading and tab order when a wide pane becomes a single
+    // column. Empty modules never reserve a slot or leave a divider behind.
+    const count = left.childElementCount;
+    if (count < 2) {
+      layout.addClass("is-single");
+      if (!count) left.createDiv({ cls: "cdh-day-clear", text: "暂无可显示的内容。可在「布局」中选择其他模块。" });
+    } else {
+      const right = layout.createDiv({ cls: "cdh-day-column" });
+      const split = left.firstElementChild?.getAttribute("data-today-block") === "feed" ? 1 : Math.ceil(count / 2);
+      while (left.childElementCount > split) right.prepend(left.lastElementChild!);
+    }
     const resume = this.bodyEl.createDiv({ cls: "cdh-resume" });
     layout.before(resume);
     this.refreshRecents();
@@ -3962,17 +4003,22 @@ export class DealHubView extends ItemView {
       const back = head.createEl("button", { cls: "cdh-sheet-icon-btn", attr: { "aria-label": "返回上一份档案" } });
       setIcon(back, "arrow-left");
       back.addEventListener("click", () => {
-        const previous = this.drawerHistory.pop()!;
-        if (!this.engine.getCompany(previous)) { this.closeCompanyDrawer(); return; }
-        this.selectedCompanyKey = previous;
-        this.openCompanyDrawer(previous);
+        while (this.drawerHistory.length) {
+          const previous = this.drawerHistory.pop()!;
+          if (!this.engine.getCompany(previous.key)) continue;
+          const desk = previous.desk ? this.makeDesk(previous.key, previous.note) : undefined;
+          // Reopen only the companion panel, not its native editor.
+          this.selectProject(previous.key, previous.tab, desk, previous);
+          return;
+        }
+        this.closeCompanyDrawer();
       });
     }
     const titleWrap = head.createDiv({ cls: "cdh-drawer-title-wrap" });
-    titleWrap.createEl("h2", { text: comp.name, cls: "cdh-drawer-title", attr: { title: comp.name } });
+    projectHeading(titleWrap, comp.name, () => new ProjectSwitcher(this.plugin, this).open());
     const subMeta = titleWrap.createDiv({ cls: "cdh-drawer-aliases" });
     subMeta.setText(
-      [comp.sector, comp.subsector, `${comp.noteCount} 篇`, comp.attachmentCount ? `${comp.attachmentCount} 附件` : ""]
+      [effMeta.shortLabel, comp.subsector || comp.sector, `${comp.noteCount} 篇`, comp.attachmentCount ? `${comp.attachmentCount} 附件` : ""]
         .filter(Boolean)
         .join(" · ")
     );
@@ -4049,6 +4095,47 @@ export class DealHubView extends ItemView {
       this.showActions(menu, more);
     });
 
+    const latest = comp.notes[0];
+    const progress = this.drawerEl.createDiv({ cls: "cdh-project-progress" });
+    const progressHead = progress.createDiv({ cls: "cdh-fb-head" });
+    progressHead.createSpan({ text: "最新进展", cls: "cdh-fb-title" });
+    progressHead.createSpan({ text: `${latest.date || localDay(new Date(latest.mtime))} · ${latest.member}`, cls: "cdh-muted-text" });
+    const latestNote = progress.createEl("button", { cls: "cdh-progress-note", attr: { title: latest.path } });
+    addSvgIcon(latestNote, "file-text", "cdh-nav-icon");
+    latestNote.createSpan({ text: latest.title });
+    addSvgIcon(latestNote, "arrow-up-right", "cdh-xs-svg");
+    latestNote.addEventListener("click", e => this.openNoteFile(latest.path, e.metaKey || e.ctrlKey));
+    if (comp.stageNote && comp.stageNote !== latest.title) {
+      const stage = progress.createDiv({ cls: "cdh-drawer-stage", text: comp.stageNote });
+      if (comp.stageNote.length > 88) {
+        stage.addClass("is-brief");
+        const more = progress.createEl("button", { cls: "cdh-link-btn cdh-expand-progress", text: "展开进展", attr: { "aria-expanded": "false" } });
+        more.addEventListener("click", () => {
+          const collapsed = stage.classList.toggle("is-brief");
+          more.setAttribute("aria-expanded", String(!collapsed));
+          more.setText(collapsed ? "展开进展" : "收起进展");
+        });
+      }
+    }
+
+    const actionPanel = this.drawerEl.createDiv({ cls: "cdh-follow-ups" });
+    this.actions.renderProject(actionPanel, comp);
+
+    const trail = this.drawerEl.createDiv({ cls: "cdh-project-links", attr: { role: "group", "aria-label": "快速查看资料" } });
+    for (const [id, label] of [["notes", "笔记列表"], ["timeline", "时间线"], ["materials", "材料"]] as const) {
+      const link = trail.createEl("button", { cls: "cdh-link-btn", attr: { "data-library": id } });
+      addSvgIcon(link, id === "notes" ? "file-text" : id === "timeline" ? "history" : "folder-open", "cdh-xs-svg");
+      link.createSpan({ text: label });
+      link.addEventListener("click", () => {
+        this.drawerEl.querySelector<HTMLElement>(`.cdh-library-controls [data-section="${id}"]`)?.click();
+        this.revealLibrary();
+      });
+    }
+    const relations = trail.createEl("button", { cls: "cdh-link-btn cdh-project-map", attr: { "aria-haspopup": "dialog" } });
+    addSvgIcon(relations, "network", "cdh-xs-svg");
+    relations.createSpan({ text: "关系图" });
+    relations.addEventListener("click", () => this.plugin.showRelationships(comp.key));
+
     const updates = this.plugin.activity.changes.get(comp.key) ?? [];
     const later = this.plugin.activity.later.get(comp.key)?.length ?? 0;
     if (updates.length || later) {
@@ -4064,7 +4151,7 @@ export class DealHubView extends ItemView {
 
     const stageBox = this.drawerEl.createDiv({ cls: "cdh-drawer-stage-picker" });
     const stageHead = stageBox.createDiv({ cls: "cdh-drawer-stage-head" });
-    stageHead.createSpan({ text: `${isGeneral ? "看板位置" : "项目阶段"} · ${effMeta.label}`, cls: "cdh-drawer-sec-label" });
+    stageHead.createSpan({ text: isGeneral ? "看板位置" : "项目阶段", cls: "cdh-drawer-sec-label" });
 
     const movableCount = this.plugin.getMovableFileCount(comp, effStage);
     if (!isGeneral && movableCount > 0 && effStage !== "dd") {
@@ -4093,7 +4180,8 @@ export class DealHubView extends ItemView {
       btn.addEventListener("click", async () => this.handleMoveCompanyStage(comp, st));
     }
 
-    const badges = this.drawerEl.createDiv({ cls: "cdh-drawer-badges" });
+    const badges = stageBox.createDiv({ cls: "cdh-drawer-badges" });
+    if (comp.sector) badges.createSpan({ text: comp.sector, cls: "cdh-sector-tag" });
     if (isGeneral) {
       for (const sp of comp.spaces) {
         this.renderSpacePill(badges, sp);
@@ -4117,35 +4205,6 @@ export class DealHubView extends ItemView {
     }
 
     if (!badges.childElementCount) badges.remove();
-    const actionPanel = this.drawerEl.createDiv({ cls: "cdh-follow-ups" });
-    this.actions.renderProject(actionPanel, comp);
-
-    const latest = comp.notes[0];
-    const progress = this.drawerEl.createDiv({ cls: "cdh-project-progress" });
-    const progressHead = progress.createDiv({ cls: "cdh-fb-head" });
-    progressHead.createSpan({ text: "最新进展", cls: "cdh-fb-title" });
-    progressHead.createSpan({ text: `${latest.date || localDay(new Date(latest.mtime))} · ${latest.member}`, cls: "cdh-muted-text" });
-    const trail = progress.createDiv({ cls: "cdh-project-links" });
-    for (const [id, label] of [["timeline", "项目时间线"], ["materials", "分类材料"]] as const) {
-      const link = trail.createEl("button", { cls: "cdh-link-btn", attr: { "data-library": id } });
-      addSvgIcon(link, id === "timeline" ? "history" : "folder-open", "cdh-xs-svg");
-      link.createSpan({ text: label });
-      link.addEventListener("click", () => {
-        this.drawerEl.querySelector<HTMLElement>(`.cdh-library-controls [data-section="${id}"]`)?.click();
-        this.revealLibrary();
-      });
-    }
-    const relations = trail.createEl("button", { cls: "cdh-link-btn cdh-project-map", attr: { "aria-haspopup": "dialog" } });
-    addSvgIcon(relations, "network", "cdh-xs-svg");
-    relations.createSpan({ text: "关系图" });
-    relations.addEventListener("click", () => this.plugin.showRelationships(comp.key));
-    const latestNote = progress.createEl("button", { cls: "cdh-progress-note", attr: { title: latest.path } });
-    addSvgIcon(latestNote, "file-text", "cdh-nav-icon");
-    latestNote.createSpan({ text: latest.title });
-    addSvgIcon(latestNote, "arrow-up-right", "cdh-xs-svg");
-    latestNote.addEventListener("click", e => this.openNoteFile(latest.path, e.metaKey || e.ctrlKey));
-    latestNote.after(trail);
-    if (comp.stageNote) progress.createDiv({ cls: "cdh-drawer-stage", text: comp.stageNote });
     const memoBox = this.drawerEl.createDiv({ cls: "cdh-drawer-memo-box" });
     const memoHead = memoBox.createDiv({ cls: "cdh-fb-head" });
     memoHead.createSpan({ text: isGeneral ? "项目备忘" : "投资判断与备忘", cls: "cdh-drawer-sec-label" });
@@ -4205,8 +4264,23 @@ export class DealHubView extends ItemView {
     });
     if (!meetings.length) return;
     meetings.sort((a, b) => a.isPast === b.isPast ? (a.isPast ? b.startMs - a.startMs : a.startMs - b.startMs) : a.isPast ? 1 : -1);
-    host.createDiv({ cls: "cdh-fb-title", text: `相关日程 · ${meetings.length}` });
-    renderBatch(host, meetings, 3, ev => this.renderAgendaEventCard(host, ev, true));
+    const section = host.createEl("details", { cls: "cdh-project-calendar" });
+    section.open = this.meetingsOpen;
+    const summary = section.createEl("summary");
+    const first = meetings[0];
+    summary.createSpan({ cls: "cdh-fb-title", text: `相关日程 · ${meetings.length}` });
+    summary.createSpan({ cls: "cdh-muted-text", text: `${first.dateStr.slice(5)} ${first.startTime} · ${first.summary}` });
+    addSvgIcon(summary, "chevron-down", "cdh-xs-svg");
+    const list = section.createDiv();
+    const show = () => {
+      if (!list.childElementCount) renderBatch(list, meetings, 3, ev => this.renderAgendaEventCard(list, ev, true));
+    };
+    if (section.open) show();
+    section.addEventListener("toggle", () => {
+      if (!section.isConnected) return;
+      this.meetingsOpen = section.open;
+      if (section.open) show();
+    });
   }
 
   private renderDetailLibrary(comp: CompanyEntity): void {
@@ -4258,7 +4332,7 @@ export class DealHubView extends ItemView {
           row.createSpan({ text: formatFileSize(file.size), cls: "cdh-muted-text" });
           if (canPreview(file.path)) row.createEl("button", { cls: "cdh-link-btn cdh-preview", text: "预览", attr: { "aria-label": `预览：${file.name}` } })
             .addEventListener("click", () => this.preview(file.path));
-        });
+        }, page => this.detailPage = page, this.detailPage);
         return;
       }
       const notes = !term && this.detailTab === "notes" ? comp.notes : comp.notes.filter(n => (this.detailTab !== "review" || n.needsReview) &&
@@ -4304,7 +4378,7 @@ export class DealHubView extends ItemView {
           }));
           this.showActions(menu, more);
         });
-      });
+      }, page => this.detailPage = page, this.detailPage);
     };
     this.refreshLibrary = render;
     const activity = this.plugin.activity;
@@ -4314,6 +4388,7 @@ export class DealHubView extends ItemView {
       const active = this.detailTab === id;
       const btn = seg.createEl("button", { cls: `cdh-seg-btn ${active ? "is-active" : ""}`, text: label, attr: { "aria-pressed": String(active), "data-section": id } });
       btn.addEventListener("click", () => {
+        if (this.detailTab !== id) this.detailPage = 1;
         this.detailTab = id;
         seg.querySelectorAll("button").forEach(el => {
           el.toggleClass("is-active", el === btn);
@@ -4323,6 +4398,7 @@ export class DealHubView extends ItemView {
       });
     }
     input.addEventListener("input", event => {
+      this.detailPage = 1;
       this.detailQuery = input.value;
       if (this.detailTimer) window.clearTimeout(this.detailTimer);
       if ((event as InputEvent).isComposing) return;

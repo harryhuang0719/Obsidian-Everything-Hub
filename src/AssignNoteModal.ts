@@ -4,6 +4,7 @@ import { watchMobileEditing } from "./mobileEditing";
 import { AssignmentError, assignmentCandidate, canAssignNote, previewAssignment, UNDO_SECONDS, type AssignmentPreview } from "./noteAssignment";
 import { mobile } from "./runtime";
 import type { CompanyEntity, NoteRecord } from "./types";
+import { matchRank, navigateChoices } from "./ui";
 
 type Preset = { file: TFile } | { key: string };
 interface Choice {
@@ -12,18 +13,6 @@ interface Choice {
   project: CompanyEntity;
   rank: number;
   time: number;
-}
-
-function matchRank(title: string, other: string, terms: string[]): number {
-  const text = title.normalize("NFKC").toLowerCase();
-  let rank = 0, details: string | undefined;
-  for (const term of terms) {
-    if (text === term) rank += 8;
-    else if (text.startsWith(term)) rank += 5;
-    else if (text.includes(term)) rank += 3;
-    else if (!(details ??= other.normalize("NFKC").toLowerCase()).includes(term)) return -1;
-  }
-  return rank;
 }
 
 export class AssignNoteModal extends Modal {
@@ -146,20 +135,7 @@ export class AssignNoteModal extends Modal {
     });
     form.createEl("button", { cls: "cdh-btn-secondary cdh-assign-cancel", text: "取消" })
       .addEventListener("click", () => this.close());
-    input.addEventListener("keydown", e => {
-      if (e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      const first = results.firstElementChild as HTMLButtonElement | null;
-      if (!first) return;
-      if (e.key === "ArrowDown") { e.preventDefault(); first.focus(); }
-      if (e.key === "Enter" && !e.repeat) { e.preventDefault(); first.click(); }
-    });
-    results.addEventListener("keydown", e => {
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-      e.preventDefault();
-      const row = e.target as HTMLElement;
-      const next = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling ?? input;
-      (next as HTMLElement | null)?.focus();
-    });
+    navigateChoices(input, results);
     input.value = this.query;
     void render();
     if (!mobile) input.focus();

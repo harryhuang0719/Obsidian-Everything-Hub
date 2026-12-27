@@ -4,9 +4,11 @@ import { assignmentCandidate } from "./noteAssignment";
 import { mobile, phone } from "./runtime";
 import type { CompanyEntity } from "./types";
 import { readTextPreview } from "./filePreview";
+import { projectHeading } from "./ui";
 
 interface DeskActions {
   back(): void;
+  switchProject(): void;
   close(): void;
   assign(): void;
   relations(): void;
@@ -198,7 +200,7 @@ export class ProjectDesk {
     setIcon(back, "arrow-left");
     back.addEventListener("click", actions.back);
     const title = head.createDiv({ cls: "cdh-drawer-title-wrap" });
-    title.createEl("h2", { text: company.name, cls: "cdh-drawer-title" });
+    projectHeading(title, company.name, actions.switchProject);
     title.createDiv({ cls: "cdh-drawer-aliases", text: `工作区 · ${company.noteCount} 篇笔记 · ${company.attachmentCount} 个附件` });
     const close = head.createEl("button", { cls: "cdh-sheet-icon-btn cdh-drawer-close", attr: { "aria-label": "关闭工作区，保留编辑器" } });
     setIcon(close, "x");

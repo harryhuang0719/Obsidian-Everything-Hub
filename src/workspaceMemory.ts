@@ -45,7 +45,29 @@ export interface MobilePlace {
   sheet?: { key: string; tab: DetailTab; top: number; desk: boolean; note?: string };
 }
 
+export type TodayBlock = "due" | "projects" | "meetings" | "inbox" | "feed";
+export interface TodayLayout {
+  order: TodayBlock[];
+  hidden: TodayBlock[];
+}
+
+/** Each mode has its own device-local layout. Preserve known choices and
+ * append newly available sections when loading an older preference. */
+export function todayLayout(mode: VaultMode, saved?: TodayLayout): TodayLayout {
+  const defaults: TodayBlock[] = mode === "general" ? ["due", "projects", "meetings", "inbox", "feed"]
+    : ["due", "projects", "feed", "meetings", "inbox"];
+  if (!saved) return { order: defaults, hidden: [] };
+  const order: TodayBlock[] = [];
+  if (Array.isArray(saved.order)) for (const id of saved.order) {
+    if (defaults.includes(id) && !order.includes(id)) order.push(id);
+  }
+  for (const id of defaults) if (!order.includes(id)) order.push(id);
+  const hidden = Array.isArray(saved.hidden) ? defaults.filter(id => saved.hidden.includes(id)) : [];
+  return { order, hidden };
+}
+
 interface WorkspaceState {
+  today: TodayLayout;
   home?: "today" | "board";
   mobilePlace?: MobilePlace;
   board?: BoardResume;
@@ -71,6 +93,7 @@ export class WorkspaceMemory {
     this.state.favorites ??= [];
     this.state.edited ??= [];
     this.state.views ??= [];
+    this.state.today = todayLayout(mode, this.state.today);
   }
 
   // Only editor events count. File sync, background indexing and previews are not edits.
@@ -83,6 +106,13 @@ export class WorkspaceMemory {
     if (paths.length > 6) paths.pop();
     this.schedule();
     return true;
+  }
+
+  get today(): TodayLayout { return this.state.today; }
+
+  setToday(layout: TodayLayout): void {
+    this.state.today = todayLayout(this.mode, layout);
+    this.schedule();
   }
 
   toggleFavorite(path: string): boolean {

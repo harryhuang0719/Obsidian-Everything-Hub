@@ -24,7 +24,7 @@ import { FolderMoveConfirmModal, buildCompanyMovePlan } from "./folderMover";
 import { DealHubView, VIEW_TYPE_HUB } from "./HubView";
 import { VaultIndexEngine } from "./indexEngine";
 import { IntakeDropzoneModal, IntakePrefill } from "./IntakeModal";
-import { QuickEntityModal } from "./QuickModal";
+import { ProjectSwitcher, QuickEntityModal } from "./QuickModal";
 import { FollowUpEdit, ProjectActivity, editActions } from "./workflow";
 import { ContextRadarView, VIEW_TYPE_RADAR } from "./RadarView";
 import {
@@ -732,6 +732,17 @@ export default class CdhDealHubPlugin extends Plugin {
       const file = activeNote();
       return file && this.projectForNote(file)?.key;
     };
+    this.addCommand({
+      id: "switch-hub-project", name: "切换项目档案", icon: "folder-search",
+      checkCallback: checking => {
+        if (!this.engine.isMetadataReady) return false;
+        if (!checking) {
+          const view = workspace.activeLeaf?.view;
+          new ProjectSwitcher(this, view instanceof DealHubView ? view : undefined).open();
+        }
+        return true;
+      },
+    });
     this.addCommand({
       id: "assign-note-project", name: "将当前笔记归入项目", icon: "folder-input",
       checkCallback: checking => {

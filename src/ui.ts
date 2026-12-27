@@ -1,5 +1,46 @@
 import { setIcon } from "obsidian";
 
+/** Both project headers use their title as the switcher, not an extra toolbar. */
+export function projectHeading(parent: HTMLElement, name: string, choose: () => void): void {
+  const title = parent.createEl("h2", { cls: "cdh-drawer-title" });
+  const button = title.createEl("button", { cls: "cdh-project-switch", attr: {
+    "aria-haspopup": "dialog", "aria-label": `切换项目，当前：${name}`, title: `${name} · 切换项目`,
+  } });
+  button.createSpan({ text: name });
+  setIcon(button.createSpan({ cls: "cdh-xs-svg" }), "chevrons-up-down");
+  button.addEventListener("click", choose);
+}
+
+export function matchRank(title: string, other: string, terms: string[]): number {
+  const text = title.normalize("NFKC").toLowerCase();
+  let rank = 0, details: string | undefined;
+  for (const term of terms) {
+    if (text === term) rank += 8;
+    else if (text.startsWith(term)) rank += 5;
+    else if (text.includes(term)) rank += 3;
+    else if (!(details ??= other.normalize("NFKC").toLowerCase()).includes(term)) return -1;
+  }
+  return rank;
+}
+
+/** Keep keyboard selection identical in both project and assignment pickers. */
+export function navigateChoices(input: HTMLInputElement, results: HTMLElement): void {
+  input.addEventListener("keydown", e => {
+    if (e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const first = results.firstElementChild as HTMLButtonElement | null;
+    if (!first) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); first.focus(); }
+    if (e.key === "Enter" && !e.repeat) { e.preventDefault(); first.click(); }
+  });
+  results.addEventListener("keydown", e => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const row = e.target as HTMLElement;
+    const next = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling ?? input;
+    (next as HTMLElement | null)?.focus();
+  });
+}
+
 export function localDay(date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }

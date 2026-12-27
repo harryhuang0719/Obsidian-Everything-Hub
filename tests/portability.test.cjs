@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome", "laneLayout"]
+      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -758,6 +758,62 @@ test("return to file reveals the same pinned tab and never replaces a navigated 
     home.dispose();
     if (original === undefined) delete globalThis.window;
     else globalThis.window = original;
+  }
+});
+
+test("project switcher skips stale, duplicate and current entries and ranks exact names and aliases above partial matches", () => {
+  const { projectChoices } = load(component, win);
+  const company = (key, name, aliases = []) => ({ key, name, aliases, sector: "制造", subsector: "光学" });
+  const current = company("current", "当前"), last = company("last", "昨晚项目"), pin = company("pin", "常用项目");
+  const partial = Array.from({ length: 20 }, (_, i) => company(`camera-${i}`, `Camera ${i}`));
+  const alias = company("lens", "镜片", ["CAMERA"]), exact = company("original", "Camera");
+  const all = [current, ...partial, last, pin, alias, exact];
+  const plugin = {
+    work: { state: { recent: ["current", "removed", "last"].map(id => ({ kind: "project", id })) } },
+    settings: { pinnedCompanies: ["last", "pin", "removed"] },
+    engine: { getCompany: id => all.find(p => p.key === id), getAllCompanies: () => all },
+  };
+  const names = q => projectChoices(plugin, current.key, q).map(item => item.company.key);
+  const recent = names("");
+  assert.deepEqual(recent.slice(0, 2), ["last", "pin"]);
+  assert.equal(new Set(recent).size, recent.length);
+  assert.ok(!recent.includes("removed") && !recent.includes("current"));
+  assert.deepEqual(names("ＣＡＭＥＲＡ").slice(0, 3), ["original", "lens", "camera-0"]);
+  assert.deepEqual(names("光学 昨晚"), ["last"]);
+  assert.deepEqual(names("当前"), []);
+  assert.deepEqual(names("没有结果"), []);
+});
+
+test("a Today layout survives reopening and clearing history, stays local to its mode, and recovers missing modules", () => {
+  const { WorkspaceMemory } = load(component, ios);
+  const local = new Map();
+  const app = { loadLocalStorage: k => structuredClone(local.get(k)), saveLocalStorage: (k, v) => local.set(k, structuredClone(v)) };
+  const open = mode => new WorkspaceMemory(app, mode);
+  const previous = globalThis.window;
+  globalThis.window = globalThis;
+  try {
+    const personal = open("general"), originalTeam = open("cdh").today;
+    const draft = { order: ["inbox", "projects", "meetings", "feed", "due"], hidden: ["meetings"] };
+    personal.setToday(draft);
+    draft.order.reverse();
+    draft.hidden.push("due");
+    personal.clearRecent();
+    personal.flush();
+    const reopened = open("general");
+    assert.deepEqual(reopened.today.order, ["inbox", "projects", "meetings", "feed", "due"]);
+    assert.deepEqual(reopened.today.hidden, ["meetings"]);
+    assert.deepEqual(open("cdh").today, originalTeam);
+    const value = [...local.values()][0];
+    value.today = { order: ["projects", "obsolete", "projects", "inbox"], hidden: ["obsolete", "inbox", "inbox"] };
+    const restored = open("general").today;
+    assert.deepEqual(restored.order.slice(0, 2), ["projects", "inbox"]);
+    assert.deepEqual(restored.order.slice().sort(), ["due", "feed", "inbox", "meetings", "projects"]);
+    assert.deepEqual(restored.hidden, ["inbox"]);
+    delete value.today;
+    assert.deepEqual(open("general").today.hidden, []);
+  } finally {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
   }
 });
 

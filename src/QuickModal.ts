@@ -1,7 +1,10 @@
-import { SuggestModal, TFile } from "obsidian";
+import { Modal, Notice, SuggestModal, TFile } from "obsidian";
 import { mobile, modKey } from "./runtime";
 import type CdhDealHubPlugin from "./main";
 import { BUCKET_META, CompanyEntity, DOC_TYPE_LABELS, NoteRecord, getStageMeta } from "./types";
+import type { DealHubView } from "./HubView";
+import { watchMobileEditing } from "./mobileEditing";
+import { matchRank, navigateChoices } from "./ui";
 
 type QuickItem =
   | { kind: "company"; company: CompanyEntity; score: number }
@@ -143,5 +146,135 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
         else await this.app.workspace.getLeaf(openLatestDirectly ? "tab" : false).openFile(f);
       }
     }
+  }
+}
+
+interface ProjectChoice {
+  company: CompanyEntity;
+  reason: string;
+  score: number;
+}
+
+/** Bounded results over the existing project index. No note query or editor reads. */
+export function projectChoices(plugin: CdhDealHubPlugin, current: string | null, query: string): ProjectChoice[] {
+  const terms = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const { engine, settings, work } = plugin;
+  const list: ProjectChoice[] = [];
+  const limit = 12;
+  if (!terms.length) {
+    const add = (company: CompanyEntity | undefined, reason: string) => {
+      if (!company || company.key === current || list.some(item => item.company.key === company.key)) return;
+      list.push({ company, reason, score: 0 });
+    };
+    for (const entry of work.state.recent) {
+      if (entry.kind === "project") add(engine.getCompany(entry.id), "最近查看");
+      if (list.length === 4) break;
+    }
+    for (const key of settings.pinnedCompanies) {
+      add(engine.getCompany(key), "置顶");
+      if (list.length === limit) return list;
+    }
+    for (const company of engine.getAllCompanies()) {
+      add(company, "");
+      if (list.length === limit) break;
+    }
+    return list;
+  }
+  for (const company of engine.getAllCompanies()) {
+    if (company.key === current) continue;
+    const other = `${company.key} ${company.aliases.join(" ")} ${company.sector} ${company.subsector}`;
+    let score = matchRank(company.name, other, terms);
+    if (score < 0) continue;
+    const alias = terms.length === 1 && company.aliases.find(name => name.normalize("NFKC").toLowerCase() === terms[0]);
+    if (alias) score = Math.max(7, score);
+    if (list.length === limit && score <= list[limit - 1].score) continue;
+    const at = list.findIndex(item => item.score < score);
+    list.splice(at < 0 ? list.length : at, 0, { company, reason: alias ? `别名：${alias}` : "", score });
+    if (list.length > limit) list.pop();
+  }
+  return list;
+}
+
+export class ProjectSwitcher extends Modal {
+  private timer?: number;
+  private stopEditing?: () => void;
+
+  constructor(private plugin: CdhDealHubPlugin, private view?: DealHubView) { super(plugin.app); }
+
+  onOpen(): void {
+    const { plugin, view } = this;
+    const current = view?.activeProjectKey ?? null;
+    const work = plugin.work;
+    this.setTitle("切换项目");
+    this.modalEl.addClass("cdh-note-sheet");
+    this.contentEl.addClass("cdh-intake-modal", "cdh-assign", "cdh-switcher");
+    const form = this.contentEl.createDiv({ cls: "cdh-note-form" });
+    form.toggleClass("cdh-mobile-intake", mobile);
+    const bar = form.createDiv({ cls: "cdh-switch-bar" });
+    const input = bar.createEl("input", { type: "search", cls: "cdh-text-input cdh-assign-search", attr: {
+      placeholder: "搜索项目名、别名或行业", "aria-label": "查找项目", autocomplete: "off", autocapitalize: "off", maxlength: "160", enterkeyhint: "go",
+    } });
+    if (mobile) bar.createEl("button", { cls: "cdh-link-btn cdh-switch-cancel", text: "取消" })
+      .addEventListener("click", () => this.close());
+    const message = form.createDiv({ cls: "cdh-note-path", attr: { role: "status", tabindex: "-1" } });
+    const results = form.createDiv({ cls: "cdh-assign-results" });
+    const render = () => {
+      this.timer = undefined;
+      results.empty();
+      const query = input.value.trim();
+      const choices = projectChoices(plugin, current, query);
+      message.setText(!choices.length ? (query ? "未找到其他项目，试试更短的名称。" : "暂无其他项目。") :
+        query ? `匹配项目 · 显示 ${choices.length} 项` : "最近查看、置顶和近期更新");
+      for (const { company, reason } of choices) {
+        const { key, name, noteCount, latestDate } = company;
+        const stage = getStageMeta(work.mode, plugin.getEffectiveStage(company));
+        const row = results.createEl("button", { cls: "cdh-assign-result cdh-switch-option" });
+        const heading = row.createSpan({ cls: "cdh-note-name", text: name });
+        if (view?.hasProjectDraft(key)) heading.createSpan({ cls: "cdh-switch-draft", text: "有草稿" });
+        row.createSpan({ cls: "cdh-note-path", text: [reason, company.subsector || company.sector, `${noteCount} 篇`, latestDate].filter(Boolean).join(" · ") });
+        row.createSpan({ cls: "cdh-switch-stage", text: stage.shortLabel });
+        row.addEventListener("click", () => {
+          if (plugin.work !== work || (view && (view.activeProjectKey !== current || !view.containerEl.isConnected))) {
+            this.close();
+            new Notice("工作台已变化，请重新选择项目。");
+            return;
+          }
+          if (plugin.engine.getCompany(key)?.name !== name) {
+            render();
+            message.setText("项目已变化，请重新选择。");
+            return;
+          }
+          this.close();
+          if (view) view.openCompanyDrawer(key);
+          else void plugin.openProject(key);
+        });
+      }
+      results.scrollTop = 0;
+    };
+    input.addEventListener("input", event => {
+      window.clearTimeout(this.timer);
+      this.timer = undefined;
+      results.empty();
+      if ((event as InputEvent).isComposing) return;
+      if (mobile && input.value) this.timer = window.setTimeout(render, 90);
+      else render();
+    });
+    input.addEventListener("keydown", event => {
+      if (this.timer !== undefined && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+        window.clearTimeout(this.timer);
+        render();
+      }
+    });
+    navigateChoices(input, results);
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    render();
+    // Recent projects should be reachable without first dismissing a phone keyboard.
+    (mobile ? message : input).focus({ preventScroll: true });
+  }
+
+  onClose(): void {
+    window.clearTimeout(this.timer);
+    this.stopEditing?.();
+    this.contentEl.empty();
   }
 }

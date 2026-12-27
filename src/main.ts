@@ -280,6 +280,7 @@ export default class CdhDealHubPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("delete", (file: TAbstractFile) => {
+        this.mobileHome?.fileChanged(file, true);
         if (this.isSyncFile(file.path)) return;
         this.activity.movePath(file.path);
         this.work.movePath(file.path);
@@ -289,6 +290,7 @@ export default class CdhDealHubPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+        this.mobileHome?.fileChanged(file, false);
         if (this.isSyncFile(oldPath) && this.isSyncFile(file.path)) {
           if (file instanceof TFile) this.queueUpsert(file);
           return;
@@ -572,7 +574,7 @@ export default class CdhDealHubPlugin extends Plugin {
     this.scheduleChanges();
   }
 
-  private isSyncFile(path: string): boolean {
+  public isSyncFile(path: string): boolean {
     return path.startsWith(`${PERSONAL_DIR}/`) || TEAM_SYNC_PATH.test(path);
   }
 

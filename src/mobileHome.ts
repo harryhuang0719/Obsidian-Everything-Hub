@@ -1,4 +1,4 @@
-import { Notice, Setting, setIcon, type WorkspaceLeaf } from "obsidian";
+import { Notice, Setting, setIcon, type TAbstractFile, type TFile, type WorkspaceLeaf } from "obsidian";
 import { DealHubView, VIEW_TYPE_HUB } from "./HubView";
 import type CdhDealHubPlugin from "./main";
 import { phone } from "./runtime";
@@ -11,6 +11,8 @@ type Dock = "right" | "left" | "off";
  * Never patch the editor, keep notes alive, or install one listener per tab. */
 export class MobileHome {
   private last?: WeakRef<WorkspaceLeaf>;
+  private source?: { file: WeakRef<TFile>; leaf: WeakRef<WorkspaceLeaf>; type: string };
+  private openingFile = false;
   private zone?: HTMLElement;
   private release?: () => void;
   private frame = 0;
@@ -29,11 +31,20 @@ export class MobileHome {
 
   start(): void {
     const { plugin } = this, workspace = plugin.app.workspace;
+    plugin.addCommand({
+      id: "resume-mobile-file", name: "回到刚才的笔记或文件", icon: "corner-up-right",
+      checkCallback: checking => {
+        if (!(workspace.activeLeaf?.view instanceof DealHubView) || !this.previousFile) return false;
+        if (!checking) void this.resumeFile();
+        return true;
+      },
+    });
     plugin.registerEvent(workspace.on("active-leaf-change", leaf => {
       const previous = this.last?.deref();
       if (previous && previous !== leaf && previous.view instanceof DealHubView && this.inHub) this.remember(previous.view);
       this.inHub = leaf?.view instanceof DealHubView;
       if (leaf && this.inHub) this.last = new WeakRef(leaf);
+      else this.trackFile(leaf);
       this.schedule();
     }));
     plugin.registerEvent(workspace.on("file-open", this.schedule));
@@ -55,13 +66,76 @@ export class MobileHome {
       if (leaf?.view instanceof DealHubView) {
         this.inHub = true;
         this.last = new WeakRef(leaf);
-      }
+        leaf.view.refreshFileShortcut();
+      } else this.trackFile(leaf);
       const root = leaf && !leaf.isDeferred && FILE_VIEWS.has(leaf.view.getViewType()) ? leaf.view.containerEl : undefined;
       if (root && this.zone?.parentElement === root && this.dock !== "off") return;
       this.unmount();
       if (root?.isConnected && this.dock !== "off") this.mount(root);
     });
   };
+
+  /** Only the live source tab and file identity are needed. Never serialize the
+   * editor, cursor, note path or selection for this shortcut. */
+  private trackFile(leaf: WorkspaceLeaf | null): void {
+    if (!leaf || leaf.isDeferred || !FILE_VIEWS.has(leaf.view.getViewType())) return;
+    const state = leaf.getViewState();
+    const path = state.state?.file;
+    if (typeof path !== "string") return;
+    if (this.plugin.isSyncFile(path)) { this.source = undefined; return; }
+    const file = this.plugin.app.vault.getFileByPath(path);
+    if (!file || (this.source?.leaf.deref() === leaf && this.source.file.deref() === file)) return;
+    this.source = { leaf: new WeakRef(leaf), file: new WeakRef(file), type: state.type };
+  }
+
+  get previousFile(): TFile | undefined {
+    const file = this.source?.file.deref();
+    if (!file || this.plugin.isSyncFile(file.path) || this.plugin.app.vault.getFileByPath(file.path) !== file) return;
+    return file;
+  }
+
+  forgetFile(): void {
+    this.source = undefined;
+    this.schedule();
+  }
+
+  fileChanged(file: TAbstractFile, removed: boolean): void {
+    if (file !== this.source?.file.deref()) return;
+    if (removed || this.plugin.isSyncFile(file.path)) this.forgetFile();
+    else this.schedule();
+  }
+
+  async resumeFile(): Promise<void> {
+    if (this.openingFile || this.disposed) return;
+    const file = this.previousFile;
+    const source = this.source;
+    if (!file || !source) {
+      this.forgetFile();
+      new Notice("原文件已移除或不可用。");
+      return;
+    }
+    this.openingFile = true;
+    try {
+      const w = this.plugin.app.workspace;
+      const tabs = w.getLeavesOfType(source.type);
+      const original = source.leaf.deref();
+      const same = (leaf: WorkspaceLeaf) => leaf.getViewState().state?.file === file.path;
+      const target = original && tabs.includes(original) && same(original) ? original : tabs.find(same);
+      if (target) {
+        // Revealing instead of reopening preserves the native scroll position,
+        // selection and unsaved editor state, including on pinned tabs.
+        await w.revealLeaf(target);
+        if (!this.disposed && w.activeLeaf !== target && same(target)) w.setActiveLeaf(target, { focus: false });
+      } else {
+        // A closed or repurposed tab never authorizes replacing another file.
+        await this.plugin.openMobileNote(file, true);
+      }
+    } catch {
+      new Notice("未能回到原文件，请确认文件已下载到本机。");
+    } finally {
+      this.openingFile = false;
+    }
+  }
 
   preferred(leaves: WorkspaceLeaf[]): WorkspaceLeaf | undefined {
     const leaf = this.last?.deref();
@@ -76,6 +150,7 @@ export class MobileHome {
   async back(): Promise<void> {
     if (this.returning || this.disposed) return;
     const { plugin } = this;
+    this.trackFile(plugin.app.workspace.activeLeaf);
     const existing = this.preferred(plugin.app.workspace.getLeavesOfType(VIEW_TYPE_HUB));
     const restore = !existing || existing.isDeferred ? plugin.work.state.mobilePlace : undefined;
     this.returning = true;
@@ -235,5 +310,6 @@ export class MobileHome {
     if (this.frame) window.cancelAnimationFrame(this.frame);
     this.unmount();
     this.last = undefined;
+    this.source = undefined;
   }
 }

@@ -15,6 +15,8 @@ interface BoardResume extends BoardPosition {
   sector: string | null;
   subsector: string;
   pages: [BoardStage, number][];
+  lane?: BoardStage;
+  stageTops?: Partial<Record<BoardStage, number>>;
   top: number;
 }
 

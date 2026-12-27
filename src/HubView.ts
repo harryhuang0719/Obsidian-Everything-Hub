@@ -236,6 +236,11 @@ export class DealHubView extends ItemView {
   private memoDrafts = new Map<string, string>();
   private memoBases = new Map<string, string>();
   private phoneLane?: BoardStage;
+  private stackedBoard = phone;
+  private deferredBoardWidth?: number;
+  private stageTops: Partial<Record<BoardStage, number>> = {};
+  private beforeStack?: BoardPosition;
+  private fileButton?: HTMLButtonElement;
   private archiveSection: "capture" | "queue" | "history" = "capture";
   private phoneSpace: SpaceId | "CodingDaily" = "Eigen";
   private feedExpanded = false;
@@ -275,6 +280,7 @@ export class DealHubView extends ItemView {
   private filtersExpanded = false;
   private searchBodyEnabled = true;
   private railObserver?: ResizeObserver;
+  private railStyles?: MutationObserver;
   private snippets?: IntersectionObserver;
   private archiveForms = new Map<string, IntakeForm>();
   private renderedTab?: TabId;
@@ -343,6 +349,7 @@ export class DealHubView extends ItemView {
     container.toggleClass("cdh-phone", phone);
     container.toggleClass("cdh-dense", this.plugin.mobileHome?.dense === true);
     this.rootEl = container;
+    this.setBoardWidth(mobile && !phone ? container.clientWidth : 0);
     const pref = this.app.loadLocalStorage?.("cdh-deal-hub:display");
     this.compact = pref?.compact === true;
     this.calendarStripCollapsed = pref?.calendarCollapsed ?? phone;
@@ -359,17 +366,21 @@ export class DealHubView extends ItemView {
     this.buildShell();
     this.renderBody();
     if (!phone) {
-      this.panelObserver = new ResizeObserver(() => {
+      this.panelObserver = new ResizeObserver(([entry]) => {
+        if (!entry.contentRect.width) return;
+        this.fitMobileBoard(entry.contentRect.width);
         if (!this.selectedCompanyKey) return;
         const split = this.split;
         this.syncDrawerMode();
         if (split !== this.split) {
+          this.refreshFileShortcut();
           if (!this.split && !this.drawerEl.contains(container.ownerDocument.activeElement)) {
             this.drawerEl.querySelector<HTMLElement>(".cdh-drawer-close")?.focus({ preventScroll: true });
           }
           if (this.split && (this.behindDirty || this.pendingPaint)) this.scheduleRender();
         }
       });
+      if (mobile) this.panelObserver.observe(container);
     }
     if (mobile) this.registerDomEvent(container.ownerDocument.defaultView!, "blur", () => this.cancelTouchMove?.());
     const resume = () => { if (this.pendingPaint) this.scheduleRender(); };
@@ -385,7 +396,10 @@ export class DealHubView extends ItemView {
     const remember = (event: Event) => {
       if (mobile && event.type === "scroll") {
         this.lastScroll = performance.now();
-        if (event.target === this.bodyEl) this.lastBodyTop = this.bodyEl.scrollTop;
+        if (event.target === this.bodyEl) {
+          this.lastBodyTop = this.bodyEl.scrollTop;
+          if (this.activeTab === "board" && this.stackedBoard) this.bodyEl.classList.toggle("is-down-list", this.lastBodyTop > 44);
+        }
         if (event.target === this.drawerEl) this.lastSheetTop = this.drawerEl.scrollTop;
       }
       if ((this.activeTab !== "board" && this.activeTab !== "search") || this.selectedCompanyKey) return;
@@ -503,14 +517,47 @@ export class DealHubView extends ItemView {
     if (this.renderTimer) window.clearTimeout(this.renderTimer);
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
     this.clearInputTimers();
-    this.railObserver?.disconnect();
+    this.stopRailLayout();
     this.snippets?.disconnect();
     this.engine.setSearchUsage(this, "", false);
   }
 
+  /** The same shortcut moves into the sheet when the main header is inert. */
+  public refreshFileShortcut(): void {
+    const home = this.plugin.mobileHome;
+    if (!home || !this.rootEl) return;
+    const file = home.previousFile;
+    if (!file) {
+      this.fileButton?.remove();
+      this.fileButton = undefined;
+      return;
+    }
+    const inSheet = this.selectedCompanyKey && !this.split;
+    const before = inSheet ? this.drawerEl.querySelector<HTMLElement>(".cdh-drawer-close") :
+      this.rootEl.querySelector<HTMLElement>(".cdh-header-actions .cdh-util-capsule");
+    if (!before) return;
+    let button = this.fileButton;
+    if (!button) {
+      button = this.fileButton = this.rootEl.ownerDocument.createElement("button");
+      button.className = "cdh-return-file";
+      button.type = "button";
+      addSvgIcon(button, "corner-up-right", "cdh-xs-svg");
+      button.createSpan();
+      button.addEventListener("click", () => void home.resumeFile());
+    }
+    const kind = file.extension === "md" ? "笔记" : "文件";
+    const label = `回到刚才的${kind}：${file.name}`;
+    if (button.title !== label) {
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.lastElementChild!.setText(kind);
+    }
+    if (button.nextElementSibling !== before) before.before(button);
+  }
+
   public setMobileDensity(dense: boolean): void {
     this.rootEl.toggleClass("cdh-dense", dense);
-    if (this.activeTab === "board" && phone) {
+    if (this.activeTab === "board" && this.stackedBoard) {
       const top = this.bodyEl.scrollTop;
       this.renderBoardContentOnly();
       this.bodyEl.scrollTop = top;
@@ -583,6 +630,10 @@ export class DealHubView extends ItemView {
     this.heatmapSelectedSector = saved.sector;
     this.heatmapSelectedSubsector = saved.subsector;
     this.laneLimits = new Map(saved.pages.filter(([stage]) => order.includes(stage)));
+    if (mobile) {
+      this.phoneLane = saved.lane;
+      this.stageTops = { ...saved.stageTops };
+    }
     this.pendingBoardRestore = true;
   }
 
@@ -594,7 +645,9 @@ export class DealHubView extends ItemView {
     const top = visible ? this.bodyEl.scrollTop : this.lastBodyTop;
     if (this.renderedTab === "board" && !this.pendingBoardRestore) {
       const { left, tops } = !visible && work.state.board ? work.state.board : this.boardPosition();
+      if (this.stackedBoard && this.phoneLane && !this.boardFilters.stage && this.boardSubMode === "kanban") this.stageTops[this.phoneLane] = top;
       work.state.board = { left, tops, top, filters: { ...this.boardFilters },
+        lane: this.phoneLane, stageTops: mobile ? { ...this.stageTops } : undefined,
         pages: [...this.laneLimits], mode: this.boardSubMode, eigenRecent: this.eigenRecent,
         sector: this.heatmapSelectedSector, subsector: this.heatmapSelectedSubsector };
       work.schedule();
@@ -875,7 +928,7 @@ export class DealHubView extends ItemView {
     this.returnFocus = null;
     this.drawerEl.addClass("is-hidden");
     this.backdropEl.addClass("is-hidden");
-    this.panelObserver?.disconnect();
+    if (!mobile) this.panelObserver?.disconnect();
     this.refreshLibrary = undefined;
     this.syncDrawerMode();
     this.refreshRecents();
@@ -886,6 +939,7 @@ export class DealHubView extends ItemView {
     const target = origin && this.bodyEl.contains(origin) ? origin : fallback ?? this.rootEl.querySelector<HTMLElement>(".cdh-nav-btn.is-active");
     target?.focus({ preventScroll: true });
     this.drawerEl.empty();
+    this.refreshFileShortcut();
   }
 
   private syncSelectedCardHighlight(): void {
@@ -945,7 +999,7 @@ export class DealHubView extends ItemView {
         this.closeCompanyDrawer();
         this.boardFilters = clearFilters();
         this.archiveFeedFilter = "all";
-        this.laneLimits.clear();
+        this.resetBoardPages();
         this.eigenRecent = false;
         this.boardFocus = false;
         this.pendingBoardRestore = false;
@@ -1102,6 +1156,7 @@ export class DealHubView extends ItemView {
 
     this.drawerEl = this.rootEl.createDiv({ cls: "cdh-drawer is-hidden", attr: { role: "dialog", "aria-modal": "true" } });
     this.toastEl = this.rootEl.createDiv({ cls: "cdh-toast is-hidden", attr: { "aria-live": "polite" } });
+    this.refreshFileShortcut();
   }
 
   private updateNavActive(): void {
@@ -1153,8 +1208,7 @@ export class DealHubView extends ItemView {
     const boardPosition = sameTab && this.activeTab === "board" ? this.boardPosition() : null;
     this.rootEl.toggleClass("is-board-focus", this.activeTab === "board" && this.boardFocus);
     this.clearInputTimers();
-    this.railObserver?.disconnect();
-    this.railObserver = undefined;
+    this.stopRailLayout();
     this.snippets?.disconnect();
     this.snippets = undefined;
     this.refreshResults = undefined;
@@ -1201,7 +1255,7 @@ export class DealHubView extends ItemView {
   private boardPosition(): BoardPosition {
     const grid = this.bodyEl.querySelector<HTMLElement>(".cdh-kanban-grid");
     const state: BoardPosition = { left: grid?.scrollLeft ?? 0, tops: {} };
-    if (phone) return state;
+    if (this.stackedBoard) return state;
     grid?.querySelectorAll<HTMLElement>(".cdh-kanban-list").forEach(el => {
       state.tops[el.parentElement!.dataset.stage as BoardStage] = el.scrollTop;
     });
@@ -1209,7 +1263,7 @@ export class DealHubView extends ItemView {
   }
 
   private restoreBoardPosition(position: BoardPosition): void {
-    if (phone) return;
+    if (this.stackedBoard) return;
     const grid = this.bodyEl.querySelector<HTMLElement>(".cdh-kanban-grid");
     if (!grid) return;
     grid.scrollLeft = position.left;
@@ -1296,10 +1350,11 @@ export class DealHubView extends ItemView {
   }
 
   private followMovedCard(stage: BoardStage): void {
-    if ((!phone && !(mobile && this.split)) || this.activeTab !== "board" || this.boardSubMode !== "kanban") return;
+    if ((!this.stackedBoard && !(mobile && this.split)) || this.activeTab !== "board" || this.boardSubMode !== "kanban") return;
     if (this.boardFilters.stage) this.boardFilters.stage = stage;
     this.phoneLane = stage;
     this.laneLimits.delete(stage);
+    delete this.stageTops[stage];
     this.bodyEl.scrollTop = 0;
   }
 
@@ -1551,6 +1606,7 @@ export class DealHubView extends ItemView {
       const clear = list.createEl("button", { cls: "cdh-link-btn cdh-clear-recents", text: "清除记录", attr: { title: "只清除本机最近项目、编辑与检索记录，保留常用和视图" } });
       clear.addEventListener("click", () => {
         work.clearRecent();
+        this.plugin.mobileHome?.forgetFile();
         this.filter = { ...INITIAL_SEARCH };
         this.searchPage = 1;
         this.searchTop = 0;
@@ -1605,9 +1661,15 @@ export class DealHubView extends ItemView {
     this.bodyEl.querySelector<HTMLElement>(".cdh-agenda-tools .is-active")?.focus({ preventScroll: true });
   }
 
-  private refreshCalendarStrip(): void {
+  private stopRailLayout(): void {
     this.railObserver?.disconnect();
     this.railObserver = undefined;
+    this.railStyles?.disconnect();
+    this.railStyles = undefined;
+  }
+
+  private refreshCalendarStrip(): void {
+    this.stopRailLayout();
     this.bodyEl.querySelector(".cdh-cal-section")?.remove();
     this.renderBoardCalendarStrip();
   }
@@ -1908,6 +1970,22 @@ export class DealHubView extends ItemView {
     this.railObserver = new ResizeObserver(() => centerOnNow(false));
     this.railObserver.observe(track);
     this.railObserver.observe(nowAnchorEl);
+    // On plugin reload Obsidian can inject its stylesheet after the leaf
+    // mounts. Hidden desktop windows suspend ResizeObserver until revealed.
+    const doc = track.ownerDocument;
+    if (!mobile && doc.hidden) {
+      const styled = () => track.isConnected && !!doc.defaultView!.getComputedStyle(track).getPropertyValue("--pivot");
+      if (styled()) centerOnNow(false);
+      else {
+        this.railStyles = new MutationObserver(() => {
+          if (!styled()) return;
+          this.railStyles?.disconnect();
+          this.railStyles = undefined;
+          centerOnNow(false);
+        });
+        this.railStyles.observe(doc.head, { childList: true });
+      }
+    }
   }
 
   // ==================== TAB 1: 投资看板 / 全库总控看板 ====================
@@ -1978,7 +2056,7 @@ export class DealHubView extends ItemView {
     this.phoneLane = preset.lane;
     this.compact = preset.compact;
     this.filtersExpanded = this.pendingBoardRestore = false;
-    this.laneLimits.clear();
+    this.resetBoardPages();
     this.activeTab = this.plugin.work.state.home = "board";
     this.updateNavActive();
     this.saveDisplay();
@@ -1986,7 +2064,7 @@ export class DealHubView extends ItemView {
     this.bodyEl.scrollTop = 0;
     this.restoreBoardPosition({ left: 0, tops: {} });
     this.captureWorkspace();
-    this.bodyEl.querySelector<HTMLElement>(phone ? ".cdh-filter-toggle" : ".cdh-views-btn")?.focus({ preventScroll: true });
+    this.bodyEl.querySelector<HTMLElement>(this.stackedBoard ? ".cdh-filter-toggle" : ".cdh-views-btn")?.focus({ preventScroll: true });
   }
 
   private renderBoardTab(): void {
@@ -2013,13 +2091,14 @@ export class DealHubView extends ItemView {
         if (active) return;
         this.boardSubMode = id;
         this.boardFilters.stage = null;
+        this.resetBoardPages();
         this.renderBody();
         this.bodyEl.querySelector<HTMLElement>(".cdh-board-toolbar .is-active")?.focus({ preventScroll: true });
       });
     };
     switchMode("kanban", "kanban", general ? "总控看板" : "阶段看板");
     switchMode("sectors", "grid-2x2", general ? "领域热力图" : "赛道热力图");
-    const focus = left.createEl("button", { cls: "cdh-queue-btn cdh-board-focus", attr: {
+    const focus = (phoneBar && this.boardFocus ? phoneBar : left).createEl("button", { cls: "cdh-queue-btn cdh-board-focus", attr: {
       "aria-pressed": String(this.boardFocus), title: this.boardFocus ? "退出专注 (Esc)" : "隐藏顶部统计和日程，专注看板",
     } });
     addSvgIcon(focus, this.boardFocus ? "minimize" : "maximize", "cdh-nav-icon");
@@ -2073,7 +2152,7 @@ export class DealHubView extends ItemView {
     const updateToggle = () => {
       const f = this.boardFilters;
       const count = [f.scope, f.member, f.space, f.sector].filter(value => value !== "all").length;
-      filterLabel.setText(count ? `筛选 ${count}` : phone && this.filtersExpanded ? "收起" : "筛选");
+      filterLabel.setText(count ? `筛选 ${count}` : mobile && this.filtersExpanded ? "收起" : "筛选");
       toggle.setAttribute("aria-expanded", String(this.filtersExpanded));
       toolbar.toggleClass("show-filters", this.filtersExpanded);
     };
@@ -2104,7 +2183,7 @@ export class DealHubView extends ItemView {
     });
     search.createEl("kbd", { cls: "cdh-kbd", text: "/" });
     const changed = () => {
-      this.laneLimits.clear();
+      this.resetBoardPages();
       this.renderBoardContentOnly();
     };
     input.addEventListener("input", (e) => {
@@ -2155,6 +2234,7 @@ export class DealHubView extends ItemView {
         density.addEventListener("click", () => {
           this.compact = !this.compact;
           updateDensity();
+          this.stageTops = {};
           this.saveDisplay();
         });
       }
@@ -2169,6 +2249,75 @@ export class DealHubView extends ItemView {
     return buildBoard(this.plugin, this.plugin.getVaultMode(), filters, this.boardSort);
   }
 
+  /** Width of this pane, not the physical iPad, determines whether each
+   * stage needs its own page. A resize within the same tier costs no redraw. */
+  private fitMobileBoard(width: number): void {
+    if (!mobile || phone || !width) return;
+    this.deferredBoardWidth = undefined;
+    if (this.stackedBoard === (width <= 680)) return;
+    const onBoard = this.activeTab === "board" && this.boardSubMode === "kanban" && this.engine.isMetadataReady;
+    if (onBoard && this.bodyEl.querySelector(".cdh-inline-memo")) {
+      // Don't replace a live editor. Apply the latest width when it closes,
+      // even if there is no subsequent ResizeObserver notification.
+      this.deferredBoardWidth = width;
+      return;
+    }
+    if (onBoard && !this.selectedCompanyKey) {
+      if (this.stackedBoard && this.phoneLane) this.stageTops[this.phoneLane] = this.bodyEl.scrollTop;
+      else if (!this.stackedBoard) this.beforeStack = this.boardPosition();
+    }
+    this.setBoardWidth(width);
+    if (!onBoard) return;
+    if (this.selectedCompanyKey) { this.behindDirty = true; return; }
+    this.renderBoardContentOnly();
+    if (this.stackedBoard) this.jumpToStagePosition();
+    else {
+      this.bodyEl.scrollTop = 0;
+      if (this.beforeStack) this.restoreBoardPosition(this.beforeStack);
+      this.beforeStack = undefined;
+    }
+  }
+
+  private setBoardWidth(width: number): void {
+    this.deferredBoardWidth = undefined;
+    this.stackedBoard = phone || (mobile && width > 0 && width <= 680);
+    this.rootEl.toggleClass("cdh-stacked", this.stackedBoard);
+  }
+
+  private resetBoardPages(): void {
+    this.laneLimits.clear();
+    this.stageTops = {};
+    this.beforeStack = undefined;
+    if (this.stackedBoard && this.activeTab === "board") this.bodyEl.scrollTop = 0;
+  }
+
+  private jumpToStagePosition(): void {
+    const top = this.phoneLane ? this.stageTops[this.phoneLane] ?? 0 : 0;
+    if (this.stackedBoard) {
+      this.bodyEl.scrollTop = top;
+      this.lastBodyTop = this.bodyEl.scrollTop;
+    } else {
+      const list = this.bodyEl.querySelector<HTMLElement>(".is-master-list .cdh-kanban-list");
+      if (list) list.scrollTop = top;
+    }
+  }
+
+  private switchStage(id: BoardStage, board: Board): void {
+    const from = this.phoneLane;
+    if (from === id) {
+      delete this.stageTops[id];
+      this.bodyEl.scrollTop = 0;
+      this.jumpToStagePosition();
+      return;
+    }
+    if (from) this.stageTops[from] = this.stackedBoard ? this.bodyEl.scrollTop :
+      this.bodyEl.querySelector<HTMLElement>(".is-master-list .cdh-kanban-list")?.scrollTop ?? 0;
+    this.phoneLane = id;
+    this.renderBoardContentOnly(this.boardTimer === null ? board : undefined);
+    this.jumpToStagePosition();
+    this.bodyEl.querySelector<HTMLElement>(".cdh-pick-stage[aria-pressed=true]")?.focus({ preventScroll: true });
+  }
+
   private focusLane(stage: BoardStage | null): void {
     if (this.activeTab !== "board") this.captureWorkspace();
     this.pendingBoardRestore = false;
@@ -2176,7 +2325,7 @@ export class DealHubView extends ItemView {
     this.updateNavActive();
     this.boardSubMode = "kanban";
     this.boardFilters.stage = stage;
-    this.laneLimits.clear();
+    this.resetBoardPages();
     this.renderBody();
     const wrap = this.bodyEl.querySelector<HTMLElement>(".cdh-board-stage-wrap")!;
     wrap.querySelector<HTMLElement>(".cdh-lane-title")?.focus({ preventScroll: true });
@@ -2193,6 +2342,7 @@ export class DealHubView extends ItemView {
     this.laneLayout.stopResize();
     board ??= this.getBoard();
     wrap.empty();
+    if (this.deferredBoardWidth !== undefined) this.setBoardWidth(this.deferredBoardWidth);
     const f = this.boardFilters;
     const mode = this.plugin.getVaultMode();
     if (hasCriteria(f) || f.stage || f.history) {
@@ -2209,7 +2359,7 @@ export class DealHubView extends ItemView {
         const reset = state.createEl("button", { text: "清除筛选", cls: "cdh-link-btn" });
         reset.addEventListener("click", () => {
           this.boardFilters = { ...clearFilters(), stage: f.stage };
-          this.laneLimits.clear();
+          this.resetBoardPages();
           this.renderBody();
           this.bodyEl.querySelector<HTMLInputElement>(".cdh-board-search-input")?.focus();
         });
@@ -2256,7 +2406,7 @@ export class DealHubView extends ItemView {
   private renderKanbanLanes(parent: HTMLElement, board: Board): void {
     const mode = this.plugin.getVaultMode();
     const focused = this.boardFilters.stage;
-    const singleLane = phone || (mobile && this.split);
+    const singleLane = this.stackedBoard || (mobile && this.split);
     if (singleLane && !focused) {
       const lanes = [...board.lanes];
       const valid = this.phoneLane && board.lanes.get(this.phoneLane);
@@ -2271,18 +2421,18 @@ export class DealHubView extends ItemView {
           "aria-pressed": String(selected), "aria-label": `${meta.label}，${lane.items.length} 项`, "data-drop-stage": id,
         } });
         button.createSpan({ text: mode === "general" && id === "dropped" ? "研究归档" : meta.shortLabel });
-        button.createSpan({ text: String(lane.items.length), cls: "cdh-pick-count" });
+        const count = button.createSpan({ text: String(lane.items.length), cls: "cdh-pick-count" });
+        if (selected) {
+          button.title = "再点一次回到本页顶部";
+          button.setAttribute("aria-description", button.title);
+          addSvgIcon(count, "arrow-up", "cdh-stage-up cdh-xxs-svg");
+        }
         button.disabled = !lane.items.length && hasCriteria(this.boardFilters);
-        button.addEventListener("click", () => {
-          if (selected) return;
-          this.phoneLane = id;
-          this.renderBoardContentOnly(this.boardTimer === null ? board : undefined);
-          this.bodyEl.querySelector<HTMLElement>(".cdh-pick-stage[aria-pressed=true]")?.focus({ preventScroll: true });
-        });
+        button.addEventListener("click", () => this.switchStage(id, board));
       }
     }
     const grid = parent.createDiv({ cls: `cdh-kanban-grid ${focused ? "is-focused" : this.split && mobile ? "is-focused is-master-list" : ""}` });
-    if (phone) grid.classList.add("is-phone-list");
+    if (this.stackedBoard) grid.classList.add("is-phone-list");
     if (!focused && !mobile) this.laneLayout.apply(grid);
     const refresh = (stage: BoardStage) => {
       const position = this.boardPosition();
@@ -2351,6 +2501,7 @@ export class DealHubView extends ItemView {
         toggle.addEventListener("click", () => {
           this.boardFilters.history = !this.boardFilters.history;
           this.laneLimits.delete(stage);
+          delete this.stageTops[stage];
           this.renderBoardContentOnly();
           this.bodyEl.querySelector<HTMLElement>(".cdh-history-btn")?.focus({ preventScroll: true });
         });
@@ -2369,6 +2520,7 @@ export class DealHubView extends ItemView {
             position.tops.dd = 0;
             this.eigenRecent = recent;
             this.laneLimits.delete(stage);
+            delete this.stageTops[stage];
             this.renderBoardContentOnly();
             this.restoreBoardPosition(position);
             this.bodyEl.querySelector<HTMLElement>(".cdh-eigen-mode.is-active")?.focus({ preventScroll: true });
@@ -3784,6 +3936,7 @@ export class DealHubView extends ItemView {
     if (this.desk) {
       this.drawerEl.setAttribute("aria-label", `${comp.name}工作区`);
       this.desk.render(this.drawerEl, comp);
+      this.refreshFileShortcut();
       const panel = this.drawerEl.createDiv({ cls: "cdh-follow-ups" });
       this.actions.renderProject(panel, comp);
       this.renderDetailLibrary(comp);
@@ -3830,6 +3983,7 @@ export class DealHubView extends ItemView {
     });
     setIcon(closeBtn, "x");
     closeBtn.addEventListener("click", () => this.closeCompanyDrawer());
+    this.refreshFileShortcut();
 
     const actions = this.drawerEl.createDiv({ cls: "cdh-project-actions", attr: { role: "group", "aria-label": "项目操作" } });
     const create = actions.createEl("button", { cls: "cdh-btn-primary cdh-new-project-note", attr: { "aria-haspopup": "dialog" } });
@@ -4301,6 +4455,7 @@ export class DealHubView extends ItemView {
       editor.remove();
       card.draggable = draggable;
       trigger.focus();
+      if (this.deferredBoardWidth !== undefined) this.fitMobileBoard(this.deferredBoardWidth);
     });
     save.addEventListener("click", async () => {
       save.disabled = cancel.disabled = input.readOnly = true;
@@ -4477,7 +4632,7 @@ export class DealHubView extends ItemView {
     setIcon(pinBtn, "star");
     pinBtn.addEventListener("click", () => void this.togglePin(comp, pinBtn));
     const stream = this.plugin.getVaultMode() === "general" && ["Quant", "Eigen", "Coding"].includes(comp.primarySpace);
-    const twoRows = phone && this.plugin.mobileHome?.dense && this.activeTab === "board";
+    const twoRows = this.stackedBoard && this.plugin.mobileHome?.dense && this.activeTab === "board";
     const info = twoRows ? card.createDiv({ cls: "cdh-dc-info" }) : card;
     const subLine = info.createDiv({ cls: "cdh-dc-subline" });
     if (twoRows) {

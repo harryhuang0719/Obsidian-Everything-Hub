@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk"]
+      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk", "mobileHome"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -664,6 +664,44 @@ test("follow-up cycle respects DD, active, portfolio, received moves, future mee
   assert.equal(projectRadar(p, now, 3).waiting, 0);
   p.activity.changes.set("x", [{ mtime: now, added: true, member: "me" }]);
   assert.match(projectRadar(p, now, 3).leads[0].reason, /新增 1 篇笔记/);
+});
+
+test("return to file reveals the same pinned tab and never replaces a navigated tab or a different file at the same path", async () => {
+  const { MobileHome } = load(component, ios);
+  const { app, add, entries } = notebook({ team: false });
+  const file = add("笔记/现场.md", "正文"), other = add("笔记/其他.md", "另一篇");
+  const reader = { path: file.path, offset: 827, getViewState() { return { type: "markdown", state: { file: this.path }, pinned: true }; },
+    view: { getViewType: () => "markdown" } };
+  const hub = {}, opened = [];
+  const w = app.workspace = { activeLeaf: reader, getLeavesOfType: type => type === "markdown" ? [reader] : [hub],
+    revealLeaf: async leaf => { w.activeLeaf = leaf; } };
+  const plugin = { app, work: { state: {} }, isSyncFile: p => p.startsWith("00-System/"),
+    activateHubView: async () => { w.activeLeaf = hub; },
+    openMobileNote: async (f, fresh) => opened.push([f, fresh]) };
+  const original = globalThis.window;
+  globalThis.window = { requestAnimationFrame: f => setTimeout(f, 0), cancelAnimationFrame: clearTimeout };
+  const home = new MobileHome(plugin);
+  try {
+    await home.back();
+    assert.equal(home.previousFile, file);
+    await home.resumeFile();
+    assert.equal(w.activeLeaf, reader);
+    assert.equal(w.activeLeaf.offset, 827);
+    assert.deepEqual(opened, []);
+    await home.back();
+    reader.path = other.path;
+    await Promise.all([home.resumeFile(), home.resumeFile()]);
+    assert.deepEqual(opened, [[file, true]]);
+    assert.equal(reader.path, other.path);
+    entries.set(file.path, new FileEntry(file.path));
+    assert.equal(home.previousFile, undefined);
+    await home.resumeFile();
+    assert.equal(opened.length, 1);
+  } finally {
+    home.dispose();
+    if (original === undefined) delete globalThis.window;
+    else globalThis.window = original;
+  }
 });
 
 test("a discarded mobile workspace follows renamed notes, stays vault-mode local, and clears with recent history", () => {

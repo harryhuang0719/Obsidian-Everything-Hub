@@ -12,7 +12,6 @@ import { AssignNoteModal } from "./AssignNoteModal";
 import { canAssignNote } from "./noteAssignment";
 import { RelationshipModal } from "./RelationshipModal";
 import { focusProjectEditor } from "./projectDesk";
-import { openFilePreview } from "./filePreview";
 import type { ProjectNoteSeed } from "./projectNotes";
 import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
@@ -692,7 +691,6 @@ export default class CdhDealHubPlugin extends Plugin {
     };
     new RelationshipModal(this, key, {
       project: next => void this.openProject(next), open: path => void open(path),
-      preview: path => openFilePreview(this, path, original => void open(original)),
     }, notePath).open();
   }
 

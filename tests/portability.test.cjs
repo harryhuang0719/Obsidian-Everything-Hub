@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
+      "filePreview", "previewLinks", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -29,7 +29,9 @@ const ios = { isIosApp: true, isMobile: true, isMobileApp: true, isMacOS: true }
 const mac = { isDesktopApp: true, isMacOS: true };
 function load(code, Platform) {
   const mod = { exports: {} };
-  const host = { Platform, TFolder: Folder, TFile: FileEntry, Notice: class {}, MarkdownView, moment, parseYaml };
+  const host = { Platform, TFolder: Folder, TFile: FileEntry, Notice: class {}, MarkdownView, moment, parseYaml,
+    parseLinktext: text => { const i = text.indexOf("#"); return i < 0 ? { path: text, subpath: "" } : { path: text.slice(0, i), subpath: text.slice(i) }; },
+  };
   for (const name of ["Plugin", "ItemView", "Events", "SuggestModal", "Modal", "PluginSettingTab"]) host[name] = class {};
   compileFunction(code, ["module", "exports", "require"])(mod, mod.exports, id => {
     if (id !== "obsidian") throw new Error(`Unexpected native import on startup: ${id}`);
@@ -331,6 +333,82 @@ test("a stale core template path falls back to the team's designated read-only l
   }
 });
 
+test("a circular visit trail restores positions, discards a branched future and evicts only old locations", () => {
+  const { VisitTrail } = load(component, win);
+  const trail = new VisitTrail();
+  const a = { label: "A", path: "访谈/记录.md", top: 304 }, b = { label: "B", path: "研究/记录.md", top: 678 };
+  trail.push(a);
+  trail.push(b);
+  const newest = { ...a, top: 44 };
+  const previous = trail.step(-1, newest);
+  assert.deepEqual(previous, b);
+  assert.deepEqual(trail.step(-1, previous), a);
+  assert.deepEqual(trail.step(1, a), b);
+  assert.equal(trail.peek(1).top, 44);
+  trail.push(b);
+  assert.equal(trail.peek(1), undefined);
+  for (let i = 0; i < 40; i++) trail.push({ label: String(i), top: i });
+  for (let i = 39; i >= 8; i--) assert.equal(trail.step(-1, a).top, i);
+  assert.equal(trail.step(-1, b), undefined);
+  assert.equal(trail.peek(1).top, a.top);
+});
+
+test("a two-stop breadcrumb preserves Forward and skips files removed in the meantime", () => {
+  const { VisitTrail } = load(component, ios);
+  const trail = new VisitTrail();
+  for (const label of ["origin", "supply", "gone", "customer"]) trail.push({ label });
+  const current = { label: "note" };
+  assert.equal(trail.step(-1, current, item => item.label !== "gone", 2).label, "supply");
+  assert.equal(trail.peek(1).label, "customer");
+  assert.equal(trail.peek(1, 2).label, "note");
+  assert.equal(trail.step(1, { label: "supply" }).label, "customer");
+  assert.equal(trail.step(1, { label: "customer" }).label, "note");
+});
+
+test("preview link ranges use the source directory and cache, preserving aliases and heading or block destinations", () => {
+  const { api, app, project, entries, library } = notebook({ team: false });
+  const p = project("北辰", ["Active Deals/北辰/来源.md", "Active Deals/北辰/会议.md", "其他/会议.md"]);
+  const { engine } = library(p);
+  const [source, dest] = p.notes.map(n => entries.get(n.path));
+  const pieces = [["[[会议#预算|核对金额]]", "会议#预算"], ["[详情](会议.md#^a)", "会议.md#^a"], ["[[#小结]]", "#小结"]];
+  const raw = "---\nproject: 北辰\n---\n正文\n" + pieces.map(([s]) => s).join("\r\n");
+  const links = pieces.map(([original, link]) => {
+    const offset = raw.indexOf(original);
+    return { original, link, position: { start: { offset }, end: { offset: offset + original.length } } };
+  });
+  app.metadataCache.getFileCache = () => ({ links });
+  app.metadataCache.getFirstLinkpathDest = (path, from) => from === source.path && /^会议(?:\.md)?$/.test(path) ? dest : null;
+  const all = [...api.previewLinks({ app, engine }, source, raw)];
+  assert.deepEqual(all.map(e => [e.target.path, e.subpath]), [[dest.path, "#预算"], [dest.path, "#^a"], [source.path, "#小结"]]);
+  assert.deepEqual(all.map(e => raw.slice(e.from, e.to)), pieces.map(([text]) => text));
+  const crop = [...api.previewLinks({ app, engine }, source, raw, links[1].position.start.offset, links[2].position.end.offset - 1)];
+  assert.deepEqual(crop.map(e => raw.slice(e.from, e.to)), [pieces[1][0]]);
+  assert.deepEqual([...api.previewLinks({ app, engine }, source, "错位" + raw)], []);
+  const noCache = { ...app, metadataCache: { getFileCache: () => null } };
+  assert.deepEqual([...api.previewLinks({ app: noCache, engine }, source, raw)], []);
+});
+
+test("inert preview excludes embeds, unindexed notes, missing targets, templates, sync files and URL schemes", () => {
+  const { api, app, project, library, entries, add } = notebook({ team: false });
+  const p = project("北辰", ["Active Deals/北辰/文本.md", "Active Deals/北辰/可读.md"]);
+  const { engine } = library(p);
+  const [source, dest] = p.notes.map(n => entries.get(n.path));
+  const files = new Map([["正常", dest], ["未索引", add("未索引.md")], ["模板", add("Templates/模板.md")],
+    ["同步", add("20-Mei/Hub Mobile/状态.md")], ["配置", add("00-System/状态.md")]]);
+  const raw = "![[正常]] [[未索引]] [[模板]] [[同步]] [[配置]] [[不存在]] https://example.org";
+  const links = [...raw.matchAll(/\[\[([^\]]+)\]\]/g)].map(m => ({ link: m[1], original: m[0],
+    position: { start: { offset: m.index }, end: { offset: m.index + m[0].length } } }));
+  app.metadataCache.getFileCache = () => ({ links });
+  app.metadataCache.getFirstLinkpathDest = path => files.get(path) ?? null;
+  assert.deepEqual([...api.previewLinks({ app, engine }, source, raw)], []);
+  app.metadataCache.getFirstLinkpathDest = () => dest;
+  for (const url of ["http://example.org", "https://example.org", "file:///private", "obsidian://open", "javascript:void(0)", "//host/path"]) {
+    assert.equal(api.linkedFile({ app, engine }, source, url), undefined);
+  }
+  entries.delete(dest.path);
+  assert.equal(api.linkedFile({ app, engine }, source, "正常"), undefined);
+});
+
 function finishGraph(task) {
   let result = task.next();
   while (!result.done) result = task.next();
@@ -355,6 +433,9 @@ test("project network distinguishes real note links, membership and properties, 
   const net = graph.network, id = n => net.files.get(n.path);
   assert.notEqual(id(one), id(three));
   assert.equal(net.neighborhood(id(one)).get(id(two)), "双向");
+  assert.deepEqual(net.groups(id(one)).incoming, [id(two)]);
+  assert.deepEqual(net.groups(id(one)).outgoing, [id(two), id(three)]);
+  assert.ok(!net.groups(id(one)).incoming.includes(0));
   assert.equal(net.neighborhood(id(one)).get(id(three)), "链出");
   assert.equal(net.neighborhood(id(two)).get(id(four)), "链入");
   assert.deepEqual(new Set(graph.notes.map(node => node.note.path)), new Set([one.path, two.path, three.path, four.path]));
@@ -366,6 +447,9 @@ test("project network distinguishes real note links, membership and properties, 
   const person = net.points.findIndex(p => p.kind === "people" && p.name === "方工");
   assert.deepEqual([...net.neighborhood(person).keys()], [id(two)]);
   const supplier = net.points.find(p => p.kind === "chain");
+  const groups = net.groups(id(two));
+  assert.deepEqual(groups.people, [person]);
+  assert.deepEqual(groups.chain.map(i => net.points[i].name), ["青山"]);
   assert.equal(supplier.relation.evidence[0].reason, "供应商：青山");
   const vault = finishGraph(api.buildVaultNetwork(app, engine, a));
   assert.equal(vault.links, 5);
@@ -374,6 +458,21 @@ test("project network distinguishes real note links, membership and properties, 
   assert.equal(vault.files.has(c.notes[0].path), false);
   entries.delete(four.path);
   assert.equal(finishGraph(api.buildVaultNetwork(app, engine, a)).files.has(four.path), false);
+});
+
+test("reciprocal notes outrank earlier one-way sources in the incoming link filter", () => {
+  const { NoteNetwork } = load(component, win);
+  const project = { key: "a", name: "甲" };
+  const net = new NoteNetwork(project);
+  const note = name => ({ title: name, path: name + ".md", companyKey: project.key });
+  const center = note("中枢"), mutual = note("回访");
+  for (let i = 0; i < 16; i++) net.link(note("材料" + i), center);
+  net.link(center, mutual);
+  net.link(mutual, center);
+  const groups = net.groups(net.files.get(center.path));
+  assert.equal(net.points[groups.incoming[0]].file, mutual);
+  assert.deepEqual(groups.outgoing, [net.files.get(mutual.path)]);
+  assert.equal(new Set(groups.incoming).size, 17);
 });
 
 test("network caps never insert dangling endpoints or create links for isolated notes", () => {

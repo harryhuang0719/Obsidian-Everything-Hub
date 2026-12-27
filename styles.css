@@ -2082,7 +2082,33 @@ body:not(.is-mobile) .modal.cdh-preview-modal { width: min(820px, 90vw); }
 .cdh-file-preview :is(.cdh-preview-bar,.cdh-preview-pages) {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0;
 }
-.cdh-preview-bar .cdh-muted-text { flex: 1 1 auto; }
+/* Shared journey controls: previous and next are local to this modal. */
+.cdh-intake-modal button.cdh-visit {
+  width: 34px; min-height: 34px; padding: 0; --btn-ink: var(--cdh-accent); --btn-hover: var(--cdh-tint);
+}
+.cdh-visit .svg-icon, .cdh-net-peek .svg-icon { height: 16px; width: 16px; }
+.cdh-intake-modal button.cdh-visit:disabled { cursor: default; opacity: .4; --btn-ink: var(--cdh-ink-3); }
+.cdh-preview-modal .cdh-preview-bar { container: preview-tools / inline-size; gap: 5px; }
+.cdh-preview-modal .cdh-preview-bar .cdh-muted-text { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cdh-preview-modal .cdh-preview-status { font-size: 12px; line-height: 1.5; color: var(--cdh-ink-3); }
+.cdh-preview-modal .cdh-preview-body { border-radius: var(--r-card); scroll-padding-block: 12px; }
+:is(.cdh-preview-markdown, .cdh-desk-body) a.cdh-preview-link {
+  display: inline; padding: 2px 0; color: var(--cdh-accent); cursor: pointer; font-weight: 550;
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em;
+  -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; touch-action: manipulation;
+}
+:is(.cdh-preview-markdown, .cdh-desk-body) .cdh-preview-link:is(:hover,:focus-visible,:active) {
+  background: var(--cdh-tint); color: var(--cdh-ink-1); border-radius: 3px;
+}
+.cdh-preview-anchor { display: inline-block; width: 0; height: .8em; }
+@container preview-tools (max-width: 420px) {
+  .cdh-preview-bar button[class*="cdh-"] { padding-inline: 7px; }
+  .cdh-preview-bar:has(.cdh-visit) .cdh-muted-text { display: none; }
+  .cdh-preview-bar .cdh-preview-graph { margin-left: auto; }
+}
+@container preview-tools (max-width: 305px) {
+  .cdh-preview-bar button[class*="cdh-"] { padding-inline: 4px; font-size: 12px; }
+}
 .cdh-preview-status { flex-shrink: 0; color: var(--cdh-ink-2); }
 .cdh-preview-body { min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--cdh-canvas-bg); }
 .cdh-preview-body:empty { display: none; }
@@ -2386,8 +2412,24 @@ body:not(.is-mobile) .modal.cdh-relation-modal:has(.cdh-rel-nav) { width: min(86
 }
 .cdh-net-control .svg-icon { width: 16px; height: 16px; }
 .cdh-net-controls button.cdh-net-control:disabled { opacity: .45; cursor: default; }
-.cdh-net-legend { gap: 5px 14px; flex-wrap: wrap; font-size: 12px; color: var(--cdh-ink-2); }
-.cdh-net-key { gap: 5px; }
+.cdh-net-legend { gap: 2px; flex-wrap: wrap; color: var(--cdh-ink-2); }
+.cdh-intake-modal.cdh-relations .cdh-net-legend button.cdh-net-key {
+  padding: 5px 7px; font-size: 12px; gap: 5px; min-width: 0; --btn-ink: var(--cdh-ink-2); --btn-hover: var(--cdh-tint);
+}
+.cdh-relations .cdh-net-legend button.cdh-net-key[aria-pressed="true"] { --btn-ink: var(--cdh-ink-1); --btn-bg: var(--cdh-tint); font-weight: 650; }
+.cdh-net-facets { display: flex; gap: 2px; margin: 6px 0; }
+.cdh-intake-modal.cdh-relations .cdh-net-facets button.cdh-net-facet {
+  min-width: 0; flex: 1 1 0; flex-direction: column; gap: 1px; min-height: 42px; padding: 3px 0;
+  font-size: 12px; line-height: 1.3; --btn-ink: var(--cdh-ink-2); --btn-hover: var(--cdh-subtle-bg);
+}
+.cdh-net-facet > span:last-child { font-weight: 650; font-variant-numeric: tabular-nums; }
+.cdh-relations .cdh-net-facets button.cdh-net-facet[aria-pressed="true"] {
+  --btn-bg: var(--cdh-tint); --btn-hover: var(--cdh-tint); --btn-ink: var(--cdh-accent); font-weight: 600;
+}
+.is-mobile .cdh-intake-modal.cdh-relations .cdh-net-facets button.cdh-net-facet { min-width: 44px; min-height: 44px; }
+@container relations (max-width: 455px) {
+  .is-mobile .cdh-intake-modal.cdh-relations .cdh-net-legend button.cdh-net-key { flex: 1 1 0; flex-direction: column; gap: 3px; padding-inline: 0; font-size: 11.5px; }
+}
 .cdh-net-key::before, .cdh-net-row::before { content: ""; display: block; width: 8px; height: 8px; flex: none; background: var(--point); border-radius: 50%; }
 .cdh-net-shell .is-project { --point: var(--cdh-action); }
 .cdh-net-shell .is-note { --point: var(--cdh-ink-1); }
@@ -2425,9 +2467,7 @@ body:not(.is-mobile) .modal.cdh-relation-modal:has(.cdh-rel-nav) { width: min(86
   .cdh-net-legend { margin-block: 4px; }
 }
 @container relations (max-width: 659px) {
-  .cdh-net-legend { font-size: 11.5px; gap: 4px 9px; }
-  .cdh-net-figure:has(+ .cdh-net-side .cdh-net-actions) .cdh-net-legend { display: none; }
-  .cdh-net-shell { gap: 12px; }
+  .cdh-net-shell { gap: 6px; }
   .cdh-net-info .cdh-net-heading { margin-block: 0; }
 }
 @container relations (max-width: 440px) {
@@ -2436,7 +2476,10 @@ body:not(.is-mobile) .modal.cdh-relation-modal:has(.cdh-rel-nav) { width: min(86
   .cdh-net-tools { margin-top: 4px; }
   .cdh-net-count { font-size: 11.5px; }
 }
-.is-mobile .cdh-network-nav { position: sticky; top: 0; z-index: 1; background: var(--background-primary); }
+.is-mobile .cdh-network-nav { position: sticky; top: 0; z-index: 1; background: var(--modal-background, var(--background-primary)); }
+.is-mobile .cdh-network-nav::before {
+  content: ""; position: absolute; inset: -18px 0 100%; background: inherit; pointer-events: none;
+}
 .is-mobile .cdh-relation-modal .cdh-net-rows button.cdh-net-row { padding-block: 6px; font-size: 13.5px; }
 .is-mobile .cdh-relations .cdh-net-row-meta { font-size: 12px; }
 .is-mobile .cdh-network-panel { padding-bottom: var(--safe-area-inset-bottom, 0px); }
@@ -2452,6 +2495,53 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
 .modal.cdh-edit-dialog.is-typing .cdh-relations .cdh-net-side { max-height: none; }
 .modal.cdh-edit-dialog.is-typing .cdh-relations .cdh-net-info { overflow: visible; }
 .modal.cdh-tight-edit .cdh-relations .cdh-net-heading { display: none; }
+
+/* Navigation stays visible during long evidence trails, without another
+   toolbar on phones. Rows distinguish locating a point from reading it. */
+.cdh-network-nav button.cdh-visit-next { margin-right: 9px; }
+.cdh-network-nav .cdh-scope-short { display: none; }
+.cdh-network-nav .cdh-crumbs { display: none; }
+@container relations (min-width: 710px) {
+  .cdh-network-nav .cdh-crumbs:not(:empty) {
+    display: flex; align-items: center; justify-content: flex-end; gap: 1px; flex: 1; min-width: 0; margin-inline: 12px 8px;
+  }
+  .cdh-relations .cdh-crumbs button.cdh-crumb {
+    flex: 0 1 auto; min-width: 0; max-width: 46%; gap: 6px; padding-inline: 6px;
+    --btn-ink: var(--cdh-ink-2); --btn-hover: var(--cdh-tint); font-weight: 500;
+  }
+  .cdh-crumb > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cdh-crumb > .cdh-xs-svg { flex: none; color: var(--cdh-ink-3); }
+}
+.cdh-net-rows .cdh-net-item { display: flex; align-items: stretch; min-width: 0; gap: 2px; }
+.cdh-net-rows .cdh-net-item button.cdh-net-row { flex: 1 1 0; width: auto; min-width: 0; }
+.cdh-intake-modal .cdh-net-rows button.cdh-net-peek {
+  flex: none; width: 32px; min-height: 32px; --btn-ink: var(--cdh-ink-3); --btn-hover: var(--cdh-tint); padding: 0;
+}
+.cdh-intake-modal .cdh-net-item:is(:hover,:focus-within) button.cdh-net-peek { --btn-ink: var(--cdh-accent); }
+.cdh-relations button.cdh-net-hop {
+  display: flex; width: 100%; padding: 7px 9px; gap: 7px; min-height: 34px; min-width: 0; margin: 3px 0 7px;
+  --btn-bg: var(--cdh-tint); --btn-hover: var(--cdh-subtle-hover); --btn-ink: var(--cdh-accent); text-align: start;
+}
+.cdh-net-hop > span:nth-child(2) { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdh-relations .cdh-rel-file button.cdh-proof-jump { text-align: start; padding-inline: 0; white-space: normal; max-width: 100%; }
+.cdh-relations .cdh-rel-file .cdh-muted-text { overflow-wrap: anywhere; }
+.cdh-relations .cdh-net-info .cdh-net-row-meta { font-variant-numeric: tabular-nums; }
+.cdh-relations .cdh-net-heading h3 { text-wrap: pretty; }
+@container relations (max-width: 510px) {
+  .cdh-network-nav .cdh-scope-long { display: none; }
+  .cdh-network-nav .cdh-scope-short { display: inline; }
+  .cdh-network-nav button.cdh-visit-next { margin-right: 2px; }
+  .cdh-relations .cdh-network-nav button.cdh-network-tab { min-width: 0; flex: 1; padding-inline: 1px; }
+  .cdh-relations .cdh-network-nav button.cdh-visit { padding-inline: 0; }
+  .cdh-relations .cdh-network-nav button.cdh-rel-close { padding-inline: 4px; }
+}
+@container relations (min-width: 511px) and (max-width: 650px) {
+  .cdh-relations .cdh-network-nav button.cdh-network-tab { padding-inline: 6px; }
+}
+@media (max-height: 480px) {
+  .cdh-relation-modal .cdh-network-nav { margin-bottom: 4px; padding-block: 0; }
+  .cdh-relation-modal .cdh-net-info .cdh-net-actions { margin-block: 5px; }
+}
 .cdh-relations .cdh-rel-nav {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
   background: var(--cdh-subtle-bg); padding: 3px; border-radius: var(--r-card);

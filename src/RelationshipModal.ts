@@ -6,13 +6,14 @@ import { isNoteTemplate } from "./noteTemplates";
 import { buildRelationships, buildVaultNetwork, overviewNodes, type RelationGroup, type RelationNode, type RelationshipGraph } from "./relationships";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { renderBatch } from "./ui";
-import { layoutNetwork, type NoteNetwork } from "./noteNetwork";
-import { NetworkCanvas } from "./NetworkCanvas";
+import { layoutNetwork, type NeighborGroup, type NetworkPoint, type NoteNetwork } from "./noteNetwork";
+import { NetworkCanvas, type Camera } from "./NetworkCanvas";
+import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
+import { openFilePreview } from "./filePreview";
 
 interface Actions {
   open(path: string): void;
   project(key: string): void;
-  preview(path: string): void;
 }
 
 type View = "overview" | RelationGroup;
@@ -25,14 +26,47 @@ const icons: Record<RelationGroup, string> = {
 const PAGE = 8;
 const stale = "项目或笔记已变化，请刷新索引后重新打开关系图。";
 
+const scopes = { project: "项目图", vault: "全库链接", list: "关系列表" };
+type Scope = keyof typeof scopes;
+
+interface GraphPlace {
+  key: string;
+  scope: Scope;
+  label: string;
+  path?: string;
+  node?: string;
+  camera?: Camera;
+  category?: NetworkPoint["kind"];
+  facet?: NeighborGroup;
+  query?: string;
+  group?: View;
+  page?: number;
+  evidencePage?: number;
+  top?: number;
+  sideTop?: number;
+}
+
 export class RelationshipModal extends Modal {
   private stopEditing?: () => void;
   private timer?: number;
   private dismissed = false;
   private map?: NetworkCanvas;
 
-  constructor(private plugin: CdhDealHubPlugin, private key: string, private actions: Actions, private notePath?: string) {
+  private crumbs?: HTMLElement;
+  private trail = new VisitTrail<GraphPlace>(() => this.breadcrumbs());
+  private place: GraphPlace;
+  private panel!: HTMLElement;
+  private nav!: HTMLElement;
+  private graph?: RelationshipGraph;
+  private layouts = new Map<Scope, { net: NoteNetwork; positions: Float32Array }>();
+  private capture?: () => GraphPlace;
+  private restoreMap?: (place: GraphPlace) => void;
+  private profile: CdhDealHubPlugin["profile"];
+
+  constructor(private plugin: CdhDealHubPlugin, key: string, private actions: Actions, notePath?: string) {
     super(plugin.app);
+    this.profile = plugin.profile;
+    this.place = { key, scope: "project", path: notePath, label: scopes.project };
   }
 
   onOpen(): void {
@@ -41,14 +75,93 @@ export class RelationshipModal extends Modal {
     this.modalEl.addClass("cdh-relation-modal");
     this.contentEl.addClass("cdh-intake-modal", "cdh-relations");
     this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    const nav = this.nav = this.contentEl.createDiv({ cls: "cdh-network-nav", attr: { role: "group", "aria-label": "关系视图" } });
+    this.trail.mount(nav, direction => this.travel(direction));
+    historyKeys(this.contentEl, direction => this.travel(direction));
+    const short = { project: "项目", vault: "全库", list: "列表" };
+    for (const scope of Object.keys(scopes) as Scope[]) {
+      const button = nav.createEl("button", { cls: "cdh-network-tab", attr: { "data-scope": scope, "aria-label": scopes[scope] } });
+      button.createSpan({ text: scopes[scope], cls: "cdh-scope-long" });
+      button.createSpan({ text: short[scope], cls: "cdh-scope-short" });
+      button.addEventListener("click", () => {
+        if (this.place.scope === scope) return;
+        const here = this.snapshot();
+        // Carry the selected file across scopes by path, not by node index.
+        const path = scope === "vault" || (scope === "project" && here.path && this.graph?.network.files.has(here.path))
+          ? here.path : undefined;
+        this.visit({ key: here.key, scope, path, label: scopes[scope] });
+      });
+    }
+    this.crumbs = nav.createDiv({ cls: "cdh-crumbs", attr: { role: "group", "aria-label": "最近浏览" } });
+    nav.createEl("button", { cls: "cdh-ghost-btn cdh-rel-close", text: "关闭" }).addEventListener("click", () => this.close());
+    this.panel = this.contentEl.createDiv({ cls: "cdh-network-panel" });
+    this.visit(this.place, false);
+  }
+
+  onHistoryBack(): void {
+    if (this.trail.peek(-1)) this.travel(-1);
+    else this.close();
+  }
+
+  onHistoryForward(): void { this.travel(1); }
+
+  private snapshot(): GraphPlace { return this.capture?.() ?? this.place; }
+
+  private breadcrumbs(): void {
+    if (!this.crumbs) return;
+    this.crumbs.empty();
+    for (const distance of [2, 1]) {
+      const place = this.trail.peek(-1, distance);
+      if (!place) continue;
+      const project = this.plugin.engine.getCompany(place.key);
+      if (!project) continue;
+      const caption = place.label === project.name ? place.label : `${project.name} · ${place.label}`;
+      const item = this.crumbs.createEl("button", { cls: "cdh-crumb", attr: { title: caption, "aria-label": `回到${caption}` } });
+      item.createSpan({ text: place.label });
+      setIcon(item.createSpan({ cls: "cdh-xs-svg" }), "chevron-right");
+      item.addEventListener("click", () => this.travel(-1, distance));
+    }
+  }
+
+  private travel(direction: Direction, distance = 1): void {
+    if (this.dismissed || !this.trail.peek(direction)) return;
+    const target = this.trail.step(direction, this.snapshot(), place => !!this.plugin.engine.getCompany(place.key), distance);
+    if (target) this.visit(target, false);
+    else new Notice(stale);
+  }
+
+  private visit(target: GraphPlace, remember = true): void {
+    if (this.dismissed) return;
     const { engine, profile } = this.plugin;
-    const project = engine.getCompany(this.key);
-    const status = this.contentEl.createDiv({ attr: { role: "status" }, text: "正在整理项目笔记与双向链接…" });
-    this.contentEl.createEl("button", { cls: "cdh-ghost-btn cdh-rel-close", text: "关闭" })
-      .addEventListener("click", () => this.close());
-    if (!project || !engine.isMetadataReady) { status.setText(stale); return; }
-    this.run(buildRelationships(this.app, engine, profile, project), status, project,
-      graph => this.renderScopes(status, project, graph));
+    const project = engine.getCompany(target.key);
+    if (!project || !engine.isMetadataReady || profile !== this.profile) {
+      if (this.graph) new Notice(stale);
+      else this.panel.setText(stale);
+      return;
+    }
+    if (remember) this.trail.push(this.snapshot());
+    const same = this.graph?.network.project === project;
+    const inPlace = same && this.place.scope === target.scope && this.restoreMap;
+    this.place = target;
+    if (inPlace) { inPlace(target); return; }
+    this.stopMap();
+    this.panel.empty();
+    this.contentEl.scrollTop = 0;
+    this.nav.querySelectorAll<HTMLButtonElement>("[data-scope]").forEach(button => {
+      button.setAttribute("aria-pressed", String(button.dataset.scope === target.scope));
+    });
+    this.setTitle(`关系图 · ${project.name}`);
+    if (same) { this.renderScope(project, this.graph!); return; }
+    // Don't retain a vault of previously visited subgraphs. A cross-project
+    // return rebuilds one neighborhood and resolves stable file/property IDs.
+    this.graph = undefined;
+    this.layouts.clear();
+    this.panel.setAttribute("role", "status");
+    this.panel.setText("正在整理项目笔记与双向链接…");
+    this.run(buildRelationships(this.app, engine, profile, project), this.panel, project, graph => {
+      this.graph = graph;
+      this.renderScope(project, graph);
+    });
   }
 
   private run<T>(task: Generator<void, T>, status: HTMLElement, project: CompanyEntity, ready: (value: T) => void): void {
@@ -56,7 +169,7 @@ export class RelationshipModal extends Modal {
     const step = () => {
       this.timer = undefined;
       if (this.dismissed) return;
-      if (!engine.isMetadataReady || this.plugin.profile !== profile || engine.getCompany(this.key) !== project) {
+      if (!engine.isMetadataReady || this.plugin.profile !== profile || engine.getCompany(this.place.key) !== project) {
         status.setText(stale);
         return;
       }
@@ -80,56 +193,38 @@ export class RelationshipModal extends Modal {
     this.timer = undefined;
     this.map?.destroy();
     this.map = undefined;
+    this.capture = undefined;
+    this.restoreMap = undefined;
   }
 
-  private renderScopes(host: HTMLElement, project: CompanyEntity, graph: RelationshipGraph): void {
-    this.setTitle(`关系图 · ${project.name}`);
-    const nav = host.createDiv({ cls: "cdh-network-nav", attr: { role: "group", "aria-label": "关系视图" } });
-    const panel = host.createDiv({ cls: "cdh-network-panel" });
-    const labels = { project: "项目图", vault: "全库链接", list: "关系列表" };
-    type Scope = keyof typeof labels;
-    const buttons = new Map<Scope, HTMLButtonElement>();
-    const layouts = new Map<Scope, { net: NoteNetwork; positions: Float32Array }>();
-    const show = (scope: Scope, path?: string) => {
-      this.stopMap();
-      panel.empty();
-      this.contentEl.scrollTop = 0;
-      for (const [key, button] of buttons) button.setAttribute("aria-pressed", String(scope === key));
-      if (scope === "list") {
-        this.renderList(panel, project, graph, note => show("project", note.path));
+  private renderScope(project: CompanyEntity, graph: RelationshipGraph): void {
+    const { scope } = this.place, panel = this.panel;
+    panel.removeAttribute("role");
+    if (scope === "list") {
+      this.renderList(panel, project, graph);
+      return;
+    }
+    const render = ({ net, positions }: { net: NoteNetwork; positions: Float32Array }) => {
+      if (!net.files.size) {
+        panel.createDiv({ cls: "cdh-rel-hint", text: net.vault ? "还没有可显示的链接。在笔记中用 [[笔记名]] 指向另一篇已索引的笔记。" : "暂无可显示的项目笔记。" });
         return;
       }
-      const render = ({ net, positions }: { net: NoteNetwork; positions: Float32Array }) => {
-        if (!net.files.size) {
-          panel.createDiv({ cls: "cdh-rel-hint", text: net.vault ? "还没有可显示的链接。在笔记中用 [[笔记名]] 指向另一篇已索引的笔记。" : "暂无可显示的项目笔记。" });
-          return;
-        }
-        this.renderNetwork(panel, net, positions, path, !net.vault && graph.limited);
-      };
-      const cached = layouts.get(scope);
-      if (cached) { render(cached); return; }
-      panel.setAttribute("role", "status");
-      panel.setText(scope === "vault" ? "正在整理库内已解析的链接…" : "正在排列项目节点…");
-      const prepare = (net: NoteNetwork) => this.run(layoutNetwork(net), panel, project, positions => {
-        const item = { net, positions };
-        layouts.set(scope, item);
-        render(item);
-      });
-      if (scope === "project") prepare(graph.network);
-      else this.run(buildVaultNetwork(this.app, this.plugin.engine, project), panel, project, prepare);
+      this.renderNetwork(panel, net, positions, !net.vault && graph.limited);
     };
-    for (const scope of Object.keys(labels) as Scope[]) {
-      const button = nav.createEl("button", { cls: "cdh-network-tab", text: labels[scope], attr: { "data-scope": scope } });
-      button.addEventListener("click", () => {
-        if (button.getAttribute("aria-pressed") !== "true") show(scope);
-      });
-      buttons.set(scope, button);
-    }
-    nav.appendChild(this.contentEl.querySelector(".cdh-rel-close")!);
-    show("project", this.notePath);
+    const cached = this.layouts.get(scope);
+    if (cached) { render(cached); return; }
+    panel.setAttribute("role", "status");
+    panel.setText(scope === "vault" ? "正在整理库内已解析的链接…" : "正在排列项目节点…");
+    const prepare = (net: NoteNetwork) => this.run(layoutNetwork(net), panel, project, positions => {
+      const item = { net, positions };
+      this.layouts.set(scope, item);
+      render(item);
+    });
+    if (scope === "project") prepare(graph.network);
+    else this.run(buildVaultNetwork(this.app, this.plugin.engine, project), panel, project, prepare);
   }
 
-  private renderNetwork(host: HTMLElement, net: NoteNetwork, positions: Float32Array, path?: string, partial = false): void {
+  private renderNetwork(host: HTMLElement, net: NoteNetwork, positions: Float32Array, partial = false): void {
     const { points, project } = net;
     const shell = host.createDiv({ cls: "cdh-net-shell" });
     const figure = shell.createDiv({ cls: "cdh-net-figure" });
@@ -137,11 +232,27 @@ export class RelationshipModal extends Modal {
     const tools = figure.createDiv({ cls: "cdh-net-tools" });
     const count = tools.createSpan({ cls: "cdh-net-count", text: `${net.files.size} 篇笔记 · ${net.links} 条链接` });
     if (partial || net.limited) count.createSpan({ text: " · 部分", attr: { title: "已达到本次图谱上限，仅显示部分节点或链接" } });
-    const legend = figure.createDiv({ cls: "cdh-net-legend" });
+    const legend = figure.createDiv({ cls: "cdh-net-legend", attr: { role: "group", "aria-label": "按节点类型查看" } });
     const names = { project: "当前项目", note: "项目笔记", linked: net.vault ? "其他笔记" : "外部笔记", people: "人物", chain: "上下游" };
     const kinds = new Set(points.map(point => point.kind));
+    let category: NetworkPoint["kind"] | undefined;
+    const markCategory = (kind?: NetworkPoint["kind"]) => {
+      if (kind === category) return;
+      category = kind;
+      legend.querySelectorAll<HTMLButtonElement>("button").forEach(el => el.setAttribute("aria-pressed", String(el.dataset.kind === kind)));
+    };
     for (const kind of Object.keys(names) as (keyof typeof names)[]) {
-      if (kinds.has(kind)) legend.createSpan({ cls: `cdh-net-key is-${kind}`, text: names[kind] });
+      if (!kinds.has(kind)) continue;
+      const button = legend.createEl("button", { cls: `cdh-net-key is-${kind}`, text: names[kind],
+        attr: { "aria-pressed": "false", "data-kind": kind, title: `查看${names[kind]}` } });
+      button.addEventListener("click", () => {
+        if (kind === "project") { show(0, true); return; }
+        if (kind === category) { show(-1, false, "reset"); return; }
+        this.trail.push(this.snapshot());
+        query.value = "";
+        map.restore({ zoom: 1, x: 0, y: 0 });
+        search(1, kind);
+      });
     }
     const side = shell.createDiv({ cls: "cdh-net-side" });
     const query = side.createEl("input", { cls: "cdh-text-input cdh-net-search", type: "search",
@@ -159,17 +270,34 @@ export class RelationshipModal extends Modal {
     const order = points.map((_, i) => i).filter(i => points[i].kind !== "project")
       .sort((a, b) => degrees[b] - degrees[a] || points[b].edges.length - points[a].edges.length);
     let matches: number[] | undefined;
-    const show = (id: number, locate = false) => {
+    let active = -1, page = 1;
+    let facet: NeighborGroup | undefined;
+    const show = (id: number, locate = false, action?: "preview" | "open" | "reset", restore?: GraphPlace) => {
+      const point = points[id];
+      if (!restore && point && action && action !== "reset") {
+        if (point.file) { this.fileAction(point.file, action); return; }
+        if (point.relation?.projectKey) { this.followProject(point.relation.projectKey); return; }
+        if (point.relation) { this.fileAction(point.relation.evidence[0].source, action); return; }
+        if (point.kind === "project") { this.openProject(project.key); return; }
+      }
+      if (!restore && (id !== active || query.value || category || action === "reset")) this.trail.push(this.snapshot());
+      active = id;
+      markCategory();
+      facet = restore?.facet;
+      page = restore?.page ?? 1;
       query.value = "";
       query.blur();
       matches = undefined;
       map.focus(id, locate);
+      if (action === "reset") map.restore({ zoom: 1, x: 0, y: 0 });
       describe(id);
+      if (restore?.camera) return;
       // A phone stacks details below the map. Keep the selected actions in
       // reach without scrolling the underlying note, even after IME dismissal.
       if (id >= 0 || locate) this.contentEl.ownerDocument.defaultView!.requestAnimationFrame(() => {
-        if (this.map !== map || !info.isConnected || this.contentEl.clientWidth >= 660) return;
-        const target = info.querySelector<HTMLElement>(".cdh-net-actions,.cdh-net-summary") ?? info.firstElementChild!;
+        if (this.map !== map || active !== id || !info.isConnected || this.contentEl.clientWidth >= 660) return;
+        const target = info.querySelector<HTMLElement>(".cdh-net-facets") ??
+          info.querySelector<HTMLElement>(".cdh-net-actions,.cdh-net-summary") ?? info.firstElementChild!;
         const delta = target.getBoundingClientRect().bottom - this.contentEl.getBoundingClientRect().bottom + 10;
         if (locate || delta > 0) this.contentEl.scrollTop += delta;
       });
@@ -185,6 +313,7 @@ export class RelationshipModal extends Modal {
       const title = heading.createEl("h3", { attr: { role: "status" } });
       const related = point ? net.neighborhood(id) : undefined;
       const visible = related ? Array.from(related.keys()) : matches ?? order;
+      const groups = point?.file ? net.groups(id) : undefined;
       const back = () => {
         heading.createEl("button", { cls: "cdh-link-btn", text: "全部节点" }).addEventListener("click", () => show(-1));
       };
@@ -194,38 +323,83 @@ export class RelationshipModal extends Modal {
         const key = point.kind === "project" ? project.key : point.relation?.projectKey ?? point.file?.companyKey;
         if (point.file) {
           const note = point.file;
+          if (key) this.graphButton(info, key, note.path);
           const meta = info.createDiv({ cls: "cdh-net-path", text: note.path });
           meta.title = note.path;
           const buttons = info.createDiv({ cls: "cdh-rel-line cdh-net-actions" });
           this.fileActions(buttons, note);
           if (key && this.plugin.engine.getCompany(key)) this.projectButton(buttons, key);
         } else {
-          if (key) this.projectButton(info, key);
+          if (key) {
+            this.graphButton(info, key);
+            this.projectButton(info, key);
+          }
           if (point.relation) info.createDiv({ cls: "cdh-net-path", text: `属性来源 · ${point.relation.evidence[0].reason}` });
         }
-        info.createDiv({ cls: "cdh-net-summary", text: visible.length ? `直接关联 · ${visible.length}` : "暂无其他直接关联" });
+        if (groups && (groups.people.length || groups.chain.length || (groups.incoming.length && groups.outgoing.length))) {
+          const controls = info.createDiv({ cls: "cdh-net-facets", attr: { role: "group", "aria-label": "筛选直接关联" } });
+          const labels = { all: "全部", incoming: "链入", outgoing: "链出", people: "人物", chain: "上下游" };
+          if (facet && !groups[facet].length) facet = undefined;
+          for (const kind of Object.keys(labels) as (keyof typeof labels)[]) {
+            const size = kind === "all" ? visible.length : groups[kind].length;
+            if (!size) continue;
+            const chosen = (facet ?? "all") === kind;
+            const button = controls.createEl("button", { cls: "cdh-net-facet", attr: {
+              "data-facet": kind, "aria-pressed": String(chosen), "aria-label": `${labels[kind]} ${size}`,
+            } });
+            button.createSpan({ text: labels[kind] });
+            button.createSpan({ text: String(size) });
+            button.addEventListener("click", () => {
+              if ((facet ?? "all") === kind) return;
+              facet = kind === "all" ? undefined : kind;
+              page = 1;
+              controls.querySelectorAll("button").forEach(el => el.setAttribute("aria-pressed", String(el === button)));
+              renderRows();
+            });
+          }
+        } else {
+          facet = undefined;
+          info.createDiv({ cls: "cdh-net-summary", text: visible.length ? `${point.relation ? "来源笔记" : "直接关联"} · ${visible.length}` : "暂无其他直接关联" });
+        }
       } else if (matches) {
-        title.setText(visible.length ? `匹配节点 · ${visible.length}` : "没有匹配的节点");
+        title.setText(category ? `${names[category]} · ${visible.length}` : visible.length ? `匹配节点 · ${visible.length}` : "没有匹配的节点");
         back();
       } else {
         title.setText(net.vault ? "已链接的笔记" : "关联节点");
         this.projectButton(heading, project.key);
         info.createDiv({ cls: "cdh-net-summary", text: net.vault ? "仅显示已解析的笔记链接。点选节点看链入和链出。" :
-          "实线是笔记链接，虚线是项目归属或笔记属性。" });
+          "实线为链接，虚线为归属或属性。再点选中的笔记可预览。" });
       }
       const rows = info.createDiv({ cls: "cdh-net-rows" });
-      renderBatch(rows, visible, 10, index => {
-        const other = points[index];
-        const label = related?.get(index) ?? other.relation?.label ?? (degrees[index] ? `${degrees[index]} 条链接` : names[other.kind]);
-        const row = rows.createEl("button", { cls: `cdh-net-row is-${other.kind}`, attr: { title: other.file?.path ?? other.name } });
-        row.createSpan({ cls: "cdh-net-row-name", text: other.name });
-        row.createSpan({ cls: "cdh-net-row-meta", text: label });
-        row.addEventListener("click", () => show(index, true));
-      });
+      const renderRows = () => {
+        const subset = groups && facet ? groups[facet] : undefined;
+        map.highlight(subset);
+        rows.empty();
+        renderBatch(rows, subset ?? visible, 10, index => {
+          const other = points[index];
+          const label = related?.get(index) ?? other.relation?.label ?? (degrees[index] ? `${degrees[index]} 条链接` : names[other.kind]);
+          const line = rows.createDiv({ cls: "cdh-net-item" });
+          const row = line.createEl("button", { cls: `cdh-net-row is-${other.kind}`, attr: { title: other.file?.path ?? other.name } });
+          row.createSpan({ cls: "cdh-net-row-name", text: other.name });
+          row.createSpan({ cls: "cdh-net-row-meta", text: label });
+          row.addEventListener("click", event => show(index, true, event.metaKey || event.ctrlKey ? "open" : undefined));
+          const file = other.file;
+          if (file) {
+            const preview = line.createEl("button", { cls: "cdh-net-peek", attr: { title: "预览笔记", "aria-label": `预览：${other.name}` } });
+            setIcon(preview, "file-search");
+            preview.addEventListener("click", () => this.fileAction(file, "preview"));
+          }
+        }, current => { page = current; }, page);
+      };
+      renderRows();
     };
-    const search = () => {
+    const search = (initialPage = 1, filter?: NetworkPoint["kind"]) => {
+      active = -1;
+      facet = undefined;
+      markCategory(filter);
+      page = initialPage;
       const term = query.value.normalize("NFKC").trim().toLowerCase();
-      matches = undefined;
+      matches = filter ? order.filter(id => points[id].kind === filter) : undefined;
       if (term) {
         const exact: number[] = [], partial: number[] = [];
         for (const id of order) {
@@ -239,7 +413,11 @@ export class RelationshipModal extends Modal {
       map.filter(matches ? new Set(matches) : undefined);
       describe(-1);
     };
-    query.addEventListener("input", event => { if (!(event as InputEvent).isComposing) search(); });
+    query.addEventListener("input", event => {
+      if ((event as InputEvent).isComposing) return;
+      if (active >= 0) this.trail.push({ ...this.snapshot(), query: "" });
+      search();
+    });
     query.addEventListener("keydown", event => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && query.value) {
@@ -250,17 +428,61 @@ export class RelationshipModal extends Modal {
         event.preventDefault(); info.querySelector<HTMLElement>(".cdh-net-row")?.focus();
       }
     });
-    const initial = path ? net.files.get(path) : undefined;
-    if (path && initial === undefined) new Notice("当前笔记不在本次图谱内，已显示项目全图。");
-    show(initial ?? -1, initial !== undefined);
+    this.capture = () => {
+      const point = points[active];
+      const label = point?.name ?? (category ? names[category] : query.value ? `搜索：${query.value}` : net.vault ? scopes.vault : project.name);
+      return { key: project.key, scope: net.vault ? "vault" : "project", label,
+        path: point?.file?.path, node: point?.relation?.id ?? (point?.kind === "project" ? "root" : undefined),
+        query: query.value, category, facet, page, camera: map.camera, top: this.contentEl.scrollTop, sideTop: info.scrollTop };
+    };
+    this.restoreMap = place => {
+      if (place.query || place.category) {
+        query.value = place.query ?? "";
+        search(place.page, place.category);
+      } else {
+        const id = place.path ? net.files.get(place.path) : place.node === "root" ? 0 :
+          place.node ? points.findIndex(p => p.relation?.id === place.node) : -1;
+        if ((place.path || place.node) && (id === undefined || id < 0)) new Notice("此节点不在当前图中，已返回全图。");
+        show(id ?? -1, id !== undefined && id >= 0 && !place.camera, undefined, place);
+      }
+      if (place.camera) {
+        map.restore(place.camera);
+        info.scrollTop = place.sideTop ?? 0;
+        this.contentEl.scrollTop = place.top ?? 0;
+      }
+    };
+    this.restoreMap(this.place);
+  }
+
+  private followProject(key: string, path?: string): void {
+    const project = this.plugin.engine.getCompany(key);
+    if (!project) { new Notice(stale); return; }
+    this.visit({ key, path, scope: "project", label: project.name });
+  }
+
+  private jumpNote(note: NoteRecord): void {
+    if (!this.currentNote(note)) return;
+    const key = this.graph?.network.files.has(note.path) ? this.place.key : note.companyKey;
+    if (key) this.followProject(key, note.path);
+    else this.visit({ key: this.place.key, scope: "vault", path: note.path, label: note.title });
+  }
+
+  private graphButton(host: HTMLElement, key: string, path?: string): void {
+    const project = this.plugin.engine.getCompany(key);
+    if (!project || (this.place.scope === "project" && key === this.place.key)) return;
+    const link = host.createEl("button", { cls: "cdh-net-hop", attr: { title: `切换到「${project.name}」关系图` } });
+    setIcon(link.createSpan({ cls: "cdh-xs-svg" }), "network");
+    link.createSpan({ text: `${project.name} · 项目图` });
+    setIcon(link.createSpan({ cls: "cdh-xs-svg" }), "chevron-right");
+    link.addEventListener("click", () => this.followProject(key, path));
   }
 
   private projectButton(host: HTMLElement, key: string): void {
-    host.createEl("button", { cls: "cdh-link-btn cdh-net-project", text: "打开项目" })
+    host.createEl("button", { cls: "cdh-link-btn cdh-net-project", text: "打开档案" })
       .addEventListener("click", () => this.openProject(key));
   }
 
-  private renderList(host: HTMLElement, project: CompanyEntity, graph: RelationshipGraph, locate: (note: NoteRecord) => void): void {
+  private renderList(host: HTMLElement, project: CompanyEntity, graph: RelationshipGraph): void {
     const overview = overviewNodes(graph);
     const nav = host.createDiv({ cls: "cdh-rel-nav", attr: { role: "group", "aria-label": "关系类型" } });
     const buttons = new Map<View, HTMLButtonElement>();
@@ -272,12 +494,19 @@ export class RelationshipModal extends Modal {
     if (graph.limited) host.createDiv({ cls: "cdh-rel-hint", text: "数据量较大，只展示本次整理到的部分关系和来源。" });
     let view: View = "overview";
     let selected: HTMLButtonElement | undefined;
+    let picked: RelationNode | undefined;
+    let pageNumber = 1, sourcePage = 1;
+    this.capture = () => ({ key: project.key, scope: "list", label: picked?.name ?? titles[view], group: view,
+      node: picked?.id, query: query.value, top: this.contentEl.scrollTop, page: pageNumber, evidencePage: sourcePage });
     const resetDetail = () => {
       selected?.setAttribute("aria-expanded", "false");
       selected = undefined;
+      picked = undefined;
+      sourcePage = 1;
       detail.empty();
     };
-    const draw = () => {
+    const draw = (place?: GraphPlace) => {
+      pageNumber = place?.page ?? 1;
       resetDetail();
       page.empty();
       page.toggleClass("is-documents", view === "notes");
@@ -314,23 +543,27 @@ export class RelationshipModal extends Modal {
         const meta = view === "notes" && node.note && !node.evidence[0].target
           ? [node.note.date, node.note.member].filter(Boolean).join(" · ") : "";
         text.createSpan({ cls: "cdh-rel-kind", text: meta || (count > 1 ? `${node.label} · ${count} 条来源` : node.label) });
-        button.addEventListener("click", () => {
+        const expand = (restore?: GraphPlace) => {
           const collapse = button === selected;
           resetDetail();
           if (collapse || this.dismissed) return;
           selected = button;
+          picked = node;
+          sourcePage = restore?.evidencePage ?? 1;
           button.setAttribute("aria-expanded", "true");
           this.inspect(detail, node, () => {
             resetDetail();
             button.focus();
-          }, locate);
-        });
-      }, resetDetail);
+          }, sourcePage, current => { sourcePage = current; });
+        };
+        button.addEventListener("click", () => expand());
+        if (place?.node === node.id) expand(place);
+      }, current => { pageNumber = current; resetDetail(); }, pageNumber);
     };
-    const choose = (next: View) => {
+    const choose = (next: View, place?: GraphPlace) => {
       view = next;
       for (const [key, button] of buttons) button.setAttribute("aria-pressed", String(key === next));
-      query.value = "";
+      query.value = place?.query ?? "";
       query.hidden = next === "overview" || graph[next].length <= PAGE;
       query.placeholder = `在${titles[next]}中查找名称`;
       query.setAttribute("aria-label", query.placeholder);
@@ -346,7 +579,7 @@ export class RelationshipModal extends Modal {
       } else {
         description.setText(view === "overview" ? "每类最多展示两项，选择节点查看来源。" : "选择节点查看来源。");
       }
-      draw();
+      draw(place);
     };
     for (const key of Object.keys(titles) as View[]) {
       const button = nav.createEl("button", { cls: "cdh-rel-filter", text: titles[key] });
@@ -354,25 +587,27 @@ export class RelationshipModal extends Modal {
       button.addEventListener("click", () => choose(key));
       buttons.set(key, button);
     }
-    query.addEventListener("input", draw);
+    query.addEventListener("input", () => draw());
     query.addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) query.blur();
     });
-    choose("overview");
+    choose(this.place.group ?? "overview", this.place);
+    if (this.place.top !== undefined) this.contentEl.scrollTop = this.place.top;
   }
 
-  private inspect(host: HTMLElement, node: RelationNode, back: () => void, locate: (note: NoteRecord) => void): void {
+  private inspect(host: HTMLElement, node: RelationNode, back: () => void, sourcePage: number, changePage: (page: number) => void): void {
     const header = host.createDiv({ cls: "cdh-rel-line" });
     const heading = header.createEl("h3", { text: `${node.name} · ${node.label}`, attr: { tabindex: "-1" } });
     header.createEl("button", { cls: "cdh-ghost-btn", text: "回到节点" }).addEventListener("click", back);
     if (node.projectKey) {
       const key = node.projectKey;
-      host.createEl("button", { cls: "cdh-btn-secondary", text: "打开项目" }).addEventListener("click", () => this.openProject(key));
+      this.graphButton(host, key, node.note?.path);
+      this.projectButton(host, key);
     }
     const note = node.note;
     if (note) {
       host.createEl("button", { cls: "cdh-btn-secondary cdh-rel-locate", text: "图上定位" })
-        .addEventListener("click", () => locate(note));
+        .addEventListener("click", () => this.jumpNote(note));
     }
     renderBatch(host, node.evidence, 3, proof => {
       const item = host.createDiv({ cls: "cdh-rel-evidence" });
@@ -380,7 +615,7 @@ export class RelationshipModal extends Modal {
       const peers = node.group === "peers";
       this.fileRow(item, proof.source, !proof.target ? "来源" : peers ? "本项目" : "链接来源");
       if (proof.target) this.fileRow(item, proof.target, peers ? "同赛道项目" : "链接目标");
-    });
+    }, changePage, sourcePage);
     heading.focus({ preventScroll: true });
     heading.scrollIntoView({ block: "start" });
   }
@@ -388,23 +623,51 @@ export class RelationshipModal extends Modal {
   private fileRow(host: HTMLElement, note: NoteRecord, label: string): void {
     const row = host.createDiv({ cls: "cdh-rel-line" });
     const file = row.createDiv({ cls: "cdh-rel-file" });
-    file.createDiv({ text: `${label}：${note.title}` });
+    const jump = file.createEl("button", { cls: "cdh-link-btn cdh-proof-jump", text: `${label}：${note.title}`,
+      attr: { title: "在图中定位这篇笔记" } });
+    jump.addEventListener("click", () => this.jumpNote(note));
     file.createDiv({ cls: "cdh-muted-text", text: note.path });
     this.fileActions(row, note);
+  }
+
+  private currentNote(note: NoteRecord): boolean {
+    if (this.dismissed) return false;
+    const { engine } = this.plugin;
+    if (this.plugin.profile !== this.profile || !engine.isMetadataReady || engine.getNote(note.path) !== note ||
+        this.app.vault.getFileByPath(note.path)?.stat.mtime !== note.mtime || isNoteTemplate(this.app, note.path)) {
+      new Notice(stale);
+      return false;
+    }
+    return true;
+  }
+
+  private fileAction(note: NoteRecord, action: "preview" | "open"): void {
+    if (!this.currentNote(note)) return;
+    const original = (path: string) => {
+      if (this.dismissed) return;
+      this.close();
+      this.actions.open(path);
+    };
+    if (action === "open") original(note.path);
+    else openFilePreview(this.plugin, note.path, original, {
+      locate: (key, path) => {
+        if (this.dismissed) return;
+        const current = this.snapshot();
+        if (current.path === path && (!key || current.key === key)) return;
+        if (key) this.followProject(key, path);
+        else {
+          const linked = this.plugin.engine.getNote(path);
+          if (linked) this.jumpNote(linked);
+        }
+      },
+    });
   }
 
   private fileActions(row: HTMLElement, note: NoteRecord): void {
     for (const action of ["preview", "open"] as const) {
       const text = action === "preview" ? "预览" : "打开";
       const button = row.createEl("button", { cls: "cdh-ghost-btn", text, attr: { "aria-label": `${text}：${note.title}` } });
-      button.addEventListener("click", () => {
-        if (this.dismissed) return;
-        const { engine } = this.plugin;
-        if (!engine.isMetadataReady || engine.getNote(note.path) !== note || this.app.vault.getFileByPath(note.path)?.stat.mtime !== note.mtime ||
-            isNoteTemplate(this.app, note.path)) { new Notice(stale); return; }
-        if (action === "open") this.close();
-        this.actions[action](note.path);
-      });
+      button.addEventListener("click", () => this.fileAction(note, action));
     }
   }
 
@@ -419,6 +682,8 @@ export class RelationshipModal extends Modal {
   onClose(): void {
     this.dismissed = true;
     this.stopMap();
+    this.graph = undefined;
+    this.layouts.clear();
     this.stopEditing?.();
     this.contentEl.empty();
   }

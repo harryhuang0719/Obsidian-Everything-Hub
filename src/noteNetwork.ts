@@ -1,6 +1,8 @@
 import type { RelationNode } from "./relationships";
 import type { CompanyEntity, NoteRecord } from "./types";
 
+export type NeighborGroup = "incoming" | "outgoing" | "people" | "chain";
+
 export interface NetworkPoint {
   kind: "project" | "note" | "linked" | "people" | "chain";
   name: string;
@@ -76,6 +78,32 @@ export class NoteNetwork {
         remaining--;
       }
     }
+  }
+
+  /** A reciprocal citation is one neighbor in All and is reachable from
+   * either direction. Project membership never counts as a citation. */
+  groups(id: number): Record<NeighborGroup, number[]> {
+    const groups: Record<NeighborGroup, number[]> = { incoming: [], outgoing: [], people: [], chain: [] };
+    const directions = new Map<number, number>();
+    for (const index of this.points[id].edges) {
+      const { from, to, kind } = this.edges[index];
+      const peer = from === id ? to : from;
+      if (kind === "link") directions.set(peer, (directions.get(peer) ?? 0) | (from === id ? 1 : 2));
+      else if (kind === "property") {
+        const type = this.points[peer].kind;
+        if (type === "people" || type === "chain") groups[type].push(peer);
+      }
+    }
+    // Keep mutual links on page one even if their reverse edge was read last.
+    for (const [peer, mask] of directions) if (mask === 3) {
+      groups.incoming.push(peer);
+      groups.outgoing.push(peer);
+    }
+    for (const [peer, mask] of directions) {
+      if (mask === 1) groups.outgoing.push(peer);
+      if (mask === 2) groups.incoming.push(peer);
+    }
+    return groups;
   }
 
   neighborhood(id: number): Map<number, string> {

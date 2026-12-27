@@ -3,7 +3,8 @@ import type CdhDealHubPlugin from "./main";
 import { assignmentCandidate } from "./noteAssignment";
 import { mobile, phone } from "./runtime";
 import type { CompanyEntity } from "./types";
-import { readTextPreview } from "./filePreview";
+import { openFilePreview, readTextPreview } from "./filePreview";
+import { paintPreview } from "./previewLinks";
 import { projectHeading } from "./ui";
 
 interface DeskActions {
@@ -184,8 +185,14 @@ export class ProjectDesk {
         body.setText("参考笔记已有更新，请刷新后查看。");
         return;
       }
-      const sample = raw.slice(0, 8000).replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
-      body.setText((sample || "没有正文。") + (raw.length > 8000 ? "\n\n仅显示前 8,000 字，请打开原件查看全文。" : ""));
+      const prefix = raw.slice(0, 8000);
+      const text = prefix.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trimStart();
+      const start = prefix.length - text.length;
+      paintPreview(this.plugin, body, file, raw, (target, subpath) => {
+        if (this.reading === entry) openFilePreview(this.plugin, target.path, this.actions.original, { subpath });
+      }, start, start + text.trimEnd().length);
+      if (!text) body.setText("没有正文。");
+      if (raw.length > 8000) body.appendText("\n\n仅显示前 8,000 字，请打开原件查看全文。");
     } catch {
       if (this.reading === entry) body.setText("未能读取。请检查文件是否已下载，较大笔记请打开原件。");
     }

@@ -1,7 +1,9 @@
-import { type App, Modal, TFile, loadPdfJs } from "obsidian";
+import { type App, Modal, Notice, TFile, loadPdfJs } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { mobile, PROJECT_IMAGES } from "./runtime";
 import { formatFileSize } from "./ui";
+import { paintPreview, previewAnchor } from "./previewLinks";
+import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
 
 const maxImagePixels = mobile ? 13_000_000 : 26_000_000;
 const maxCanvasPixels = mobile ? 2_000_000 : 4_000_000;
@@ -61,32 +63,95 @@ function canvasScale(width: number, height: number): number {
   return Math.min(4096 / Math.max(width, height), Math.sqrt(maxCanvasPixels / (width * height)));
 }
 
+interface PreviewOptions {
+  subpath?: string;
+  locate?: (key: string | undefined, path: string) => void;
+}
+
+interface PreviewPlace {
+  path: string;
+  label: string;
+  file: WeakRef<TFile>;
+  top: number;
+}
+
 class FilePreview extends Modal {
   private closed = false;
   private loading?: { destroy(): Promise<void> };
   private rendering?: { cancel(): void };
   private canvas?: HTMLCanvasElement;
 
-  constructor(plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void) {
-    super(plugin.app);
-  }
+  private trail = new VisitTrail<PreviewPlace>();
+  private file?: TFile;
+  private body?: HTMLElement;
+
+  constructor(private plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void,
+    private options: PreviewOptions) { super(plugin.app); }
 
   onOpen(): void {
-    const root = this.contentEl;
     this.modalEl.addClass("cdh-preview-modal");
-    root.addClass("cdh-intake-modal", "cdh-file-preview");
-    const file = this.app.vault.getAbstractFileByPath(this.path);
-    this.setTitle(file instanceof TFile ? file.name : "文件预览");
+    this.contentEl.addClass("cdh-intake-modal", "cdh-file-preview");
+    historyKeys(this.contentEl, direction => this.travel(direction));
+    this.display(this.options.subpath);
+  }
+
+  private here(): PreviewPlace {
+    return { path: this.path, label: this.file!.basename, file: new WeakRef(this.file!), top: this.body?.scrollTop ?? 0 };
+  }
+
+  onHistoryBack(): void {
+    if (this.trail.peek(-1)) this.travel(-1);
+    else this.close();
+  }
+
+  onHistoryForward(): void { this.travel(1); }
+
+  private travel(direction: Direction): void {
+    if (this.closed || !this.file || !this.trail.peek(direction)) return;
+    const target = this.trail.step(direction, this.here(), place => {
+      const file = place.file.deref();
+      return !!file && this.app.vault.getFileByPath(place.path) === file;
+    });
+    if (!target) { new Notice("先前的笔记已移动或删除，请重新选择。"); return; }
+    this.path = target.path;
+    this.path = target.path;
+    this.display(undefined, target.top);
+  }
+
+  private display(subpath = "", top = 0): void {
+    const root = this.contentEl;
+    root.empty();
+    root.scrollTop = 0;
+    this.body = undefined;
+    const file = this.file = this.app.vault.getFileByPath(this.path) ?? undefined;
+    this.setTitle(file ? file.name : "文件预览");
     const bar = root.createDiv({ cls: "cdh-preview-bar" });
+    if (file?.extension.toLowerCase() === "md") this.trail.mount(bar, direction => this.travel(direction));
     const info = bar.createSpan({ cls: "cdh-muted-text" });
+    const live = () => !!file && !this.closed && this.app.vault.getFileByPath(this.path) === file;
+    const company = file && this.plugin.engine.getCompanyForFile(this.path);
+    if (company || (this.options.locate && this.plugin.engine.getNote(this.path))) {
+      const graph = bar.createEl("button", { cls: "cdh-btn-secondary cdh-preview-graph", text: "图中定位",
+        attr: { title: company ? `查看「${company.name}」的关系图` : "在关联图中定位笔记" } });
+      graph.addEventListener("click", () => {
+        if (!live() || this.plugin.engine.getCompanyForFile(this.path)?.key !== company?.key) {
+          new Notice("项目归属已变化，请重新打开预览。");
+          return;
+        }
+        this.close();
+        if (this.options.locate) this.options.locate(company?.key, this.path);
+        else if (company) this.plugin.showRelationships(company.key, this.path);
+      });
+    }
     const original = bar.createEl("button", { cls: "cdh-btn-primary cdh-preview-original", text: "打开原件" });
     original.addEventListener("click", event => {
+      if (!live()) { new Notice("原文件已变化，请重新打开预览。"); return; }
       this.close();
       this.openOriginal(this.path, event.metaKey || event.ctrlKey);
     });
-    bar.createEl("button", { cls: "cdh-btn-secondary", text: "关闭" }).addEventListener("click", () => this.close());
+    bar.createEl("button", { cls: "cdh-btn-secondary cdh-preview-close", text: "关闭" }).addEventListener("click", () => this.close());
     const status = root.createDiv({ cls: "cdh-preview-status", attr: { role: "status" } });
-    if (!(file instanceof TFile)) {
+    if (!file) {
       original.disabled = true;
       status.setText("未找到文件，请检查是否已移动或尚未同步到本机。");
       return;
@@ -108,8 +173,35 @@ class FilePreview extends Modal {
       return;
     }
     status.setText("正在读取本机文件…");
-    const body = root.createDiv({ cls: "cdh-preview-body", attr: { tabindex: "0", role: "region", "aria-label": "文件内容" } });
-    this.load(file, ext, limit, status, body).catch(() => {
+    const body = this.body = root.createDiv({ cls: "cdh-preview-body", attr: { tabindex: "0", role: "region", "aria-label": "文件内容" } });
+    if (ext === "md") {
+      const path = file.path, mtime = file.stat.mtime;
+      readTextPreview(this.app, file).then(text => {
+        if (this.closed || this.body !== body) return;
+        if (this.app.vault.getFileByPath(path) !== file || mtime !== file.stat.mtime) {
+          status.setText("笔记已变化，请重新打开预览。");
+          return;
+        }
+        const pre = body.createEl("pre", { cls: "cdh-preview-markdown" });
+        const offset = subpath ? previewAnchor(this.app, file, subpath) : undefined;
+        const anchor = paintPreview(this.plugin, pre, file, text, (target, section) => {
+          if (this.closed || this.body !== body) return;
+          this.trail.push(this.here());
+          this.path = target.path;
+          this.display(section);
+        }, 0, text.length, offset);
+        const links = pre.querySelector(".cdh-preview-link");
+        status.setText(subpath && !anchor ? "未找到该段落，已显示笔记开头。" :
+          links ? "点内链继续预览 · 不加载嵌入内容" : "纯文本预览，不加载嵌入内容。");
+        if (anchor) body.scrollTop = anchor.getBoundingClientRect().top - body.getBoundingClientRect().top - 10;
+        else body.scrollTop = top;
+        if (this.trail.peek(-1) || this.trail.peek(1)) body.focus({ preventScroll: true });
+      }, () => {
+        if (!this.closed && this.body === body) status.setText("无法读取这篇笔记，请确认已同步，或打开原件。");
+      });
+      return;
+    }
+    this.loadBinary(file, ext, limit, status, body).catch(() => {
       if (this.closed) return;
       this.release();
       body.empty();
@@ -117,15 +209,7 @@ class FilePreview extends Modal {
     });
   }
 
-  private async load(file: TFile, ext: string, limit: number, status: HTMLElement, body: HTMLElement): Promise<void> {
-    if (ext === "md") {
-      const text = await readTextPreview(this.app, file);
-      if (this.closed) return;
-      // Never invoke the Markdown renderer, HTML parser, embeds or plugin postprocessors on untrusted text.
-      body.createEl("pre", { cls: "cdh-preview-markdown", text });
-      status.setText("纯文本预览，不加载嵌入内容。");
-      return;
-    }
+  private async loadBinary(file: TFile, ext: string, limit: number, status: HTMLElement, body: HTMLElement): Promise<void> {
     const data = await this.app.vault.readBinary(file);
     if (this.closed) return;
     if (data.byteLength > limit) {
@@ -231,11 +315,14 @@ class FilePreview extends Modal {
 
   onClose(): void {
     this.closed = true;
+    this.body = undefined;
+    this.file = undefined;
     this.release();
     this.contentEl.empty();
   }
 }
 
-export function openFilePreview(plugin: CdhDealHubPlugin, path: string, open: (path: string, newTab: boolean) => void): void {
-  new FilePreview(plugin, path, open).open();
+export function openFilePreview(plugin: CdhDealHubPlugin, path: string, open: (path: string, newTab: boolean) => void,
+  options: PreviewOptions = {}): void {
+  new FilePreview(plugin, path, open, options).open();
 }

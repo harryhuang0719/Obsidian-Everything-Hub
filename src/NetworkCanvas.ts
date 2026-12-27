@@ -1,6 +1,8 @@
 import { setIcon } from "obsidian";
 import type { NoteNetwork } from "./noteNetwork";
 
+export interface Camera { zoom: number; x: number; y: number }
+
 interface Point { x: number; y: number }
 interface Label { id: number; left: number; right: number; top: number; bottom: number }
 
@@ -23,6 +25,7 @@ export class NetworkCanvas {
   private hovered = -1;
   private selected = -1;
   private matches?: Set<number>;
+  private subset?: Set<number>;
   private points: { x: number; y: number; r: number; text: string; width: number }[];
   private labels: Label[] = [];
   private occupied = new Uint8Array(0);
@@ -39,11 +42,11 @@ export class NetworkCanvas {
   private plus: HTMLButtonElement;
 
   constructor(host: HTMLElement, private net: NoteNetwork, private positions: Float32Array,
-    private choose: (id: number, locate: boolean) => void) {
+    private choose: (id: number, locate: boolean, action?: "preview" | "open" | "reset") => void) {
     const doc = host.ownerDocument;
     this.win = doc.defaultView!;
     const canvas = this.canvas = host.createEl("canvas", { cls: "cdh-net-canvas", attr: {
-      tabindex: "0", role: "group", "aria-label": "笔记网络。方向键选择节点，加减号缩放，Home 复位。也可以使用旁边的搜索和列表。",
+      tabindex: "0", role: "group", "aria-label": "笔记网络。方向键选择节点，回车预览笔记，加减号缩放，Home 复位。也可以使用旁边的搜索和列表。",
     } });
     this.ctx = canvas.getContext("2d")!;
     this.points = net.points.map(node => ({ x: 0, y: 0, r: node.kind === "project" ? 10 :
@@ -87,7 +90,8 @@ export class NetworkCanvas {
     canvas.addEventListener("keydown", event => {
       if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
       const key = event.key;
-      if (key === "Home") this.fit();
+      if (key === "Enter" && this.selected >= 0 && !event.repeat) this.choose(this.selected, false, "preview");
+      else if (key === "Home") this.fit();
       else if (key === "+" || key === "=") this.scale(1.4);
       else if (key === "-") this.scale(1 / 1.4);
       else if (key.startsWith("Arrow")) {
@@ -114,12 +118,37 @@ export class NetworkCanvas {
 
   filter(ids?: Set<number>): void {
     this.matches = ids;
+    this.subset = undefined;
     this.hovered = this.selected = -1;
+    this.schedule();
+  }
+
+  highlight(ids?: number[]): void {
+    this.subset = ids ? new Set(ids) : undefined;
+    if (ids?.length && this.selected >= 0 && (this.width || this.measure())) {
+      // Filtering down a dense map should not leave the chosen neighbors
+      // beyond the viewport. Keep the same zoom if they already fit.
+      let left = this.baseX(this.selected), right = left;
+      let top = this.baseY(this.selected), bottom = top;
+      for (const id of ids) {
+        const x = this.baseX(id), y = this.baseY(id);
+        left = Math.min(left, x); right = Math.max(right, x);
+        top = Math.min(top, y); bottom = Math.max(bottom, y);
+      }
+      const width = this.width - 68, height = this.height - 60;
+      if (left * this.zoom + this.panX < -width / 2 || right * this.zoom + this.panX > width / 2 ||
+          top * this.zoom + this.panY < -height / 2 || bottom * this.zoom + this.panY > height / 2) {
+        this.zoom = Math.max(0.6, Math.min(this.zoom, width / Math.max(1, right - left), height / Math.max(1, bottom - top)));
+        this.panX = -(left + right) * this.zoom / 2;
+        this.panY = -(top + bottom) * this.zoom / 2;
+      }
+    }
     this.schedule();
   }
 
   focus(id: number, locate: boolean): void {
     this.matches = undefined;
+    this.subset = undefined;
     this.hovered = -1;
     this.selected = id;
     if (id >= 0 && locate) {
@@ -131,10 +160,19 @@ export class NetworkCanvas {
     this.schedule();
   }
 
+  get camera(): Camera {
+    return { zoom: this.zoom, x: this.panX / this.unitX, y: this.panY / this.unitY };
+  }
+
+  restore(camera: Camera): void {
+    this.zoom = camera.zoom;
+    this.panX = camera.x * this.unitX;
+    this.panY = camera.y * this.unitY;
+    this.schedule();
+  }
+
   private fit(): void {
-    this.panX = this.panY = 0;
-    this.zoom = 1;
-    this.choose(-1, false);
+    this.choose(-1, false, "reset");
   }
 
   private baseX(id: number): number { return (this.positions[id * 2] - this.centerX) * this.unitX; }
@@ -214,7 +252,11 @@ export class NetworkCanvas {
     if (!this.pointers.size) this.canvas.removeClass("is-panning");
     if (this.tap) {
       const end = this.local(event);
-      if (Math.hypot(end.x - this.tap.x, end.y - this.tap.y) < 5) this.choose(this.hit(end, event.pointerType !== "mouse"), false);
+      if (Math.hypot(end.x - this.tap.x, end.y - this.tap.y) < 5) {
+        const id = this.hit(end, event.pointerType !== "mouse");
+        const action = event.ctrlKey || event.metaKey ? "open" : id === this.selected ? "preview" : undefined;
+        this.choose(id, false, action);
+      }
     }
     this.tap = undefined;
   };
@@ -286,7 +328,7 @@ export class NetworkCanvas {
       this.highlighted = focus;
       this.neighbors = focus < 0 ? undefined : net.neighborhood(focus);
     }
-    const neighbors = this.neighbors;
+    const neighbors = focus === this.selected && this.subset ? this.subset : this.neighbors;
     const muted = (i: number) => neighbors ? i !== focus && !neighbors.has(i) : !!matches && !matches.has(i);
     const size = clamp(Math.sqrt(width * height / points.length) / 75, 0.32, 0.98) * clamp(Math.sqrt(zoom), 0.8, 1.7);
     ctx.fillStyle = bg; ctx.fillRect(0, 0, width, height);
@@ -297,7 +339,8 @@ export class NetworkCanvas {
     const stroke = (links: boolean, selected: boolean) => {
       ctx.beginPath();
       for (const { from, to, kind } of net.edges) {
-        const incident = from === focus || to === focus;
+        const incident = (from === focus || to === focus) && (!this.subset || focus !== this.selected ||
+          this.subset.has(from === focus ? to : from));
         if (selected !== incident || links !== (kind === "link")) continue;
         const a = points[from], b = points[to];
         ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);

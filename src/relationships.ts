@@ -13,6 +13,7 @@ export interface RelationEvidence {
   target?: NoteRecord;
 }
 export interface RelationNode {
+  id: string;
   group: RelationGroup;
   label: string;
   name: string;
@@ -106,7 +107,7 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
     let node = nodes.get(key);
     if (!node) {
       if (graph[group].length >= (group === "notes" ? MAX_NOTES * 2 : MAX_NOTES)) { graph.limited = true; return; }
-      node = { group, name, label, evidence: [], projectKey };
+      node = { id: key, group, name, label, evidence: [], projectKey };
       if (group === "notes") node.note = proof.target?.path === id ? proof.target : proof.source;
       nodes.set(key, node);
       graph[group].push(node);

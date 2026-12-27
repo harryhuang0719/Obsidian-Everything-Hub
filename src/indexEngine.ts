@@ -1,5 +1,5 @@
 import MiniSearch from "minisearch";
-import { App, Events, TFile } from "obsidian";
+import { App, Events, TFile, getFrontMatterInfo } from "obsidian";
 import { localDay } from "./ui";
 import { macCalendar, mobile } from "./runtime";
 import type { VaultProfile } from "./vaultProfile";
@@ -117,6 +117,24 @@ const SEARCH_IDLE_MS = 3 * 60 * 1000;
 const SNIPPET_LIMIT = mobile ? 8 : 30;
 const WEEK = 7 * 86400_000;
 const MONTH = 30 * 86400_000;
+
+/** Blank snippet queries are used for a short glance, not full-text search.
+ * Do not normalize a whole document or show properties as the lead. */
+function glanceLead(raw: string, note: NoteRecord): string {
+  let s = raw.slice(0, 8192).replace(/^\uFEFF/, "");
+  if (/^---\r?\n/.test(s)) {
+    const meta = getFrontMatterInfo(s);
+    if (!meta.exists) return "";
+    s = s.slice(meta.contentStart);
+  }
+  s = s.trimStart();
+  const heading = /^#\s+([^\n]+)(?:\n|$)/.exec(s);
+  if (heading && (heading[1].trim() === note.title || heading[1].trim() === note.basename)) s = s.slice(heading[0].length);
+  return s.replace(/%%[\s\S]*?(?:%%|$)|<!--[\s\S]*?(?:-->|$)/g, " ")
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
+    .replace(/<\/?[a-z][^>\n]{0,256}>/gi, " ")
+    .replace(/(!?)\[\[([^\]\n]+)\]\]/g, (_, embed: string, label: string) => embed ? " " : label.slice(label.lastIndexOf("|") + 1));
+}
 
 function stripFrontmatterAndMarkdown(raw: string): string {
   let s = raw;
@@ -488,7 +506,7 @@ export class VaultIndexEngine extends Events {
       const raw = await this.app.vault.cachedRead(file);
       if (this.hydrateAbortToken !== token || mtime !== file.stat.mtime || path !== file.path ||
           this.notesByPath.get(path) !== note || this.app.vault.getAbstractFileByPath(path) !== file) return "";
-      const body = stripFrontmatterAndMarkdown(raw);
+      const body = stripFrontmatterAndMarkdown(!query && note ? glanceLead(raw, note) : raw);
 
       const terms = query
         .trim()

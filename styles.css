@@ -2101,14 +2101,6 @@ body:not(.is-mobile) .modal.cdh-preview-modal { width: min(820px, 90vw); }
   background: var(--cdh-tint); color: var(--cdh-ink-1); border-radius: 3px;
 }
 .cdh-preview-anchor { display: inline-block; width: 0; height: .8em; }
-@container preview-tools (max-width: 420px) {
-  .cdh-preview-bar button[class*="cdh-"] { padding-inline: 7px; }
-  .cdh-preview-bar:has(.cdh-visit) .cdh-muted-text { display: none; }
-  .cdh-preview-bar .cdh-preview-graph { margin-left: auto; }
-}
-@container preview-tools (max-width: 305px) {
-  .cdh-preview-bar button[class*="cdh-"] { padding-inline: 4px; font-size: 12px; }
-}
 .cdh-preview-status { flex-shrink: 0; color: var(--cdh-ink-2); }
 .cdh-preview-body { min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--cdh-canvas-bg); }
 .cdh-preview-body:empty { display: none; }
@@ -2128,6 +2120,115 @@ body:not(.is-mobile) .modal.cdh-preview-modal { width: min(820px, 90vw); }
   .cdh-preview-modal .cdh-file-preview { max-height: none; }
   .cdh-preview-modal .cdh-preview-body { flex-shrink: 0; max-height: 62vh; }
 }
+
+/* Two document surfaces, one scrollport per column. Choose the axis from
+   available reading width, including iPad split view and narrow windows. */
+.cdh-preview-modal .cdh-file-preview:has(.cdh-reader-grid) { container: reading / inline-size; overflow: hidden; }
+.cdh-reader-grid:not([hidden]) { flex: 1 1 auto; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
+.cdh-preview-modal .cdh-reader-grid[hidden] { display: none; }
+.cdh-reader { display: flex; flex-direction: column; min-height: 0; min-width: 0; gap: 7px; }
+.cdh-reader .cdh-preview-body { flex: 1 1 auto; min-width: 0; max-height: none; overflow-anchor: none; }
+.cdh-reader .cdh-preview-body:focus-visible { outline-offset: -2px; }
+.cdh-reader-fields { max-width: 72ch; margin-inline: auto; padding-inline: 12px; font-size: 15px; }
+.cdh-reader-fields > summary {
+  padding: 9px 0 6px; cursor: pointer; font-size: 12px; font-weight: 550; line-height: 1.45; color: var(--cdh-ink-2);
+  border-bottom: 1px solid var(--cdh-hairline);
+}
+.cdh-reader-fields > summary:is(:hover,:focus-visible) { color: var(--cdh-accent); }
+.cdh-reader-fields > pre {
+  margin: 0; padding: 8px 0; color: var(--cdh-ink-2); background: none; white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 13px; line-height: 1.55; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
+}
+.is-mobile .cdh-reader-fields { font-size: 16px; }
+.is-mobile .cdh-reader-fields > summary { padding-block: 12px; min-height: 44px; font-size: 13px; }
+.is-mobile .cdh-reader-fields + pre.cdh-preview-markdown { padding-top: 6px; }
+.cdh-preview-modal .cdh-reader .cdh-preview-bar { flex-wrap: nowrap; }
+.cdh-reader .cdh-preview-bar button.cdh-preview-compare { --btn-ink: var(--cdh-accent); --btn-bg: var(--cdh-tint); }
+.cdh-reader .cdh-preview-status { padding-inline: 3px; }
+.cdh-reader .cdh-preview-bar :is(.cdh-reader-remove, .cdh-preview-close) { --btn-ink: var(--cdh-ink-2); }
+.cdh-reader .cdh-preview-original .svg-icon, .cdh-reader .cdh-preview-graph .svg-icon, .cdh-reader .cdh-preview-close .svg-icon { display: none; }
+.cdh-preview-modal.is-comparing .cdh-reader .cdh-preview-status.is-instruction { display: none; }
+.cdh-preview-modal.is-comparing .cdh-reader-grid {
+  grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 12px;
+}
+.cdh-preview-modal.is-comparing > .modal-close-button { display: none; }
+.cdh-preview-modal.is-comparing .modal-title { display: block; width: 100%; max-width: none; }
+body:not(.is-mobile) .cdh-preview-modal.is-comparing .modal-header { height: auto; margin: -4px 0 12px; }
+.cdh-preview-modal .cdh-compare-title { display: flex; align-items: center; gap: 4px; text-align: start; }
+.cdh-compare-title > span { font-size: 16px; font-weight: 650; margin-right: auto; }
+.cdh-compare-title button.cdh-ghost-btn { min-height: 32px; font-size: 13px; }
+.cdh-compare-title button.cdh-compare-swap { --btn-bg: var(--cdh-tint); }
+.cdh-preview-modal .cdh-reader .cdh-preview-bar button.cdh-reader-title {
+  flex: 1 1 0; justify-content: start; min-width: 0; padding-inline: 5px; font-weight: 650; font-size: 14px;
+  --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint);
+}
+.cdh-reader-title span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cdh-reader .cdh-reader-title .cdh-xs-svg { color: var(--cdh-accent); }
+.cdh-reader .cdh-reader-title .svg-icon { height: 13px; width: 13px; }
+.cdh-preview-modal.is-comparing .cdh-reader .cdh-preview-original { --btn-bg: var(--cdh-subtle-bg); --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint); }
+.cdh-preview-modal.is-comparing .cdh-reader:focus-within .cdh-reader-title { --btn-ink: var(--cdh-accent); }
+body:not(.is-phone):not(.is-native-sheet) .modal.cdh-preview-modal.is-comparing {
+  width: min(1180px, 95vw); max-width: 95vw; height: min(90dvh, 960px);
+}
+body:not(.is-phone):not(.is-native-sheet) .modal.cdh-preview-modal.is-comparing:not(.is-typing) {
+  max-height: 94dvh;
+}
+.cdh-preview-modal.is-comparing .cdh-file-preview { max-height: none; }
+.is-mobile .cdh-preview-modal .cdh-file-preview:has(.cdh-reader-grid) { max-height: none; padding-block: 5px max(8px, var(--safe-area-inset-bottom)); }
+.is-mobile .cdh-preview-modal .cdh-compare-title { gap: 4px; }
+.is-mobile .cdh-preview-modal .cdh-compare-title button { min-width: 44px; min-height: 44px; padding-inline: 7px; }
+.is-phone .cdh-preview-modal.is-comparing .modal-header { padding: 12px 16px 4px; min-height: 60px; }
+.is-phone .cdh-preview-modal.is-comparing .modal-title { padding: 0; }
+@media (max-width: 355px) {
+  .is-phone .cdh-preview-modal .cdh-file-preview:has(.cdh-reader-grid) { padding-inline: 8px; }
+}
+body.is-mobile:not(.is-phone) .cdh-preview-modal.is-comparing .modal-header { min-height: 44px; margin-right: 0; }
+@container reading (min-width: 630px) {
+  .cdh-preview-modal.is-comparing .cdh-reader-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); gap: 16px; }
+}
+@container preview-tools (max-width: 490px) {
+  .cdh-preview-modal .cdh-reader .cdh-preview-bar :is(.cdh-preview-original,.cdh-preview-graph,.cdh-reader-remove,.cdh-preview-close) { padding: 0; width: 34px; min-height: 34px; }
+  .is-mobile .cdh-preview-modal .cdh-reader .cdh-preview-bar button[class*="cdh-"] { min-height: 44px; }
+  .cdh-reader .cdh-preview-bar :is(.cdh-preview-original,.cdh-preview-graph,.cdh-preview-close) > span { display: none; }
+  .cdh-reader .cdh-preview-bar :is(.cdh-preview-original,.cdh-preview-graph,.cdh-preview-close) > .svg-icon { display: block; height: 17px; width: 17px; }
+  .cdh-reader .cdh-preview-bar button.cdh-preview-compare { padding-inline: 7px; }
+  .cdh-preview-bar:has(.cdh-visit) .cdh-muted-text { display: none; }
+  .cdh-preview-bar .cdh-preview-graph { margin-left: auto; }
+}
+@container reading (max-width: 365px) {
+  .cdh-preview-modal .cdh-reader .cdh-preview-bar { gap: 1px; }
+  .cdh-preview-modal.is-comparing .cdh-reader .cdh-preview-bar button.cdh-reader-title { padding-inline: 2px; gap: 1px; font-size: 13px; }
+}
+@media (max-height: 440px) {
+  .is-mobile .cdh-reader .cdh-preview-status.is-instruction { display: none; }
+  .is-phone .cdh-preview-modal.is-comparing .modal-header { min-height: 44px; padding-block: 0; }
+  .is-mobile .cdh-preview-modal.cdh-tight-edit .cdh-compare-option { min-height: 44px; padding-block: 5px; }
+  .is-mobile .cdh-preview-modal.cdh-tight-edit .cdh-compare-hint:has(+ .cdh-compare-results:not(:empty)) { display: none; }
+  .cdh-preview-modal .cdh-reader { gap: 4px; }
+}
+
+/* Pick from metadata without opening an editor or loading search bodies. */
+.cdh-compare-picker { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+.cdh-compare-search { display: flex; align-items: center; gap: 6px; }
+.cdh-compare-search input.cdh-text-input { min-width: 0; flex: 1; min-height: 36px; }
+.cdh-compare-picker .cdh-compare-hint { font-size: 13px; color: var(--cdh-ink-2); overflow-wrap: anywhere; }
+.cdh-compare-hint:has(+ .cdh-compare-results:not(:empty)) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
+.cdh-compare-results { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.cdh-file-preview .cdh-compare-picker button.cdh-compare-option {
+  display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; row-gap: 2px;
+  --btn-hover: var(--cdh-tint); padding: 9px 10px; text-align: start; font-size: 14px;
+}
+.cdh-compare-option:is(:focus-visible,:hover) { --btn-bg: var(--cdh-tint); }
+.cdh-compare-option:focus-visible { outline-offset: -2px; }
+.cdh-compare-option .cdh-option-name { color: var(--cdh-ink-1); font-weight: 600; }
+.cdh-compare-option .cdh-option-path { grid-column: 1 / -1; color: var(--cdh-ink-3); font-size: 12px; font-weight: 400; }
+.cdh-compare-option .cdh-option-reason { color: var(--cdh-accent); font-size: 12px; }
+.cdh-compare-option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.is-mobile .cdh-compare-search input.cdh-text-input { min-height: 44px; font-size: 16px; }
+.cdh-preview-modal.is-choosing-note .cdh-compare-title button { display: none; }
+.modal.cdh-edit-dialog.cdh-preview-modal .cdh-compare-picker { flex: 1 1 auto; }
+.is-mobile .cdh-edit-dialog.is-typing .cdh-compare-hint { font-size: 12px; }
+.is-mobile .cdh-edit-dialog.is-typing .cdh-compare-picker { gap: 4px; }
 
 /* Mobile intake keeps the record, attachment actions and destination in one reading order. */
 .cdh-mobile-intake .cdh-capture-editor { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
@@ -2374,6 +2475,36 @@ body.is-mobile .modal.cdh-tight-edit .cdh-switcher { padding-block: 5px; }
 .is-mobile .cdh-switcher .cdh-switch-option .cdh-note-path { font-size: 12px; }
 
 /* Network and evidence list share a modal, not a permanent vault view. */
+/* Local excerpts float over the sheet rather than reflowing its scroll area. */
+.modal.cdh-relation-modal { position: relative; }
+.cdh-relations button.cdh-peekable { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.cdh-relation-modal .cdh-note-glance {
+  position: absolute; z-index: 6; box-sizing: border-box; width: min(318px, 100% - 20px); max-height: calc(100% - 20px);
+  display: flex; flex-direction: column; padding: 10px 14px 14px; overflow: auto; overscroll-behavior: contain;
+  background: var(--cdh-card-bg); border: 1px solid var(--cdh-hairline-strong); border-radius: var(--r-tray);
+  box-shadow: 0 12px 32px -8px rgb(34 24 10 / 24%), 0 2px 5px rgb(34 24 10 / 8%);
+}
+.cdh-glance-head, .cdh-glance-actions { display: flex; align-items: center; gap: 8px; }
+.cdh-glance-head strong, .cdh-glance-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cdh-glance-head strong { flex: 1; font-size: 15px; font-weight: 650; }
+.cdh-note-glance button.cdh-glance-close { width: 30px; padding: 0; margin-inline-end: -6px; --btn-ink: var(--cdh-ink-2); }
+.cdh-note-glance .svg-icon, .cdh-compare-title .svg-icon, .cdh-file-preview .svg-icon { width: 16px; height: 16px; }
+.cdh-glance-meta { font-size: 12px; color: var(--cdh-accent); }
+.cdh-glance-excerpt {
+  margin-block: 8px 12px; line-height: 1.6; height: 6.4em; flex: none; color: var(--cdh-ink-2); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; user-select: text; -webkit-user-select: text;
+}
+.cdh-note-glance .cdh-glance-actions button { flex: 1; min-height: 32px; }
+.is-mobile .cdh-note-glance button[class*="cdh-"] { min-width: 44px; min-height: 44px; font-size: 14px; touch-action: manipulation; }
+.is-mobile .cdh-note-glance { padding-block: 4px 12px; }
+.is-mobile .cdh-note-glance .cdh-glance-meta { margin-top: -4px; }
+.is-mobile .cdh-glance-excerpt { font-size: 14px; }
+@media (max-height: 415px) {
+  .cdh-glance-excerpt { height: 4.8em; -webkit-line-clamp: 3; margin-block: 5px 8px; }
+}
+.cdh-relations .cdh-net-info .cdh-net-actions button { padding-inline: 6px; }
+.cdh-relations .cdh-net-info .cdh-net-actions button.cdh-net-compare { --btn-bg: var(--cdh-tint); --btn-ink: var(--cdh-accent); }
+.cdh-rel-evidence .cdh-proof-compare { margin-top: 3px; }
 body:not(.is-mobile) .modal.cdh-relation-modal,
 body.is-mobile:not(.is-phone) .modal.cdh-relation-modal { width: min(1130px, 94vw); max-width: 94vw; max-height: 92vh; }
 body:not(.is-mobile) .modal.cdh-relation-modal:has(.cdh-rel-nav) { width: min(860px, 94vw); }

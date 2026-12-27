@@ -2,7 +2,8 @@ import { Modal, Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { watchMobileEditing } from "./mobileEditing";
 import { mobile } from "./runtime";
-import { isNoteTemplate } from "./noteTemplates";
+import { NotePeek } from "./notePeek";
+import { currentFile } from "./reading";
 import { buildRelationships, buildVaultNetwork, overviewNodes, type RelationGroup, type RelationNode, type RelationshipGraph } from "./relationships";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { renderBatch } from "./ui";
@@ -51,6 +52,7 @@ export class RelationshipModal extends Modal {
   private timer?: number;
   private dismissed = false;
   private map?: NetworkCanvas;
+  private peek!: NotePeek;
 
   private crumbs?: HTMLElement;
   private trail = new VisitTrail<GraphPlace>(() => this.breadcrumbs());
@@ -75,6 +77,11 @@ export class RelationshipModal extends Modal {
     this.modalEl.addClass("cdh-relation-modal");
     this.contentEl.addClass("cdh-intake-modal", "cdh-relations");
     this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    this.peek = new NotePeek(this.plugin, this.modalEl, () => {
+      const path = this.snapshot().path;
+      return path ? this.plugin.engine.getNote(path) : undefined;
+    }, () => this.graph?.network.project.notes.find(note => !note.isIndexOrUtility),
+    (note, compare) => this.fileAction(note, "preview", compare));
     const nav = this.nav = this.contentEl.createDiv({ cls: "cdh-network-nav", attr: { role: "group", "aria-label": "关系视图" } });
     this.trail.mount(nav, direction => this.travel(direction));
     historyKeys(this.contentEl, direction => this.travel(direction));
@@ -99,6 +106,7 @@ export class RelationshipModal extends Modal {
   }
 
   onHistoryBack(): void {
+    if (this.peek.dismiss()) return;
     if (this.trail.peek(-1)) this.travel(-1);
     else this.close();
   }
@@ -273,6 +281,7 @@ export class RelationshipModal extends Modal {
     let active = -1, page = 1;
     let facet: NeighborGroup | undefined;
     const show = (id: number, locate = false, action?: "preview" | "open" | "reset", restore?: GraphPlace) => {
+      this.peek.dismiss();
       const point = points[id];
       if (!restore && point && action && action !== "reset") {
         if (point.file) { this.fileAction(point.file, action); return; }
@@ -303,7 +312,7 @@ export class RelationshipModal extends Modal {
       });
       else this.contentEl.scrollTop = 0;
     };
-    const map = this.map = new NetworkCanvas(plot, net, positions, show);
+    const map = this.map = new NetworkCanvas(plot, net, positions, show, this.peek);
     tools.appendChild(plot.querySelector(".cdh-net-controls")!);
     const describe = (id: number) => {
       info.empty();
@@ -328,6 +337,9 @@ export class RelationshipModal extends Modal {
           meta.title = note.path;
           const buttons = info.createDiv({ cls: "cdh-rel-line cdh-net-actions" });
           this.fileActions(buttons, note);
+          const compare = buttons.createEl("button", { cls: "cdh-ghost-btn cdh-net-compare", text: "对照",
+            attr: { "aria-label": `对照另一篇笔记：${note.title}` } });
+          compare.addEventListener("click", () => this.fileAction(note, "preview", true));
           if (key && this.plugin.engine.getCompany(key)) this.projectButton(buttons, key);
         } else {
           if (key) {
@@ -367,8 +379,8 @@ export class RelationshipModal extends Modal {
       } else {
         title.setText(net.vault ? "已链接的笔记" : "关联节点");
         this.projectButton(heading, project.key);
-        info.createDiv({ cls: "cdh-net-summary", text: net.vault ? "仅显示已解析的笔记链接。点选节点看链入和链出。" :
-          "实线为链接，虚线为归属或属性。再点选中的笔记可预览。" });
+        const glance = mobile ? "长按节点看摘录。" : "悬停看摘录，再点已选笔记可预览。";
+        info.createDiv({ cls: "cdh-net-summary", text: (net.vault ? "仅显示已解析的笔记链接。" : "实线为链接，虚线为归属或属性。") + glance });
       }
       const rows = info.createDiv({ cls: "cdh-net-rows" });
       const renderRows = () => {
@@ -379,9 +391,10 @@ export class RelationshipModal extends Modal {
           const other = points[index];
           const label = related?.get(index) ?? other.relation?.label ?? (degrees[index] ? `${degrees[index]} 条链接` : names[other.kind]);
           const line = rows.createDiv({ cls: "cdh-net-item" });
-          const row = line.createEl("button", { cls: `cdh-net-row is-${other.kind}`, attr: { title: other.file?.path ?? other.name } });
+          const row = line.createEl("button", { cls: `cdh-net-row is-${other.kind}`, attr: { "aria-label": `${other.name}，${label}` } });
           row.createSpan({ cls: "cdh-net-row-name", text: other.name });
           row.createSpan({ cls: "cdh-net-row-meta", text: label });
+          this.peek.bind(row, other);
           row.addEventListener("click", event => show(index, true, event.metaKey || event.ctrlKey ? "open" : undefined));
           const file = other.file;
           if (file) {
@@ -394,6 +407,7 @@ export class RelationshipModal extends Modal {
       renderRows();
     };
     const search = (initialPage = 1, filter?: NetworkPoint["kind"]) => {
+      this.peek.dismiss();
       active = -1;
       facet = undefined;
       markCategory(filter);
@@ -536,6 +550,7 @@ export class RelationshipModal extends Modal {
         if (index % perPage === 0) tree = page.createDiv({ cls: "cdh-rel-tree" });
         const branch = tree.createDiv({ cls: "cdh-rel-branch" });
         const button = branch.createEl("button", { cls: "cdh-rel-node", attr: { "aria-expanded": "false", title: node.name } });
+        this.peek.bind(button, { name: node.name, relation: node });
         setIcon(button.createSpan({ cls: "cdh-svg" }), icons[node.group]);
         const text = button.createSpan({ cls: "cdh-rel-copy" });
         text.createSpan({ cls: "cdh-rel-name", text: node.name });
@@ -615,6 +630,11 @@ export class RelationshipModal extends Modal {
       const peers = node.group === "peers";
       this.fileRow(item, proof.source, !proof.target ? "来源" : peers ? "本项目" : "链接来源");
       if (proof.target) this.fileRow(item, proof.target, peers ? "同赛道项目" : "链接目标");
+      if (proof.target) {
+        const target = proof.target;
+        item.createEl("button", { cls: "cdh-link-btn cdh-proof-compare", text: "对照这两篇" })
+          .addEventListener("click", () => this.fileAction(proof.source, "preview", target));
+      }
     }, changePage, sourcePage);
     heading.focus({ preventScroll: true });
     heading.scrollIntoView({ block: "start" });
@@ -626,23 +646,24 @@ export class RelationshipModal extends Modal {
     const jump = file.createEl("button", { cls: "cdh-link-btn cdh-proof-jump", text: `${label}：${note.title}`,
       attr: { title: "在图中定位这篇笔记" } });
     jump.addEventListener("click", () => this.jumpNote(note));
+    this.peek.bind(jump, { name: note.title, file: note });
     file.createDiv({ cls: "cdh-muted-text", text: note.path });
     this.fileActions(row, note);
   }
 
   private currentNote(note: NoteRecord): boolean {
     if (this.dismissed) return false;
-    const { engine } = this.plugin;
-    if (this.plugin.profile !== this.profile || !engine.isMetadataReady || engine.getNote(note.path) !== note ||
-        this.app.vault.getFileByPath(note.path)?.stat.mtime !== note.mtime || isNoteTemplate(this.app, note.path)) {
+    if (this.plugin.profile !== this.profile || !currentFile(this.plugin, note)) {
       new Notice(stale);
       return false;
     }
     return true;
   }
 
-  private fileAction(note: NoteRecord, action: "preview" | "open"): void {
+  private fileAction(note: NoteRecord, action: "preview" | "open", compare?: NoteRecord | true): void {
+    this.peek.dismiss();
     if (!this.currentNote(note)) return;
+    if (compare && compare !== true && !this.currentNote(compare)) return;
     const original = (path: string) => {
       if (this.dismissed) return;
       this.close();
@@ -650,6 +671,7 @@ export class RelationshipModal extends Modal {
     };
     if (action === "open") original(note.path);
     else openFilePreview(this.plugin, note.path, original, {
+      compare: compare === true ? true : compare && this.app.vault.getFileByPath(compare.path)!,
       locate: (key, path) => {
         if (this.dismissed) return;
         const current = this.snapshot();
@@ -681,6 +703,7 @@ export class RelationshipModal extends Modal {
 
   onClose(): void {
     this.dismissed = true;
+    this.peek.destroy();
     this.stopMap();
     this.graph = undefined;
     this.layouts.clear();

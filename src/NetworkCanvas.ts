@@ -1,5 +1,6 @@
 import { setIcon } from "obsidian";
 import type { NoteNetwork } from "./noteNetwork";
+import type { NotePeek } from "./notePeek";
 
 export interface Camera { zoom: number; x: number; y: number }
 
@@ -42,11 +43,12 @@ export class NetworkCanvas {
   private plus: HTMLButtonElement;
 
   constructor(host: HTMLElement, private net: NoteNetwork, private positions: Float32Array,
-    private choose: (id: number, locate: boolean, action?: "preview" | "open" | "reset") => void) {
+    private choose: (id: number, locate: boolean, action?: "preview" | "open" | "reset") => void,
+    private peek: NotePeek) {
     const doc = host.ownerDocument;
     this.win = doc.defaultView!;
     const canvas = this.canvas = host.createEl("canvas", { cls: "cdh-net-canvas", attr: {
-      tabindex: "0", role: "group", "aria-label": "笔记网络。方向键选择节点，回车预览笔记，加减号缩放，Home 复位。也可以使用旁边的搜索和列表。",
+      tabindex: "0", role: "group", "aria-label": "笔记网络。悬停或长按看摘录，方向键选择节点，回车预览笔记，加减号缩放，Home 复位。也可以使用旁边的搜索和列表。",
     } });
     this.ctx = canvas.getContext("2d")!;
     this.points = net.points.map(node => ({ x: 0, y: 0, r: node.kind === "project" ? 10 :
@@ -78,6 +80,7 @@ export class NetworkCanvas {
     canvas.addEventListener("wheel", e => {
       if (e.metaKey || e.altKey || !e.deltaY) return;
       e.preventDefault();
+      this.peek.dismiss();
       const { x, y } = this.local(e);
       this.scale(Math.exp(-clamp(e.deltaY * (e.deltaMode ? 16 : 1), -150, 150) * 0.003), x, y);
     }, { passive: false });
@@ -86,9 +89,10 @@ export class NetworkCanvas {
     canvas.addEventListener("pointerup", this.up);
     canvas.addEventListener("pointercancel", this.cancel);
     canvas.addEventListener("lostpointercapture", event => { if (this.pointers.has(event.pointerId)) this.cancel(); });
-    canvas.addEventListener("pointerleave", () => this.hover(-1));
+    canvas.addEventListener("pointerleave", () => { this.hover(-1); this.peek.leave(); });
     canvas.addEventListener("keydown", event => {
       if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+      this.peek.dismiss();
       const key = event.key;
       if (key === "Enter" && this.selected >= 0 && !event.repeat) this.choose(this.selected, false, "preview");
       else if (key === "Home") this.fit();
@@ -221,6 +225,10 @@ export class NetworkCanvas {
     this.canvas.setPointerCapture(event.pointerId);
     this.pointers.set(event.pointerId, point);
     this.tap = this.pointers.size === 1 ? point : undefined;
+    if (this.tap && event.pointerType !== "mouse") {
+      const target = this.net.points[this.hit(point, true)];
+      if (target) this.peek.hold(target, event, () => { this.tap = undefined; });
+    }
     this.hover(-1);
     this.canvas.addClass("is-panning");
   };
@@ -229,10 +237,18 @@ export class NetworkCanvas {
     const old = this.pointers.get(event.pointerId);
     const p = this.local(event);
     if (!old) {
-      if (!this.pointers.size && event.pointerType === "mouse") this.hover(this.hit(p, false));
+      if (!this.pointers.size && event.pointerType === "mouse") {
+        const id = this.hit(p, false);
+        if (id !== this.hovered) {
+          this.hover(id);
+          if (id < 0) this.peek.leave();
+          else this.peek.hover(this.net.points[id], event);
+        }
+      }
       return;
     }
     if (this.tap && Math.hypot(p.x - this.tap.x, p.y - this.tap.y) < 5) return;
+    this.peek.dismiss();
     this.tap = undefined;
     if (this.pointers.size === 2) {
       const [a, b] = this.pointers.values();
@@ -262,6 +278,7 @@ export class NetworkCanvas {
   };
 
   private cancel = () => {
+    this.peek.dismiss();
     this.tap = undefined;
     for (const id of this.pointers.keys()) if (this.canvas.hasPointerCapture(id)) this.canvas.releasePointerCapture(id);
     this.pointers.clear();

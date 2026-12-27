@@ -1,14 +1,14 @@
-import { type App, Modal, Notice, TFile, loadPdfJs } from "obsidian";
+import { type App, Modal, Notice, TFile, getFrontMatterInfo, loadPdfJs, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { mobile, PROJECT_IMAGES } from "./runtime";
-import { formatFileSize } from "./ui";
-import { paintPreview, previewAnchor } from "./previewLinks";
+import { formatFileSize, navigateChoices } from "./ui";
+import { linkedFile, paintPreview, previewAnchor } from "./previewLinks";
 import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
+import { watchMobileEditing } from "./mobileEditing";
+import { comparisonChoices, currentFile, textLimit } from "./reading";
 
 const maxImagePixels = mobile ? 13_000_000 : 26_000_000;
 const maxCanvasPixels = mobile ? 2_000_000 : 4_000_000;
-
-const textLimit = mobile ? 512 * 1024 : 2 * 1024 * 1024;
 
 export async function readTextPreview(app: App, file: TFile): Promise<string> {
   if (!file.stat.size) throw new Error("文件为空或还没有下载到本机。");
@@ -65,14 +65,184 @@ function canvasScale(width: number, height: number): number {
 
 interface PreviewOptions {
   subpath?: string;
+  compare?: TFile | true;
+  compareSubpath?: string;
   locate?: (key: string | undefined, path: string) => void;
 }
 
-interface PreviewPlace {
+interface ScrollPlace {
+  properties?: boolean;
+  top: number;
+  width: number;
+  height: number;
+}
+
+interface PreviewPlace extends ScrollPlace {
   path: string;
   label: string;
   file: WeakRef<TFile>;
-  top: number;
+}
+
+function iconButton(host: HTMLElement, cls: string, label: string, icon: string, action: () => void): HTMLButtonElement {
+  const button = host.createEl("button", { cls, attr: { "aria-label": label, title: label } });
+  setIcon(button, icon);
+  button.addEventListener("click", action);
+  return button;
+}
+
+/** One live document per column. Changing the layout never re-reads a file
+ * or shares the other column's history, selection or pending read. */
+class Reader {
+  readonly el: HTMLElement;
+  readonly trail = new VisitTrail<PreviewPlace>();
+  private bar: HTMLElement;
+  private status: HTMLElement;
+  private pending?: { anchor?: HTMLElement; at?: ScrollPlace };
+  private body?: HTMLElement;
+  private path = "";
+  private modified = 0;
+
+  constructor(private host: FilePreview, deck: HTMLElement, public file: TFile) {
+    this.el = deck.createDiv({ cls: "cdh-reader" });
+    this.bar = this.el.createDiv({ cls: "cdh-preview-bar" });
+    this.status = this.el.createDiv({ cls: "cdh-preview-status", attr: { role: "status" } });
+    const activate = () => { this.host.active = this; };
+    this.el.addEventListener("focusin", activate);
+    this.el.addEventListener("pointerdown", activate);
+  }
+
+  live(): boolean {
+    return this.el.isConnected && this.file.path === this.path && this.host.app.vault.getFileByPath(this.path) === this.file;
+  }
+
+  comparable(): boolean {
+    return this.live() && this.file.stat.mtime === this.modified && this.file.stat.size > 0 && this.file.stat.size <= textLimit &&
+      linkedFile(this.host.plugin, this.file, "") === this.file;
+  }
+
+  position(): ScrollPlace | undefined {
+    const body = this.body;
+    if (body?.clientWidth) return { top: body.scrollTop, width: body.clientWidth, height: body.scrollHeight,
+      properties: !!body.querySelector(".cdh-reader-fields[open]") };
+  }
+
+  private here(): PreviewPlace {
+    return { path: this.path, label: this.file.basename, file: new WeakRef(this.file),
+      ...(this.position() ?? { top: 0, width: 0, height: 0 }) };
+  }
+
+  restore(at?: ScrollPlace): void {
+    const body = this.body;
+    if (!body?.clientWidth) return;
+    const anchor = this.pending?.anchor;
+    at = this.pending?.at ?? at;
+    this.pending = undefined;
+    if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - body.getBoundingClientRect().top - 10;
+    else if (at) body.scrollTop = at.height && at.width !== body.clientWidth ? at.top * body.scrollHeight / at.height : at.top;
+  }
+
+  focus(): void { (this.body ?? this.bar.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true }); }
+
+  travel(direction: Direction): void {
+    if (!this.el.isConnected || !this.trail.peek(direction)) return;
+    const entry = this.trail.step(direction, this.here(), item => {
+      const file = item.file.deref();
+      return !!file && this.host.app.vault.getFileByPath(item.path) === file;
+    });
+    if (!entry) { new Notice("先前的笔记已移动或删除，请重新选择。"); return; }
+    this.display(entry.file.deref()!, "", entry);
+  }
+
+  follow(file: TFile, subpath = ""): void {
+    this.trail.push(this.here());
+    this.display(file, subpath);
+  }
+
+  toolbar(): void {
+    const { bar, host, file, path } = this;
+    bar.empty();
+    this.trail.mount(bar, direction => this.travel(direction));
+    this.el.setAttribute("aria-label", file.name);
+    if (host.split) {
+      const change = bar.createEl("button", { cls: "cdh-reader-title", attr: { "aria-label": `换一篇：${file.name}`, title: `换一篇：${path}` } });
+      change.createSpan({ text: file.basename });
+      setIcon(change.createSpan({ cls: "cdh-xs-svg" }), "chevron-down");
+      change.addEventListener("click", () => host.pick(this));
+    } else {
+      host.setTitle(file.name);
+      bar.createSpan({ cls: "cdh-muted-text", text: `MD · ${formatFileSize(file.stat.size)}` });
+      if (this.comparable()) bar.createEl("button", { cls: "cdh-btn-secondary cdh-preview-compare", text: "对照",
+        attr: { title: "选另一篇笔记一起读" } }).addEventListener("click", () => host.pick());
+    }
+    const company = host.plugin.engine.getCompanyForFile(path);
+    if (company || (host.options.locate && host.plugin.engine.getNote(path))) {
+      const label = company ? `在「${company.name}」图中定位` : "在关联图中定位笔记";
+      const graph = iconButton(bar, "cdh-btn-secondary cdh-preview-graph", label, "network", () => {
+        if (!this.live() || host.plugin.engine.getCompanyForFile(path)?.key !== company?.key) {
+          new Notice("项目归属已变化，请重新打开预览。");
+          return;
+        }
+        host.close();
+        if (host.options.locate) host.options.locate(company?.key, path);
+        else if (company) host.plugin.showRelationships(company.key, path);
+      });
+      graph.createSpan({ text: "图中定位" });
+    }
+    host.originalButton(bar, file, path);
+    if (host.split) iconButton(bar, "cdh-ghost-btn cdh-reader-remove", `收起这一栏：${file.name}`, "x", () => host.collapse(this));
+    else iconButton(bar, "cdh-ghost-btn cdh-preview-close", "关闭预览", "x", () => host.close()).createSpan({ text: "关闭" });
+  }
+
+  display(file: TFile, subpath = "", at?: ScrollPlace): void {
+    const { host, status } = this;
+    this.file = file;
+    this.path = file.path;
+    const modified = this.modified = file.stat.mtime;
+    this.body?.remove();
+    this.body = undefined;
+    this.pending = undefined;
+    this.toolbar();
+    status.removeClass("is-instruction");
+    if (!file.stat.size || file.stat.size > textLimit) {
+      status.setText(!file.stat.size ? "文件为空或尚未下载，请检查本机同步状态。" : `笔记超过预览上限（${formatFileSize(textLimit)}），请打开原件。`);
+      return;
+    }
+    status.setText("正在读取本机文件…");
+    const body = this.body = this.el.createDiv({ cls: "cdh-preview-body", attr: { tabindex: "0", role: "region", "aria-label": file.name } });
+    readTextPreview(host.app, file).then(text => {
+      if (this.body !== body || !body.isConnected) return;
+      if (!this.live() || modified !== file.stat.mtime) {
+        status.setText("笔记已变化，请重新打开预览。");
+        return;
+      }
+      const meta = getFrontMatterInfo(text);
+      const start = meta.exists ? meta.contentStart : 0;
+      if (start) {
+        const details = body.createEl("details", { cls: "cdh-reader-fields" });
+        details.createEl("summary", { text: "笔记属性" });
+        details.createEl("pre", { text: text.slice(0, start) });
+        details.open = !!at?.properties;
+      }
+      const pre = body.createEl("pre", { cls: "cdh-preview-markdown" });
+      const offset = subpath ? previewAnchor(host.app, file, subpath) : undefined;
+      const anchor = paintPreview(host.plugin, pre, file, text, (target, section, alongside) => {
+        if (this.body !== body) return;
+        if (alongside && this.comparable()) host.beside(this, target, section);
+        else this.follow(target, section);
+      }, start, text.length, offset);
+      if (subpath && !anchor) status.setText("未找到该段落，已显示笔记开头。");
+      else {
+        status.addClass("is-instruction");
+        status.setText(pre.querySelector(".cdh-preview-link") ? (mobile ? "点内链继续阅读，点「对照」同时看两篇。" :
+          "点击内链继续阅读，Shift + 点击在另一栏打开。") : "纯文本预览，不加载嵌入内容。");
+      }
+      this.pending = { anchor, at };
+      this.restore();
+      if (!host.picking && host.active === this && (this.trail.peek(-1) || this.trail.peek(1))) this.focus();
+    }, () => {
+      if (this.body === body && body.isConnected) status.setText("无法读取这篇笔记，请确认已同步，或打开原件。");
+    });
+  }
 }
 
 class FilePreview extends Modal {
@@ -81,78 +251,194 @@ class FilePreview extends Modal {
   private rendering?: { cancel(): void };
   private canvas?: HTMLCanvasElement;
 
-  private trail = new VisitTrail<PreviewPlace>();
-  private file?: TFile;
-  private body?: HTMLElement;
+  private deck!: HTMLElement;
+  private panes: Reader[] = [];
+  private picker?: HTMLElement;
+  private stopEditing?: () => void;
+  active?: Reader;
 
-  constructor(private plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void,
-    private options: PreviewOptions) { super(plugin.app); }
+  constructor(readonly plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void,
+    readonly options: PreviewOptions) { super(plugin.app); }
+
+  get split(): boolean { return this.panes.length === 2; }
+  get picking(): boolean { return !!this.picker; }
 
   onOpen(): void {
     this.modalEl.addClass("cdh-preview-modal");
-    this.contentEl.addClass("cdh-intake-modal", "cdh-file-preview");
-    historyKeys(this.contentEl, direction => this.travel(direction));
-    this.display(this.options.subpath);
+    const root = this.contentEl;
+    root.addClass("cdh-intake-modal", "cdh-file-preview");
+    const file = this.app.vault.getFileByPath(this.path);
+    if (file?.extension.toLowerCase() !== "md") { this.media(file); return; }
+    historyKeys(root, direction => { if (!this.picking) this.active?.travel(direction); });
+    this.deck = root.createDiv({ cls: "cdh-reader-grid" });
+    const reader = this.add(file, this.options.subpath);
+    const other = this.options.compare;
+    if (other === true) this.pick();
+    else if (other) this.beside(reader, other, this.options.compareSubpath);
   }
 
-  private here(): PreviewPlace {
-    return { path: this.path, label: this.file!.basename, file: new WeakRef(this.file!), top: this.body?.scrollTop ?? 0 };
+  private add(file: TFile, subpath?: string): Reader {
+    const reader = this.active = new Reader(this, this.deck, file);
+    this.panes.push(reader);
+    reader.display(file, subpath);
+    return reader;
   }
 
   onHistoryBack(): void {
-    if (this.trail.peek(-1)) this.travel(-1);
+    if (this.picking) this.endPick();
+    else if (this.active?.trail.peek(-1)) this.active.travel(-1);
+    else if (this.split) this.collapse(this.panes[1]);
     else this.close();
   }
 
-  onHistoryForward(): void { this.travel(1); }
+  onHistoryForward(): void { if (!this.picking) this.active?.travel(1); }
 
-  private travel(direction: Direction): void {
-    if (this.closed || !this.file || !this.trail.peek(direction)) return;
-    const target = this.trail.step(direction, this.here(), place => {
-      const file = place.file.deref();
-      return !!file && this.app.vault.getFileByPath(place.path) === file;
+  beside(base: Reader, file: TFile, subpath = ""): void {
+    if (!base.comparable() || linkedFile(this.plugin, file, "") !== file) {
+      new Notice("笔记已变化，请重新选择。");
+      return;
+    }
+    if (!file.stat.size || file.stat.size > textLimit) {
+      new Notice(!file.stat.size ? "请先下载这篇笔记。" : "这篇笔记超过对照上限，请打开原件。");
+      return;
+    }
+    const other = this.panes.find(pane => pane !== base);
+    if (other) {
+      this.active = other;
+      other.follow(file, subpath);
+      return;
+    }
+    const at = base.position();
+    this.modalEl.addClass("is-comparing");
+    this.setTitle("");
+    const head = this.titleEl.createDiv({ cls: "cdh-intake-modal cdh-compare-title" });
+    head.createSpan({ text: "笔记对照" });
+    const swap = iconButton(head, "cdh-ghost-btn cdh-compare-swap", "交换两栏", "arrow-right-left", () => {
+      if (!this.split || this.picking) return;
+      // Moving a mounted scrollport resets its offset in Chromium and WebKit.
+      this.panes.reverse();
+      const first = this.panes[0], at = first.position();
+      this.deck.prepend(first.el);
+      first.restore(at);
     });
-    if (!target) { new Notice("先前的笔记已移动或删除，请重新选择。"); return; }
-    this.path = target.path;
-    this.path = target.path;
-    this.display(undefined, target.top);
+    swap.createSpan({ text: "交换" });
+    head.createEl("button", { cls: "cdh-ghost-btn cdh-preview-close", text: "关闭" }).addEventListener("click", () => this.close());
+    this.add(file, subpath);
+    base.toolbar();
+    base.restore(at);
   }
 
-  private display(subpath = "", top = 0): void {
+  collapse(remove: Reader): void {
+    if (!this.split) return;
+    const keep = this.panes.find(pane => pane !== remove)!;
+    const at = keep.position();
+    remove.el.remove();
+    this.panes = [keep];
+    this.active = keep;
+    this.modalEl.removeClass("is-comparing");
+    keep.toolbar();
+    keep.restore(at);
+    keep.focus();
+  }
+
+  /** The picker replaces the surface, not either reader. Nothing beyond
+   * indexed paths and cached links is requested until the choice is made. */
+  pick(replacing?: Reader): void {
+    if (this.picking) return;
+    const base = this.panes.find(pane => pane !== replacing)!;
+    if (!base.comparable()) { new Notice("当前笔记已变化，请重新打开预览。"); return; }
+    this.deck.hidden = true;
+    this.modalEl.addClass("is-choosing-note");
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    const picker = this.picker = this.contentEl.createDiv({ cls: "cdh-compare-picker" });
+    const bar = picker.createDiv({ cls: "cdh-compare-search" });
+    const input = bar.createEl("input", { cls: "cdh-text-input", type: "search", placeholder: "搜索标题、项目或路径",
+      attr: { "aria-label": "选择对照笔记", maxlength: "120", autocapitalize: "off", enterkeyhint: "search" } });
+    const cancel = bar.createEl("button", { cls: "cdh-ghost-btn cdh-compare-cancel", text: "取消" });
+    cancel.addEventListener("click", () => this.endPick());
+    const hint = picker.createDiv({ cls: "cdh-compare-hint", attr: { role: "status" } });
+    const list = picker.createDiv({ cls: "cdh-compare-results" });
+    const notes = this.plugin.engine.getAllNotes();
+    let lastQuery: string | undefined;
+    const previous = base.trail.peek(-1);
+    const recent = previous && previous.file.deref() === this.app.vault.getFileByPath(previous.path) ? previous.path : undefined;
+    const draw = () => {
+      if (lastQuery === input.value) return;
+      lastQuery = input.value;
+      const choices = comparisonChoices(this.plugin, notes, base.file.path, replacing?.file.path, recent, input.value);
+      list.empty();
+      list.scrollTop = 0;
+      hint.setText(choices.length ? `与「${base.file.basename}」对照` : input.value.trim() ?
+        "没有匹配的笔记，试试文件名或路径。" : "没有其他可对照的笔记。请确认文件已同步且在预览上限内。");
+      for (const { file, note, reason } of choices) {
+        const row = list.createEl("button", { cls: "cdh-compare-option", attr: { title: note.path } });
+        row.createSpan({ cls: "cdh-option-name", text: note.title });
+        if (reason) row.createSpan({ cls: "cdh-option-reason", text: reason });
+        row.createSpan({ cls: "cdh-option-path", text: note.path });
+        row.addEventListener("click", () => {
+          if (!row.isConnected || this.picker !== picker) return;
+          if (currentFile(this.plugin, note) !== file || !base.comparable()) {
+            hint.setText("笔记已变化，请重新选择或返回后刷新。");
+            row.disabled = true;
+            return;
+          }
+          this.endPick(false);
+          this.beside(base, file);
+        });
+      }
+    };
+    navigateChoices(input, list);
+    input.addEventListener("input", event => { if (!(event as InputEvent).isComposing) draw(); });
+    input.addEventListener("compositionend", draw);
+    // Let the first tap reach a result before the native keyboard resizes the sheet.
+    list.addEventListener("mousedown", event => { if (event.button === 0 && input === input.ownerDocument.activeElement) event.preventDefault(); });
+    this.modalEl.ownerDocument.defaultView!.addEventListener("keydown", this.cancelPick, true);
+    draw();
+    if (!mobile) input.focus({ preventScroll: true });
+  }
+
+  private cancelPick = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.endPick();
+  };
+
+  private endPick(focus = true): void {
+    if (!this.picker) return;
+    this.modalEl.ownerDocument.defaultView!.removeEventListener("keydown", this.cancelPick, true);
+    this.stopEditing?.();
+    this.stopEditing = undefined;
+    this.picker.remove();
+    this.picker = undefined;
+    this.modalEl.removeClass("is-choosing-note");
+    this.deck.hidden = false;
+    if (this.closed) return;
+    for (const pane of this.panes) pane.restore();
+    if (focus) this.active?.focus();
+  }
+
+  originalButton(bar: HTMLElement, file: TFile | null, path: string): void {
+    const button = bar.createEl("button", { cls: "cdh-btn-primary cdh-preview-original", attr: { "aria-label": "打开原件", title: "打开原件" } });
+    setIcon(button, "arrow-up-right");
+    button.createSpan({ text: "打开原件" });
+    button.disabled = !file;
+    button.addEventListener("click", event => {
+      if (!file || this.closed || this.app.vault.getFileByPath(path) !== file) { new Notice("原文件已变化，请重新打开预览。"); return; }
+      this.close();
+      this.openOriginal(path, event.metaKey || event.ctrlKey);
+    });
+  }
+
+  private media(file: TFile | null): void {
     const root = this.contentEl;
-    root.empty();
-    root.scrollTop = 0;
-    this.body = undefined;
-    const file = this.file = this.app.vault.getFileByPath(this.path) ?? undefined;
     this.setTitle(file ? file.name : "文件预览");
     const bar = root.createDiv({ cls: "cdh-preview-bar" });
-    if (file?.extension.toLowerCase() === "md") this.trail.mount(bar, direction => this.travel(direction));
     const info = bar.createSpan({ cls: "cdh-muted-text" });
-    const live = () => !!file && !this.closed && this.app.vault.getFileByPath(this.path) === file;
-    const company = file && this.plugin.engine.getCompanyForFile(this.path);
-    if (company || (this.options.locate && this.plugin.engine.getNote(this.path))) {
-      const graph = bar.createEl("button", { cls: "cdh-btn-secondary cdh-preview-graph", text: "图中定位",
-        attr: { title: company ? `查看「${company.name}」的关系图` : "在关联图中定位笔记" } });
-      graph.addEventListener("click", () => {
-        if (!live() || this.plugin.engine.getCompanyForFile(this.path)?.key !== company?.key) {
-          new Notice("项目归属已变化，请重新打开预览。");
-          return;
-        }
-        this.close();
-        if (this.options.locate) this.options.locate(company?.key, this.path);
-        else if (company) this.plugin.showRelationships(company.key, this.path);
-      });
-    }
-    const original = bar.createEl("button", { cls: "cdh-btn-primary cdh-preview-original", text: "打开原件" });
-    original.addEventListener("click", event => {
-      if (!live()) { new Notice("原文件已变化，请重新打开预览。"); return; }
-      this.close();
-      this.openOriginal(this.path, event.metaKey || event.ctrlKey);
-    });
+    this.originalButton(bar, file, this.path);
     bar.createEl("button", { cls: "cdh-btn-secondary cdh-preview-close", text: "关闭" }).addEventListener("click", () => this.close());
     const status = root.createDiv({ cls: "cdh-preview-status", attr: { role: "status" } });
     if (!file) {
-      original.disabled = true;
       status.setText("未找到文件，请检查是否已移动或尚未同步到本机。");
       return;
     }
@@ -167,40 +453,13 @@ class FilePreview extends Modal {
       status.setText("文件为空或尚未下载，请检查本机同步状态。");
       return;
     }
-    const limit = ext === "md" ? textLimit : 1024 * 1024 * (ext === "pdf" ? (mobile ? 16 : 40) : (mobile ? 8 : 16));
+    const limit = 1024 * 1024 * (ext === "pdf" ? (mobile ? 16 : 40) : (mobile ? 8 : 16));
     if (size > limit) {
       status.setText(`文件超过本机预览上限（${formatFileSize(limit)}），请打开原件。`);
       return;
     }
     status.setText("正在读取本机文件…");
-    const body = this.body = root.createDiv({ cls: "cdh-preview-body", attr: { tabindex: "0", role: "region", "aria-label": "文件内容" } });
-    if (ext === "md") {
-      const path = file.path, mtime = file.stat.mtime;
-      readTextPreview(this.app, file).then(text => {
-        if (this.closed || this.body !== body) return;
-        if (this.app.vault.getFileByPath(path) !== file || mtime !== file.stat.mtime) {
-          status.setText("笔记已变化，请重新打开预览。");
-          return;
-        }
-        const pre = body.createEl("pre", { cls: "cdh-preview-markdown" });
-        const offset = subpath ? previewAnchor(this.app, file, subpath) : undefined;
-        const anchor = paintPreview(this.plugin, pre, file, text, (target, section) => {
-          if (this.closed || this.body !== body) return;
-          this.trail.push(this.here());
-          this.path = target.path;
-          this.display(section);
-        }, 0, text.length, offset);
-        const links = pre.querySelector(".cdh-preview-link");
-        status.setText(subpath && !anchor ? "未找到该段落，已显示笔记开头。" :
-          links ? "点内链继续预览 · 不加载嵌入内容" : "纯文本预览，不加载嵌入内容。");
-        if (anchor) body.scrollTop = anchor.getBoundingClientRect().top - body.getBoundingClientRect().top - 10;
-        else body.scrollTop = top;
-        if (this.trail.peek(-1) || this.trail.peek(1)) body.focus({ preventScroll: true });
-      }, () => {
-        if (!this.closed && this.body === body) status.setText("无法读取这篇笔记，请确认已同步，或打开原件。");
-      });
-      return;
-    }
+    const body = root.createDiv({ cls: "cdh-preview-body", attr: { tabindex: "0", role: "region", "aria-label": "文件内容" } });
     this.loadBinary(file, ext, limit, status, body).catch(() => {
       if (this.closed) return;
       this.release();
@@ -315,8 +574,10 @@ class FilePreview extends Modal {
 
   onClose(): void {
     this.closed = true;
-    this.body = undefined;
-    this.file = undefined;
+    this.endPick(false);
+    this.active = undefined;
+    this.panes.length = 0;
+    this.deck?.empty();
     this.release();
     this.contentEl.empty();
   }

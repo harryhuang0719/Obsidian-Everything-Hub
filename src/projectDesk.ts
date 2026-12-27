@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
+import { MarkdownView, Notice, getFrontMatterInfo, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { assignmentCandidate } from "./noteAssignment";
 import { mobile, phone } from "./runtime";
@@ -174,6 +174,15 @@ export class ProjectDesk {
       if (app.vault.getFileByPath(file.path) !== file) { new Notice("原件已移除。"); return; }
       void this.actions.copy(app.fileManager.generateMarkdownLink(file, this.path ?? ""));
     });
+    foot.createEl("button", { cls: "cdh-link-btn cdh-desk-compare", text: "双篇对照" }).addEventListener("click", () => {
+      if (this.reading !== entry || file.stat.mtime !== entry.mtime || app.vault.getFileByPath(path) !== file) {
+        new Notice("参考笔记已变化，请刷新后重试。");
+        return;
+      }
+      const other = this.selected;
+      const compare = other && other !== file && workingFile(this.plugin, this.key, other.path) === other ? other : true;
+      openFilePreview(this.plugin, path, this.actions.original, { compare });
+    });
     foot.createEl("button", { cls: "cdh-link-btn", text: "打开原件" }).addEventListener("click", () => this.actions.original(file.path));
     foot.createEl("button", { cls: "cdh-link-btn", text: "刷新" }).addEventListener("click", () => void this.reference(file.path));
     el.scrollIntoView({ block: "nearest" });
@@ -185,14 +194,15 @@ export class ProjectDesk {
         body.setText("参考笔记已有更新，请刷新后查看。");
         return;
       }
-      const prefix = raw.slice(0, 8000);
-      const text = prefix.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trimStart();
-      const start = prefix.length - text.length;
-      paintPreview(this.plugin, body, file, raw, (target, subpath) => {
-        if (this.reading === entry) openFilePreview(this.plugin, target.path, this.actions.original, { subpath });
-      }, start, start + text.trimEnd().length);
+      const start = getFrontMatterInfo(raw).contentStart;
+      const text = raw.slice(start, start + 8000).trimEnd();
+      paintPreview(this.plugin, body, file, raw, (target, subpath, alongside) => {
+        if (this.reading !== entry) return;
+        if (alongside) openFilePreview(this.plugin, file.path, this.actions.original, { compare: target, compareSubpath: subpath });
+        else openFilePreview(this.plugin, target.path, this.actions.original, { subpath });
+      }, start, start + text.length);
       if (!text) body.setText("没有正文。");
-      if (raw.length > 8000) body.appendText("\n\n仅显示前 8,000 字，请打开原件查看全文。");
+      if (raw.length > start + 8000) body.appendText("\n\n仅显示前 8,000 字，请打开原件查看全文。");
     } catch {
       if (this.reading === entry) body.setText("未能读取。请检查文件是否已下载，较大笔记请打开原件。");
     }

@@ -11,7 +11,7 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "previewLinks", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
+      "filePreview", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -93,8 +93,8 @@ function notebook({ team = true, roots = team ? ["20-Mei", "30-Lin"] : [], platf
     },
   });
   const profile = new api.VaultProfile(app);
-  const project = (name, paths) => {
-    const notes = paths.map(path => api.parseNoteRecord(add(path), { frontmatter: { project: name } }, profile));
+  const project = (name, paths, body = "") => {
+    const notes = paths.map(path => api.parseNoteRecord(add(path, body), { frontmatter: { project: name } }, profile));
     return { name, key: notes[0].companyKey, notes, primarySpace: notes[0].space,
       primaryBucket: notes[0].bucket, sector: "Others", subsector: "" };
   };
@@ -407,6 +407,98 @@ test("inert preview excludes embeds, unindexed notes, missing targets, templates
   }
   entries.delete(dest.path);
   assert.equal(api.linkedFile({ app, engine }, source, "正常"), undefined);
+});
+
+test("one pending excerpt coalesces rapid target changes, and closing suppresses late text", async () => {
+  const { api, project, library, entries } = notebook({ team: false });
+  const p = project("北辰", ["项目/起点.md", "项目/经过.md", "项目/终点.md"], "笔记正文");
+  const [a, b, c] = p.notes;
+  const lib = library(p);
+  const calls = [], delivered = [], finish = [];
+  lib.engine.loadSnippetForPath = path => new Promise(resolve => { calls.push(path); finish.push(resolve); });
+  const peek = new api.GlanceReader(lib);
+  const next = note => peek.request(note, text => delivered.push(text));
+  next(a);
+  next(b);
+  next(c);
+  assert.deepEqual(calls, [a.path]);
+  finish.shift()("过期内容");
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [a.path, c.path]);
+  finish.shift()("当前摘录");
+  await new Promise(setImmediate);
+  assert.deepEqual(delivered, ["当前摘录"]);
+  next(a);
+  entries.set(a.path, Object.assign(new FileEntry(a.path), entries.get(a.path)));
+  finish.shift()("原文件内容");
+  await new Promise(setImmediate);
+  assert.match(delivered.at(-1), /变化/);
+  next(b);
+  next(c);
+  peek.cancel();
+  finish.shift()("窗口已关闭");
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 4);
+  assert.equal(delivered.length, 2);
+});
+
+test("hover blocks large, missing, stale, template and sync notes without a body read", async () => {
+  const { api, project, library, entries } = notebook({ team: true });
+  const p = project("星云", ["项目/刚好.md", "项目/超限.md", "项目/未下载.md", "项目/更新中.md", "Templates/模板.md", "20-Mei/Hub Mobile/副本.md"], "已下载");
+  const [ok, large, empty, stale] = p.notes;
+  entries.get(ok.path).stat.size = 256 * 1024;
+  entries.get(large.path).stat.size = 256 * 1024 + 1;
+  entries.get(empty.path).stat.size = 0;
+  entries.get(stale.path).stat.mtime++;
+  const lib = library(p), reads = [];
+  lib.engine.loadSnippetForPath = async path => { reads.push(path); return "一段正文"; };
+  const reader = new api.GlanceReader(lib);
+  for (const note of p.notes.slice(1)) reader.request(note, text => assert.doesNotMatch(text, /一段正文/));
+  assert.deepEqual(reads, []);
+  const excerpt = await new Promise(done => reader.request(ok, done));
+  assert.equal(excerpt, "一段正文");
+  assert.deepEqual(reads, [ok.path]);
+});
+
+test("comparison ranks real links, resolves duplicate titles by path and never reads candidates", () => {
+  const { app, api, project, entries, library } = notebook({ team: false });
+  const p = project("星云", ["星云/项目备忘.md", "星云/会议.md"], "星云会议");
+  const q = project("远川", ["远川/会议.md", "远川/客户.md", "远川/上游.md", "远川/前次.md"], "交流记录");
+  const [base, same] = p.notes, [pair, out, source, recent] = q.notes;
+  app.metadataCache.resolvedLinks = {
+    [base.path]: { [out.path]: 1, [pair.path]: 1 }, [pair.path]: { [base.path]: 1 }, [source.path]: { [base.path]: 1 },
+  };
+  const lib = library(p, q);
+  const notes = [...p.notes, ...q.notes];
+  let reads = 0;
+  app.vault.read = app.vault.cachedRead = () => { reads++; };
+  const choices = (query, replacing) => api.comparisonChoices(lib, notes, base.path, replacing, recent.path, query);
+  assert.deepEqual(choices("").map(e => e.reason), ["刚读过", "双向", "链出", "链入", "同项目"]);
+  assert.deepEqual(choices("会议").map(e => e.file.path), [pair.path, same.path]);
+  assert.deepEqual(choices("星云 会议").map(e => e.file.path), [same.path]);
+  assert.deepEqual(choices("会议", pair.path).map(e => e.file.path), [same.path]);
+  entries.delete(same.path);
+  assert.deepEqual(choices("星云 会议"), []);
+  assert.equal(reads, 0);
+});
+
+test("reading limits are device-local; a later exact match beats the first page of candidates", () => {
+  for (const [platform, limit] of [[ios, 512 * 1024], [win, 2 * 1024 * 1024]]) {
+    const { api, project, entries, library } = notebook({ team: false, platform });
+    const p = project("远川", ["资料/来源.md", ...Array.from({ length: 12 }, (_, i) => `资料/会议记录${i}.md`),
+      "资料/会议.md", "Templates/会议.md", "00-System/会议.md", "资料/其他.md"], "记录");
+    const base = p.notes[0], exact = p.notes[13];
+    const lib = library(p);
+    const choices = () => api.comparisonChoices(lib, p.notes, base.path, undefined, undefined, "会议");
+    const file = entries.get(exact.path);
+    file.stat.size = limit;
+    assert.equal(choices()[0].file, file);
+    assert.equal(choices().length, 10);
+    file.stat.size++;
+    assert.ok(choices().every(e => e.file.path.includes("记录")));
+    file.stat.size = 0;
+    assert.ok(choices().every(e => e.file !== file));
+  }
 });
 
 function finishGraph(task) {

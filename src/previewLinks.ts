@@ -41,7 +41,7 @@ export function previewAnchor(app: App, file: TFile, subpath: string): number | 
 /** Append inert text and native keyboard-accessible link controls only.
  * Offsets remain relative to the original file even for a cropped desk sample. */
 export function paintPreview(library: Library, pre: HTMLElement, file: TFile, raw: string,
-  follow: (target: TFile, subpath: string) => void, start = 0, end = raw.length, anchor?: number): HTMLElement | undefined {
+  follow: (target: TFile, subpath: string, alongside: boolean) => void, start = 0, end = raw.length, anchor?: number): HTMLElement | undefined {
   const { app } = library;
   const sourcePath = file.path, modified = file.stat.mtime;
   const fragment = pre.ownerDocument.createDocumentFragment();
@@ -67,22 +67,22 @@ export function paintPreview(library: Library, pre: HTMLElement, file: TFile, ra
     const path = link.target.path;
     el.title = `${path}${link.subpath}`;
     el.setAttribute("aria-label", `预览：${link.label}`);
-    const activate = () => {
+    const activate = (alongside: boolean) => {
       if (!pre.isConnected) return;
       if (file.stat.mtime !== modified || app.vault.getFileByPath(sourcePath) !== file || link.target.path !== path ||
           linkedFile(library, file, link.path) !== link.target) {
         new Notice("笔记或链接已变化，请重新打开预览。");
         return;
       }
-      follow(link.target, link.subpath);
+      follow(link.target, link.subpath, alongside);
     };
     el.addEventListener("click", event => {
       event.preventDefault(); event.stopPropagation();
-      if (pre.ownerDocument.getSelection()?.isCollapsed !== false) activate();
+      if (pre.ownerDocument.getSelection()?.isCollapsed !== false) activate(event.shiftKey);
     });
     el.addEventListener("keydown", event => {
       if (event.key !== "Enter" || event.isComposing || event.repeat) return;
-      event.preventDefault(); event.stopPropagation(); activate();
+      event.preventDefault(); event.stopPropagation(); activate(event.shiftKey);
     });
     fragment.append(el);
     cursor = link.to;

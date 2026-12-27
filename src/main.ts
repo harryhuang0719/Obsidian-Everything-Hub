@@ -1,0 +1,774 @@
+import { App, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, setIcon } from "obsidian";
+import type { WorkspaceLeaf } from "obsidian";
+import { CalendarFetchResult, fetchMacCalendarEvents } from "./calendarService";
+import { CalendarFeed } from "./calendarFeed";
+import { DeviceSync, sharedFields } from "./deviceSync";
+import { DevicePanel, deviceSettings } from "./deviceSettings";
+import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
+import { VaultProfile } from "./vaultProfile";
+import type { Conflict, SharedState } from "./sharedState";
+import { MeetingArchive } from "./meetingArchive";
+import { WorkspaceMemory } from "./workspaceMemory";
+import { openClaudianSidebar } from "./claudianBridge";
+import { FolderMoveConfirmModal, buildCompanyMovePlan } from "./folderMover";
+import { DealHubView, VIEW_TYPE_HUB } from "./HubView";
+import { VaultIndexEngine } from "./indexEngine";
+import { IntakeDropzoneModal, IntakePrefill } from "./IntakeModal";
+import { QuickEntityModal } from "./QuickModal";
+import { FollowUpEdit, ProjectActivity, editActions } from "./workflow";
+import { ContextRadarView, VIEW_TYPE_RADAR } from "./RadarView";
+import {
+  BoardStage,
+  CompanyEntity,
+  DEFAULT_SETTINGS,
+  PluginSettings,
+  VaultMode,
+  VaultModeSetting,
+  entityToDefaultStage,
+  getStageMeta,
+} from "./types";
+
+export default class CdhDealHubPlugin extends Plugin {
+  public settings: PluginSettings = { ...DEFAULT_SETTINGS };
+  public engine!: VaultIndexEngine;
+  public activity!: ProjectActivity;
+  public meetings!: MeetingArchive;
+  private workspaceMemory?: WorkspaceMemory;
+  public calendarData: CalendarFetchResult = { events: [], error: null, fetchedAt: 0 };
+  private pendingFiles = new Set<TFile>();
+  private removedPaths = new Set<string>();
+  private rebuilding?: Promise<void>;
+  private flushing?: Promise<void>;
+  private calendarClock = 0;
+  private preview?: { leaf: WeakRef<WorkspaceLeaf>; path: string; type: string };
+  private flushTimer: number | null = null;
+  public profile!: VaultProfile;
+  public devices!: DeviceSync;
+  public feed!: CalendarFeed;
+  private original!: SharedState;
+  private lastRefresh = 0;
+  private closed = false;
+  private incomingTimer: number | null = null;
+  private calendarRequest = 0;
+  private saveQueue: Promise<void> = Promise.resolve();
+  private hubStatusLabel?: HTMLElement;
+
+  async onload(): Promise<void> {
+    this.profile = new VaultProfile(this.app);
+    await this.loadSettings();
+    this.closed = false;
+    this.original = sharedFields(this.settings);
+    this.feed = new CalendarFeed(this.app, this.profile);
+    this.devices = new DeviceSync(this.app, this.profile);
+    await this.devices.load(this.settings);
+    this.engine = new VaultIndexEngine(this.app, this.profile);
+    this.activity = new ProjectActivity(this.app);
+    this.meetings = new MeetingArchive(this.app);
+    this.registerEvent(this.engine.on("index-updated", (changed?: ReadonlySet<string>) => {
+      if (!this.engine.isMetadataReady) return;
+      if (!changed) this.activity.refresh(this.engine.getAllCompanies());
+      else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
+      // The first snapshot can arrive before indexing finishes. Resolve links
+      // against the final entities in the same render batch, without disk I/O.
+      if (!macCalendar && this.calendarData.fetchedAt) {
+        const linked = this.feed.relink(this.engine);
+        if (linked) {
+          this.calendarData = linked;
+          this.meetings.apply(linked.events, this.engine);
+        }
+      }
+    }));
+
+    this.registerView(VIEW_TYPE_HUB, (leaf) => new DealHubView(leaf, this));
+    if (!mobile) this.registerView(VIEW_TYPE_RADAR, (leaf) => new ContextRadarView(leaf, this));
+
+    // Left Ribbon icons (prominent one-click entries)
+    this.addRibbonIcon("layout-dashboard", mobile ? "打开工作台" : `打开工作台 (${shortcut("D")})`, () => {
+      this.activateHubView();
+    });
+    this.addRibbonIcon("upload-cloud", mobile ? "收集到 Inbox" : `上传归档 (${shortcut("U")})`, () => {
+      this.openIntakeModal();
+    });
+    if (!mobile) this.registerDesktopTools();
+
+    // URI Protocol handler: obsidian://cdh-deal-hub  &  obsidian://cdh-deal-hub?action=intake
+    this.registerObsidianProtocolHandler("cdh-deal-hub", async (params) => {
+      const action = params.action || "hub";
+      if (action === "intake") {
+        this.openIntakeModal({
+          company: params.company,
+          date: params.date,
+        });
+      } else if (action === "search") {
+        const view = await this.activateHubView();
+        view?.focusSearch(params.q || "");
+      } else if (action === "agenda" || action === "today") {
+        const view = await this.activateHubView();
+        view?.switchTab(action);
+      } else {
+        await this.activateHubView();
+      }
+    });
+
+    // Commands & Hotkeys
+    this.addCommand({
+      id: "open-cdh-deal-hub",
+      name: "打开工作台 (Deal Hub / Everything Hub)",
+      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "d" }],
+      callback: () => {
+        this.activateHubView();
+      },
+    });
+
+    this.addCommand({
+      id: "open-cdh-today",
+      name: "打开今日工作简报",
+      callback: async () => (await this.activateHubView())?.switchTab("today"),
+    });
+
+    this.addCommand({
+      id: "open-cdh-intake-modal",
+      name: mobile ? "拍照、选文件或记录到 Inbox" : "上传笔记或资料并选择归档助手",
+      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "u" }],
+      callback: () => {
+        this.openIntakeModal();
+      },
+    });
+
+    this.addCommand({
+      id: "open-cdh-quick-switcher",
+      name: "快捷检索公司实体与笔记 (Quick Deal Switcher)",
+      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "k" }],
+      callback: () => {
+        this.openQuickSwitcher();
+      },
+    });
+
+    this.addCommand({
+      id: "open-cdh-hub-search",
+      name: "打开多维检索台并聚焦搜索框",
+      callback: async () => {
+        const view = await this.activateHubView();
+        view?.focusSearch();
+      },
+    });
+
+    this.addCommand({
+      id: "open-cdh-agenda",
+      name: "打开日程与今日待办",
+      callback: async () => {
+        const view = await this.activateHubView();
+        view?.switchTab("agenda");
+      },
+    });
+
+    this.addCommand({
+      id: "reindex-cdh-hub",
+      name: "重新构建索引并刷新日程与设备记录",
+      callback: () => void this.refreshHub(),
+    });
+
+    this.addCommand({ id: "hub-device-status", name: "设备与同步", callback: () => this.openDevicePanel() });
+    this.addSettingTab(new CdhDealHubSettingTab(this.app, this));
+
+    // Boot after Obsidian layout & metadataCache are ready
+    this.app.workspace.onLayoutReady(() => {
+      if (this.closed) return;
+      this.updateHubLabel();
+      void this.reindexAll();
+      void this.refreshSources();
+      const foreground = () => {
+        if (document.hidden || this.closed || !this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
+        if (Date.now() - this.lastRefresh > (mobile ? 5000 : 60_000)) void this.refreshSources();
+      };
+      this.registerDomEvent(document, "visibilitychange", foreground);
+      this.registerDomEvent(window, "focus", foreground);
+      this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
+        if (leaf?.view.getViewType() === VIEW_TYPE_HUB) foreground();
+      }));
+      this.registerInterval(window.setInterval(() => {
+        if (this.closed || (mobile && (document.hidden || this.app.workspace.activeLeaf?.view.getViewType() !== VIEW_TYPE_HUB))) return;
+        if (mobile || Date.now() - this.lastRefresh >= 295_000) void this.refreshSources();
+        else void this.pullDevices();
+      }, 60_000));
+
+      if (this.settings.openOnStartup) {
+        void this.activateHubView();
+      }
+    });
+
+    // Incremental watchers
+    this.registerEvent(this.app.workspace.on("file-open", file => {
+      if (!file || file.extension !== "md") return;
+      const note = this.engine.getNote(file.path);
+      if (!note || note.isIndexOrUtility) return;
+      this.work.visit("note", file.path);
+      this.engine.trigger("recents-updated");
+    }));
+    this.registerEvent(
+      this.app.metadataCache.on("changed", (file) => {
+        this.queueUpsert(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("create", (file) => {
+        if (file instanceof TFile) this.queueUpsert(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("modify", file => {
+        if (file instanceof TFile && (file.extension !== "md" || this.isSyncFile(file.path))) this.queueUpsert(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("delete", (file: TAbstractFile) => {
+        if (this.isSyncFile(file.path)) return;
+        this.activity.movePath(file.path);
+        this.workspaceMemory?.movePath(file.path);
+        this.meetings.movePath(file.path);
+        if (file instanceof TFile) this.queueRemoval(file.path);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+        if (this.isSyncFile(oldPath) && this.isSyncFile(file.path)) {
+          if (file instanceof TFile) this.queueUpsert(file);
+          return;
+        }
+        this.activity.movePath(oldPath, file.path);
+        this.workspaceMemory?.movePath(oldPath, file.path);
+        this.meetings.movePath(oldPath, file.path);
+        if (file instanceof TFile) {
+          this.queueRemoval(oldPath);
+          this.queueUpsert(file);
+        }
+      })
+    );
+  }
+
+  private registerDesktopTools(): void {
+    this.addRibbonIcon("radar", "打开关联笔记与附件", () => void this.activateRadarView());
+    this.addCommand({ id: "open-cdh-radar", name: "打开右侧伴随雷达（同公司跨成员纪要）", callback: () => void this.activateRadarView() });
+    this.addCommand({ id: "open-claudian-from-hub", name: "打开 Claudian 侧边栏", callback: () => openClaudianSidebar(this.app) });
+    const hub = this.addStatusBarItem();
+    hub.addClass("cdh-statusbar-btn");
+    setIcon(hub.createSpan(), "layers");
+    this.hubStatusLabel = hub.createSpan();
+    this.updateHubLabel();
+    hub.setAttribute("aria-label", `打开工作台 (${shortcut("D")})`);
+    hub.addEventListener("click", () => void this.activateHubView());
+    const intake = this.addStatusBarItem();
+    intake.addClass("cdh-statusbar-btn", "is-accent");
+    setIcon(intake.createSpan(), "plus");
+    intake.createSpan({ text: "归档笔记" });
+    intake.setAttribute("aria-label", `上传会议纪要或资料 (${shortcut("U")})`);
+    intake.addEventListener("click", () => this.openIntakeModal());
+  }
+
+  get work(): WorkspaceMemory {
+    const mode = this.getVaultMode();
+    if (!this.workspaceMemory || this.workspaceMemory.mode !== mode) {
+      this.workspaceMemory?.flush();
+      this.workspaceMemory = new WorkspaceMemory(this.app, mode);
+    }
+    return this.workspaceMemory;
+  }
+
+  public refreshMeetingLinks(immediate = false): void {
+    this.meetings.apply(this.calendarData.events, this.engine);
+    this.engine.trigger("calendar-updated", immediate);
+  }
+
+  public updateHubLabel(): void {
+    this.hubStatusLabel?.setText(this.getVaultMode() === "general" ? "Everything Hub" : "Deal Hub");
+  }
+
+  onunload(): void {
+    if (this.flushTimer) window.clearTimeout(this.flushTimer);
+    this.closed = true;
+    this.pendingFiles.clear();
+    this.removedPaths.clear();
+    this.preview = undefined;
+    if (this.incomingTimer) window.clearTimeout(this.incomingTimer);
+    this.calendarRequest++;
+    this.activity?.flush();
+    this.workspaceMemory?.flush();
+    this.engine?.dispose();
+  }
+
+  public async refreshHub(): Promise<void> {
+    await this.reindexAll();
+    if (!this.closed) await this.refreshSources(true);
+  }
+
+  private async refreshSources(manual = false): Promise<void> {
+    this.lastRefresh = Date.now();
+    await Promise.all([this.pullDevices(manual), this.refreshCalendar(manual)]);
+  }
+
+  public async refreshCalendar(showNotice = false): Promise<void> {
+    const request = ++this.calendarRequest;
+    const data = this.feed.readsMac ? await fetchMacCalendarEvents(this.engine, 7, 14) : await this.feed.read(this.engine, showNotice);
+    if (request !== this.calendarRequest || this.closed) return;
+    const now = Date.now();
+    const previous = this.calendarData;
+    const same = !macCalendar && !showNotice && previous.error === data.error &&
+      new Date(this.calendarClock).toDateString() === new Date(now).toDateString() &&
+      previous.events.length === data.events.length && previous.events.every((event, i) => {
+        const next = data.events[i];
+        return event.id === next.id && event.startMs === next.startMs && event.endMs === next.endMs &&
+          event.isToday === next.isToday && event.isPast === next.isPast && event.startLocal === next.startLocal &&
+          event.endLocal === next.endLocal && event.allDay === next.allDay && event.summary === next.summary &&
+          event.meetingUrl === next.meetingUrl && event.matchedCompany === next.matchedCompany &&
+          event.isWorkMeeting === next.isWorkMeeting && event.isHoliday === next.isHoliday &&
+          (event.startMs <= this.calendarClock) === (next.startMs <= now);
+      });
+    this.calendarClock = now;
+    if (same) {
+      previous.fetchedAt = data.fetchedAt;
+      this.engine.trigger("calendar-clock");
+      return;
+    }
+    this.calendarData = data;
+    this.refreshMeetingLinks();
+    if (this.feed.publishing && this.getVaultMode() === "general") await this.feed.publish(data);
+    if (showNotice && !this.closed && request === this.calendarRequest) {
+      const count = data.events.filter(e => !this.settings.hideHolidayCalendars || !e.isHoliday).length;
+      const description = this.feed.describe(data.fetchedAt);
+      new Notice(!this.feed.available ? "已刷新本库的索引与行动" : data.error ||
+        (macCalendar ? description || `已读取 Mac 日历：${count} 条近期日程` : `${description} · ${count} 场工作会议`));
+    }
+  }
+
+  public openIntakeModal(prefill: IntakePrefill = {}): void {
+    new IntakeDropzoneModal(this, prefill).open();
+  }
+
+  public getVaultMode(): VaultMode {
+    if (this.settings.vaultMode === "cdh" || this.settings.vaultMode === "general") {
+      return this.settings.vaultMode;
+    }
+    return this.profile.team ? "cdh" : "general";
+  }
+
+  public getEffectiveStage(company: CompanyEntity): BoardStage {
+    const mode = this.getVaultMode();
+    const stage = this.settings.stageOverrides[company.key] || entityToDefaultStage(company, mode);
+    // Legacy personal overrides can refer to the former standalone Quant lane.
+    return mode === "general" && stage === "sourcing" ? "dropped" : stage;
+  }
+
+  public isStageOverridden(company: CompanyEntity): boolean {
+    const ov = this.settings.stageOverrides[company.key];
+    if (!ov) return false;
+    return this.getEffectiveStage(company) !== entityToDefaultStage(company, this.getVaultMode());
+  }
+
+  public async setCompanyStage(
+    company: CompanyEntity,
+    newStage: BoardStage
+  ): Promise<{ prevStage: BoardStage; hadOverride: boolean }> {
+    const prevStage = this.getEffectiveStage(company);
+    const hadOverride = Object.hasOwn(this.settings.stageOverrides, company.key);
+    await this.changeStage(company.key, newStage === entityToDefaultStage(company, this.getVaultMode()) ? undefined : newStage);
+    this.work.stage(company.key, prevStage, newStage);
+    return { prevStage, hadOverride };
+  }
+
+  private changeStage(key: string, stage?: BoardStage): Promise<void> {
+    const expected = this.settings.stageOverrides[key];
+    return this.updateShared(current => {
+      if (current.stageOverrides[key] !== expected) throw new Error("看板位置已更新，请重新选择。");
+      const stageOverrides = { ...current.stageOverrides };
+      if (stage) stageOverrides[key] = stage;
+      else delete stageOverrides[key];
+      return { stageOverrides };
+    });
+  }
+
+  public async restoreCompanyStage(key: string, prevStage: BoardStage, hadOverride: boolean, target: BoardStage): Promise<void> {
+    const company = this.engine.getCompany(key);
+    if (!company || this.getEffectiveStage(company) !== target) throw new Error("看板位置已更新，不能撤销其他设备的操作。");
+    await this.changeStage(key, hadOverride ? prevStage : undefined);
+    this.work.undoStage(key, prevStage);
+  }
+
+  public resetStages(): Promise<void> {
+    return this.updateShared(() => ({ stageOverrides: {} }));
+  }
+
+  public isCompanyPinned(companyKey: string): boolean {
+    return this.settings.pinnedCompanies.includes(companyKey);
+  }
+
+  public async togglePinCompany(key: string): Promise<boolean> {
+    const pinned = !this.isCompanyPinned(key);
+    await this.updateShared(({ pinnedCompanies }) => ({ pinnedCompanies: pinned
+      ? pinnedCompanies.includes(key) ? pinnedCompanies : [...pinnedCompanies, key]
+      : pinnedCompanies.filter(k => k !== key) }));
+    return pinned;
+  }
+
+  public getCompanyMemo(companyKey: string): string {
+    return this.settings.companyMemos[companyKey] || "";
+  }
+
+  public setCompanyMemo(key: string, memo: string, expected: string): Promise<void> {
+    return this.updateShared(current => {
+      const text = memo.trim();
+      if (this.getCompanyMemo(key) === text) return {};
+      if (this.getCompanyMemo(key) !== expected) throw new Error("备忘已有新版本。已保留草稿，请先对照两版内容。");
+      const companyMemos = { ...current.companyMemos };
+      if (text) companyMemos[key] = text;
+      else delete companyMemos[key];
+      return { companyMemos };
+    });
+  }
+
+  public updateFollowUp(key: string, edit: FollowUpEdit): Promise<void> {
+    return this.updateShared(current => {
+      const name = this.engine.getCompany(key)?.name ?? edit.previous?.project ?? key;
+      const actions = editActions(current.followUps[key] ?? [], name, edit);
+      const followUps = { ...current.followUps };
+      if (actions.length) followUps[key] = actions;
+      else delete followUps[key];
+      return { followUps };
+    });
+  }
+
+  public getMovableFileCount(company: CompanyEntity, targetStage: BoardStage): number {
+    if (mobile || this.getVaultMode() === "general") return 0;
+    return buildCompanyMovePlan(this.app, company, targetStage, this.profile).length;
+  }
+
+  public openFolderMoveModal(
+    company: CompanyEntity,
+    targetStage: BoardStage,
+    onDone?: () => void
+  ): void {
+    const mode = this.getVaultMode();
+    if (mobile || mode === "general") {
+      new Notice("此设备或工作台仅调整看板位置，不移动文件。");
+      return;
+    }
+    const plan = buildCompanyMovePlan(this.app, company, targetStage, this.profile);
+    if (plan.length === 0) {
+      new Notice(`「${company.name}」的文件已在 ${getStageMeta(mode, targetStage).folderName} 或暂无可移动文件。`);
+      return;
+    }
+    new FolderMoveConfirmModal(this.app, company, targetStage, plan, async () => {
+      await this.reindexAll();
+      const indexed = this.engine.getCompany(company.key);
+      // Partial moves and skipped files must not undo the user's chosen board position.
+      if (indexed && this.settings.stageOverrides[company.key] === targetStage &&
+          entityToDefaultStage(indexed, this.getVaultMode()) === targetStage) {
+        void this.changeStage(company.key).catch(() => new Notice("目录已移动，看板位置未清除。请刷新后检查。"));
+      }
+      onDone?.();
+    }).open();
+  }
+
+  public reindexAll(): Promise<void> {
+    if (this.rebuilding) return this.rebuilding;
+    const start = async () => {
+      if (this.flushing) await this.flushing;
+      if (this.closed) return;
+      this.pendingFiles.clear();
+      this.removedPaths.clear();
+      await this.engine.buildMetadataIndex();
+    };
+    this.rebuilding = start().finally(() => {
+      this.rebuilding = undefined;
+      this.scheduleChanges();
+    });
+    return this.rebuilding;
+  }
+
+  private queueRemoval(path: string): void {
+    if (!this.engine.isMetadataReady && !this.rebuilding) return;
+    this.removedPaths.add(path);
+    this.scheduleChanges();
+  }
+
+  private isSyncFile(path: string): boolean {
+    return path.startsWith(`${PERSONAL_DIR}/`) || TEAM_SYNC_PATH.test(path);
+  }
+
+  private queueUpsert(file: TFile): void {
+    if (!this.engine.isMetadataReady && !this.rebuilding) return;
+    if (this.isSyncFile(file.path)) {
+      if (this.incomingTimer) window.clearTimeout(this.incomingTimer);
+      this.incomingTimer = window.setTimeout(() => {
+        if (this.closed || document.hidden) return;
+        void this.pullDevices();
+        if (!macCalendar && this.feed.available) void this.refreshCalendar();
+      }, 900);
+      return;
+    }
+    this.pendingFiles.add(file);
+    this.scheduleChanges();
+  }
+
+  private scheduleChanges(): void {
+    if (this.rebuilding || this.flushing || this.closed || this.flushTimer !== null ||
+        !(this.pendingFiles.size || this.removedPaths.size)) return;
+    this.flushTimer = window.setTimeout(() => {
+      this.flushTimer = null;
+      if (this.rebuilding || this.closed || !(this.pendingFiles.size || this.removedPaths.size)) return;
+      const files = this.pendingFiles, paths = this.removedPaths;
+      this.pendingFiles = new Set();
+      this.removedPaths = new Set();
+      this.flushing = this.engine.upsertFiles(files, paths).then(() => {
+        if (this.feed.readsMac && !this.closed) void this.refreshCalendar();
+      }).finally(() => {
+        this.flushing = undefined;
+        this.scheduleChanges();
+      });
+    }, 300);
+  }
+
+  /** Reuse only our own last preview, never a pinned tab, a closed leaf or a
+   * tab the user has since navigated elsewhere. Modifier clicks stay explicit. */
+  public async openMobileNote(file: TFile, newTab = false): Promise<void> {
+    const workspace = this.app.workspace;
+    const prev = newTab ? undefined : this.preview;
+    const leaf = prev?.leaf.deref();
+    if (leaf && prev && workspace.getLeavesOfType(prev.type).includes(leaf)) {
+      const state = leaf.getViewState();
+      if (!state.pinned && state.state?.file === prev.path) {
+        if (prev.path !== file.path) await leaf.openFile(file);
+        this.preview = { leaf: prev.leaf, path: file.path, type: leaf.getViewState().type };
+        await workspace.revealLeaf(leaf);
+        return;
+      }
+    }
+    const next = workspace.getLeaf("tab");
+    await next.openFile(file);
+    if (!newTab) this.preview = { leaf: new WeakRef(next), path: file.path, type: next.getViewState().type };
+  }
+
+  public openDevicePanel(): void {
+    new DevicePanel(this).open();
+  }
+
+  public openQuickSwitcher(): void {
+    new QuickEntityModal(this).open();
+  }
+
+  public async activateHubView(): Promise<DealHubView | null> {
+    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB);
+    if (existing.length > 0) {
+      await this.app.workspace.revealLeaf(existing[0]);
+      return existing[0].view as DealHubView;
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: VIEW_TYPE_HUB, active: true });
+    this.app.workspace.revealLeaf(leaf);
+    return leaf.view as DealHubView;
+  }
+
+  public async activateRadarView(): Promise<ContextRadarView | null> {
+    if (mobile) return null;
+    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_RADAR);
+    if (existing.length > 0) {
+      this.app.workspace.revealLeaf(existing[0]);
+      return existing[0].view as ContextRadarView;
+    }
+    const rightLeaf = this.app.workspace.getRightLeaf(false);
+    if (!rightLeaf) return null;
+    await rightLeaf.setViewState({ type: VIEW_TYPE_RADAR, active: true });
+    this.app.workspace.revealLeaf(rightLeaf);
+    return rightLeaf.view as ContextRadarView;
+  }
+
+  private get devicePrefs(): string | undefined {
+    if (mobile) return "cdh-deal-hub:mobile-settings";
+    if (!macCalendar) return "cdh-deal-hub:desktop-settings";
+  }
+
+  async loadSettings(): Promise<void> {
+    const loaded = (this.devicePrefs ? this.app.loadLocalStorage(this.devicePrefs) : await this.loadData()) || {};
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...loaded,
+      enableFullTextIndex: !mobile && loaded.enableFullTextIndex !== false,
+      stageOverrides: { ...(loaded.stageOverrides || {}) },
+      pinnedCompanies: Array.isArray(loaded.pinnedCompanies) ? [...loaded.pinnedCompanies] : [],
+      companyMemos: { ...(loaded.companyMemos || {}) },
+      followUps: { ...(loaded.followUps || {}) },
+    };
+  }
+
+  // Remote merges and user writes must observe each other, even when a blur
+  // and a tap occur together. Never publish a failed local write to a view.
+  private enqueue(write: () => Promise<void>): Promise<void> {
+    this.saveQueue = this.saveQueue.then(write, write);
+    return this.saveQueue;
+  }
+
+  private async storeLocal(data: PluginSettings): Promise<void> {
+    if (this.devicePrefs) this.app.saveLocalStorage(this.devicePrefs, data);
+    else await this.saveData(data);
+  }
+
+  saveSettings(): Promise<void> {
+    return this.enqueue(() => this.storeLocal(this.devices.enabled ? { ...this.settings, ...this.original } : this.settings));
+  }
+
+  private updateShared(update: (before: SharedState) => Partial<SharedState>): Promise<void> {
+    return this.enqueue(async () => {
+      const changes = update(this.settings);
+      if (!Object.keys(changes).length) return;
+      if (this.devices.enabled) await this.devices.commit(this.settings, { ...sharedFields(this.settings), ...changes });
+      else {
+        await this.storeLocal({ ...this.settings, ...changes });
+        Object.assign(this.settings, changes);
+        this.original = sharedFields(this.settings);
+      }
+    });
+  }
+
+  pullDevices(force = false): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.closed && await this.devices.refresh(this.settings, force) && !this.closed) this.engine.trigger("device-updated");
+    });
+  }
+
+  pairDevice(code?: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.devices.pair(this.settings, code);
+      this.engine.trigger("device-updated");
+    });
+  }
+
+  pauseDevices(paused: boolean): Promise<void> {
+    return this.enqueue(async () => {
+      this.devices.setPaused(paused);
+      if (!paused && await this.devices.refresh(this.settings, true)) this.engine.trigger("device-updated");
+    });
+  }
+
+  resolveDevice(conflict: Conflict, actor: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.devices.resolve(this.settings, conflict, actor);
+      this.engine.trigger("device-updated");
+    });
+  }
+}
+
+class CdhDealHubSettingTab extends PluginSettingTab {
+  plugin: CdhDealHubPlugin;
+
+  constructor(app: App, plugin: CdhDealHubPlugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl("h2", { text: "Deal / Vault Hub 设置" });
+    deviceSettings(this.plugin, containerEl, () => this.display());
+
+    if (!mobile) new Setting(containerEl)
+      .setName("工作台模式")
+      .setDesc("按当前库的目录识别个人工作台或团队看板。切换视图不会启用跨设备同步，也不会改动文件。")
+      .addDropdown((d) =>
+        d
+          .addOption("auto", "自动识别（推荐）")
+          .addOption("cdh", "CDH 投资团队模式")
+          .addOption("general", "全库通用模式（Eigen + Quant + 投资）")
+          .setValue(this.plugin.settings.vaultMode)
+          .onChange(async (v) => {
+            this.plugin.settings.vaultMode = v as VaultModeSetting;
+            this.plugin.updateHubLabel();
+            await this.plugin.saveSettings();
+            this.plugin.engine.trigger("index-updated");
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("启动时打开工作台")
+      .setDesc(mobile ? "也可在命令面板搜索「打开工作台」。" : `也可点击状态栏，或按 ${shortcut("D")} 打开。`)
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.openOnStartup).onChange(async (v) => {
+          this.plugin.settings.openOnStartup = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    if (this.plugin.feed.available) new Setting(containerEl)
+      .setName("在看板显示近期日程")
+      .setDesc("一眼看到今天及近期的项目会议、库内历史纪要命中和待归档提醒。")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showCalendarStripOnBoard).onChange(async (v) => {
+          this.plugin.settings.showCalendarStripOnBoard = v;
+          await this.plugin.saveSettings();
+          this.plugin.engine.trigger("calendar-updated");
+        })
+      );
+
+    if (this.plugin.feed.readsMac) new Setting(containerEl)
+      .setName("隐藏节假日 / 生日日历")
+      .setDesc("过滤 UK Holidays、Facebook Birthdays 等非工作日程。")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.hideHolidayCalendars).onChange(async (v) => {
+          this.plugin.settings.hideHolidayCalendars = v;
+          await this.plugin.saveSettings();
+          this.plugin.engine.trigger("calendar-updated");
+        })
+      );
+
+    if (!mobile) new Setting(containerEl)
+      .setName("启用按需正文检索")
+      .setDesc("输入关键词后才分批读取笔记开头。清空关键词、退出最后一个检索窗口或闲置 3 分钟会释放索引。")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.enableFullTextIndex).onChange(async (v) => {
+          this.plugin.settings.enableFullTextIndex = v;
+          await this.plugin.saveSettings();
+          await this.plugin.reindexAll();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("单篇笔记检索中包含索引页/工作台页")
+      .setDesc("默认隐藏各目录的「索引.md」「工作台.md」。")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showIndexUtilityNotesInSearch).onChange(async (v) => {
+          this.plugin.settings.showIndexUtilityNotesInSearch = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    if (mobile) return;
+    const overrideCount = Object.keys(this.plugin.settings.stageOverrides).length;
+    let armed = false;
+    new Setting(containerEl)
+      .setName(`重置手动调整的看板位置（${overrideCount} 项）`)
+      .setDesc("恢复按目录和标签分列。不移动文件，不修改置顶或备忘。")
+      .addButton((b) =>
+        b.setButtonText("全部重置").setWarning().setDisabled(overrideCount === 0)
+          .onClick(async () => {
+            if (!armed) {
+              armed = true;
+              b.setButtonText(`确认重置 ${overrideCount} 项`);
+              b.buttonEl.ownerDocument.defaultView!.setTimeout(() => {
+                armed = false;
+                b.setButtonText("全部重置");
+              }, 5000);
+              return;
+            }
+            b.setDisabled(true);
+            try { await this.plugin.resetStages(); }
+            catch (error) {
+              new Notice(error instanceof Error ? error.message : "未能重置看板位置。");
+              b.setDisabled(false);
+              return;
+            }
+            new Notice("已清除所有看板阶段覆写");
+            this.plugin.engine.trigger("index-updated");
+            this.display();
+          })
+      );
+  }
+}

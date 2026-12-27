@@ -1,0 +1,12 @@
+node_modules/
+main.js
+*.js.map
+*.tsbuildinfo
+*.zip
+*.log
+.DS_Store
+.env*
+.obsidian/
+HANDOVER.md
+data.json
+calendar.json

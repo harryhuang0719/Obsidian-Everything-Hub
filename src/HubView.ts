@@ -1,0 +1,3993 @@
+import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, clearFilters, hasCriteria, isQuiet } from "./board";
+import { IntakeForm } from "./IntakeModal";
+import { FollowUpView } from "./FollowUpView";
+import { ActivityFeed } from "./ActivityFeed";
+import { eigenHeadline, eigenUpdates } from "./eigen";
+import { MeetingReviewModal, pendingMeeting, reviewLabel } from "./meetingArchive";
+import type { BoardPosition } from "./workspaceMemory";
+import { LaneLayout } from "./laneLayout";
+import { changeSummary, dueLabel } from "./workflow";
+import { actionable, formatFileSize, localDay, renderBatch } from "./ui";
+import { CalendarEventItem } from "./calendarService";
+import { macCalendar, mobile, phone, modKey, shortcut } from "./runtime";
+import { safeMeetingUrl } from "./calendarSnapshot";
+import {
+  buildArchivalPrompt,
+  buildCompanyBriefPrompt,
+  buildMeetingPrepPrompt,
+  openClaudianSidebar,
+  sendPromptToAssistant,
+} from "./claudianBridge";
+import { VaultIndexEngine } from "./indexEngine";
+import type CdhDealHubPlugin from "./main";
+import {
+  BUCKET_META,
+  BoardStage,
+  BucketId,
+  CANONICAL_SECTORS,
+  CompanyEntity,
+  DOC_TYPE_LABELS,
+  DocTypeCategory,
+  GENERAL_SECTORS,
+
+  MemberId,
+  SPACE_LIST,
+  SPACE_META,
+  SearchFilter,
+  SearchCompanyHit,
+  SpaceId,
+  getBoardStageOrder,
+  getStageMeta,
+} from "./types";
+
+export const VIEW_TYPE_HUB = "cdh-deal-hub-view";
+
+export type TabId = "today" | "board" | "agenda" | "search" | "team" | "archive";
+type BoardSubMode = "kanban" | "sectors";
+type ArchiveFeedFilter = "all" | "owner" | "attachments" | "review" | "eigen" | "quant" | "deals";
+
+const INITIAL_SEARCH: SearchFilter = {
+  query: "", bucket: "all", member: "all", space: "all", sector: "all", subsector: "all",
+  docType: "all", days: 0, onlyNeedsReview: false, groupByCompany: true,
+};
+
+interface ActionToastState {
+  companyKey: string;
+  companyName: string;
+  targetStage: BoardStage;
+  prevStage: BoardStage;
+  hadOverride: boolean;
+  movableCount: number;
+}
+
+function addSvgIcon(parent: HTMLElement, iconName: string, cls = "cdh-svg"): HTMLElement {
+  const span = parent.createSpan({ cls });
+  setIcon(span, iconName);
+  return span;
+}
+
+function highlightText(container: HTMLElement, text: string, query: string): void {
+  container.empty();
+  if (!query.trim()) {
+    container.setText(text);
+    return;
+  }
+  const terms = query
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 1)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!terms.length) {
+    container.setText(text);
+    return;
+  }
+  const re = new RegExp(`(${terms.join("|")})`, "gi");
+  const parts = text.split(re);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    if (i % 2 === 1) {
+      container.createEl("mark", { text: part, cls: "cdh-mark" });
+    } else {
+      container.appendText(part);
+    }
+  }
+}
+
+function formatTimeAgo(ms: number): string {
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}分钟前`;
+  if (diff < 86400_000) return `${Math.floor(diff / 3600_000)}小时前`;
+  const days = Math.floor(diff / 86400_000);
+  if (days < 30) return `${days}天前`;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function memberInitial(m: MemberId): string {
+  if (m === "Team") return "组";
+  return m.charAt(0).toUpperCase();
+}
+
+function isoDateOffset(offsetDays: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return localDay(d);
+}
+
+function formatWeekdayShort(dateStr: string): string {
+  const d = new Date(`${dateStr}T00:00:00`);
+  return ["日", "一", "二", "三", "四", "五", "六"][d.getDay()] || "";
+}
+
+function formatWeekdayLabel(dateStr: string): string {
+  const today = isoDateOffset(0);
+  const tomorrow = isoDateOffset(1);
+  const yesterday = isoDateOffset(-1);
+  const wk = `周${formatWeekdayShort(dateStr)}`;
+  if (dateStr === today) return `今天 · ${dateStr.slice(5)} ${wk}`;
+  if (dateStr === tomorrow) return `明天 · ${dateStr.slice(5)} ${wk}`;
+  if (dateStr === yesterday) return `昨天 · ${dateStr.slice(5)} ${wk}`;
+  return `${dateStr.slice(5)} ${wk}`;
+}
+
+function formatRelativeDay(ev: CalendarEventItem): string {
+  const today = isoDateOffset(0);
+  const tomorrow = isoDateOffset(1);
+  const yesterday = isoDateOffset(-1);
+  if (ev.dateStr === today) {
+    const now = Date.now();
+    if (!ev.allDay && now >= ev.startMs && now <= ev.endMs) return "进行中";
+    if (!ev.allDay && ev.startMs > now) {
+      const mins = Math.round((ev.startMs - now) / 60000);
+      if (mins < 60) return `${mins}分钟后`;
+      const hrs = Math.round(mins / 60);
+      if (hrs <= 12) return `${hrs}小时后`;
+    }
+    return "今天";
+  }
+  if (ev.dateStr === tomorrow) return "明天";
+  if (ev.dateStr === yesterday) return "昨天";
+  const diffDays = Math.round(
+    (Date.parse(`${ev.dateStr}T00:00:00`) - Date.parse(`${today}T00:00:00`)) / 86400_000
+  );
+  if (diffDays > 1) return `${diffDays}天后`;
+  if (diffDays < -1) return `${Math.abs(diffDays)}天前`;
+  return ev.dateStr.slice(5);
+}
+
+function detectPlatformOrLocation(ev: CalendarEventItem): { label: string; isOnline: boolean } | null {
+  const hay = `${ev.meetingUrl} ${ev.location}`.toLowerCase();
+  if (hay.includes("meeting.tencent.com")) return { label: "腾讯会议", isOnline: true };
+  if (hay.includes("teams.microsoft.com") || hay.includes("microsoft teams"))
+    return { label: "Teams", isOnline: true };
+  if (hay.includes("zoom.us")) return { label: "Zoom", isOnline: true };
+  if (hay.includes("feishu.cn") || hay.includes("larksuite.com"))
+    return { label: "飞书会议", isOnline: true };
+  if (ev.meetingUrl) return { label: "线上会议", isOnline: true };
+  if (ev.location) {
+    const clean = ev.location.replace(/\s+/g, " ").trim();
+    return { label: clean.length > 18 ? clean.slice(0, 18) + "…" : clean, isOnline: false };
+  }
+  return null;
+}
+
+function renderWeeklyBarsSvg(parent: HTMLElement, weeklyCounts: number[]): void {
+  const maxVal = Math.max(1, ...weeklyCounts);
+  const w = 78;
+  const h = 20;
+  const barW = 4.5;
+  const gap = 2;
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("width", String(w));
+  svg.setAttribute("height", String(h));
+  svg.classList.add("cdh-sparkline");
+
+  weeklyCounts.forEach((cnt, idx) => {
+    const barH = cnt === 0 ? 2 : Math.max(4, Math.round((cnt / maxVal) * (h - 2)));
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    rect.setAttribute("x", String(idx * (barW + gap)));
+    rect.setAttribute("y", String(h - barH));
+    rect.setAttribute("width", String(barW));
+    rect.setAttribute("height", String(barH));
+    rect.setAttribute("rx", "2");
+    rect.classList.add("cdh-spark-bar");
+    if (cnt === 0) rect.classList.add("is-zero");
+    else if (idx >= weeklyCounts.length - 4) rect.classList.add("is-recent");
+    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    title.textContent = `${12 - idx}周前：${cnt} 篇`;
+    rect.appendChild(title);
+    svg.appendChild(rect);
+  });
+
+  parent.appendChild(svg);
+}
+
+export class DealHubView extends ItemView {
+  private plugin: CdhDealHubPlugin;
+  private engine: VaultIndexEngine;
+
+  private activeTab: TabId = "board";
+  private boardSubMode: BoardSubMode = "kanban";
+  private teamDays = 30;
+  private archiveFeedFilter: ArchiveFeedFilter = "all";
+  private selectedCompanyKey: string | null = null;
+  private boardFilters = clearFilters();
+  private boardSort: BoardSort = "recent";
+  private compact = false;
+  private calendarStripCollapsed = false;
+  private todayCalendarCollapsed = false;
+  private laneLimits = new Map<BoardStage, number>();
+  private laneLayout!: LaneLayout;
+  private boardDay = "";
+  private memoDrafts = new Map<string, string>();
+  private memoBases = new Map<string, string>();
+  private phoneLane?: BoardStage;
+  private archiveSection: "capture" | "queue" | "history" = "capture";
+  private phoneSpace: SpaceId | "CodingDaily" = "Eigen";
+  private feedExpanded = false;
+  private pendingPaint = false;
+  private lastScroll = 0;
+  private viewportFrame = 0;
+  private paneObserver?: ResizeObserver;
+  private detailTimer?: number;
+  private returnFocus: HTMLElement | null = null;
+  private drawerHistory: string[] = [];
+  private detailTab: "notes" | "files" | "review" | "updates" = "notes";
+  private detailQuery = "";
+  private actions: FollowUpView;
+  private activityFeed: ActivityFeed;
+  private boardFocus = false;
+  private eigenRecent = false;
+  private pendingBoardRestore = false;
+  private searchPage = 1;
+  private searchTop = 0;
+  private positionTimer?: number;
+  private tabTops = new Map<TabId, number>();
+  private agendaScope: "all" | "upcoming" | "pending" | "actions" = "all";
+  private inboxQuery = "";
+  private archiveDays = 30;
+  private filtersExpanded = false;
+  private searchBodyEnabled = true;
+  private railObserver?: ResizeObserver;
+  private snippets?: IntersectionObserver;
+  private archiveForms = new Map<string, IntakeForm>();
+  private renderedTab?: TabId;
+  private viewMode?: string;
+  private refreshResults?: () => void;
+  private searchTimer: number | null = null;
+  private boardTimer: number | null = null;
+
+  private heatmapSelectedSector: string | null = null;
+  private heatmapSelectedSubsector = "all";
+  private agendaSelectedDate: string | null = null;
+  private draggedCompanyKey: string | null = null;
+
+  private toastState: ActionToastState | null = null;
+  private toastTimer: number | null = null;
+
+  private filter: SearchFilter = { ...INITIAL_SEARCH };
+
+  private rootEl!: HTMLElement;
+  private statusBadgeEl!: HTMLElement;
+  private bodyEl!: HTMLElement;
+  private backdropEl!: HTMLElement;
+  private drawerEl!: HTMLElement;
+  private toastEl!: HTMLElement;
+  private searchInputEl: HTMLInputElement | null = null;
+  private renderTimer: number | null = null;
+
+  constructor(leaf: WorkspaceLeaf, plugin: CdhDealHubPlugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.engine = plugin.engine;
+    this.actions = new FollowUpView(plugin, key => this.openCompanyDrawer(key), () => this.openAgenda("actions"), () => {
+      this.boardFilters = clearFilters();
+      this.focusLane(null);
+      this.bodyEl.querySelector<HTMLInputElement>(".cdh-board-search-input")?.focus();
+    }, path => void this.openNoteFile(path, !mobile));
+    this.activityFeed = new ActivityFeed(plugin, key => this.openCompanyDrawer(key),
+      (path, newTab) => this.openNoteFile(path, newTab), (key, item) => {
+        const started = this.actions.start(key, { path: item.path, label: item.label, mtime: item.mtime });
+        this.openCompanyDrawer(key);
+        const input = this.drawerEl.querySelector<HTMLInputElement>(".cdh-action-text");
+        input?.focus();
+        if (started) input?.select();
+      });
+  }
+
+  getViewType(): string {
+    return VIEW_TYPE_HUB;
+  }
+
+  getDisplayText(): string {
+    return this.plugin.getVaultMode() === "general" ? "Everything Hub" : "CDH Deal Hub";
+  }
+
+  getIcon(): string {
+    return "layout-dashboard";
+  }
+
+  async onOpen(): Promise<void> {
+    const container = this.containerEl.children[1] as HTMLElement;
+    container.empty();
+    container.addClass("cdh-hub-container");
+    container.toggleClass("cdh-mobile", mobile);
+    container.toggleClass("cdh-phone", phone);
+    this.rootEl = container;
+    const pref = this.app.loadLocalStorage?.("cdh-deal-hub:display");
+    this.compact = pref?.compact === true;
+    this.calendarStripCollapsed = pref?.calendarCollapsed ?? phone;
+    if (Object.hasOwn(SORT_LABELS, pref?.sort)) this.boardSort = pref.sort;
+    this.registerDomEvent(container, "keydown", (event) => this.onHubKey(event));
+    this.registerDomEvent(container.ownerDocument, "keydown", event => {
+      // Clicking blank canvas leaves focus on the host document, not inside this view.
+      if (event.target === container.ownerDocument.body && this.app.workspace.activeLeaf === this.leaf &&
+          !container.ownerDocument.querySelector(".modal-container, .menu") && (event.key === "/" || event.key === "Escape")) {
+        this.onHubKey(event);
+      }
+    });
+    this.restoreWorkspace();
+    this.buildShell();
+    this.renderBody();
+    if (mobile) {
+      const resume = () => { if (this.pendingPaint) this.scheduleRender(); };
+      this.registerDomEvent(container.ownerDocument, "visibilitychange", resume);
+      this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
+        if (leaf === this.leaf) { resume(); this.refreshRecents(); }
+      }));
+      this.registerDomEvent(container, "focusout", resume);
+    }
+    if (phone) {
+      const viewport = container.ownerDocument.defaultView?.visualViewport;
+      viewport?.addEventListener("resize", this.fitKeyboard);
+      this.registerDomEvent(container, "focusin", this.fitKeyboard);
+      this.registerDomEvent(container, "focusout", this.fitKeyboard);
+      this.paneObserver = new ResizeObserver(this.fitKeyboard);
+      this.paneObserver.observe(container);
+    }
+    const remember = (event: Event) => {
+      if (mobile && event.type === "scroll") this.lastScroll = performance.now();
+      if ((this.activeTab !== "board" && this.activeTab !== "search") || this.selectedCompanyKey) return;
+      const el = event.target as HTMLElement;
+      if (el.closest(".cdh-cal-section") || !this.bodyEl.contains(el)) return;
+      if (this.positionTimer !== undefined) window.clearTimeout(this.positionTimer);
+      this.positionTimer = window.setTimeout(() => this.captureWorkspace(), 250);
+    };
+    this.registerDomEvent(container, "scroll", remember, { capture: true, passive: true });
+    this.registerDomEvent(container, "change", remember);
+    this.registerDomEvent(container, "input", remember);
+    this.registerDomEvent(container, "click", remember, { capture: true });
+    this.registerEvent(this.engine.on("recents-updated", () => {
+      if (!mobile || this.app.workspace.activeLeaf === this.leaf) this.refreshRecents();
+    }));
+    if (mobile) this.registerEvent(this.engine.on("calendar-clock", () => this.refreshClock()));
+    this.registerEvent(this.engine.on("device-updated", () => {
+      this.updateStatusBadge();
+      this.scheduleRender();
+    }));
+
+    this.registerEvent(
+      this.engine.on("index-updated", () => {
+        this.updateStatusBadge();
+        this.scheduleRender();
+      })
+    );
+    this.registerEvent(
+      this.engine.on("fulltext-progress", () => {
+        this.updateStatusBadge();
+      })
+    );
+    this.registerEvent(this.engine.on("actions-updated", (key: string, reviewed = false) => {
+      if (this.activeTab === "today" || this.activeTab === "board" || this.activeTab === "agenda" || this.activeTab === "team") this.refreshBehindSheet();
+      if (key !== this.selectedCompanyKey) return;
+      if (reviewed) {
+        this.renderDrawer();
+        this.drawerEl.querySelector<HTMLElement>(".cdh-action-add")?.focus({ preventScroll: true });
+        return;
+      }
+      const slot = this.drawerEl.querySelector<HTMLElement>(".cdh-follow-ups");
+      const company = this.engine.getCompany(key);
+      if (slot && company) {
+        this.actions.renderProject(slot, company);
+        slot.querySelector<HTMLElement>(".cdh-action-add")?.focus({ preventScroll: true });
+      }
+    }));
+    this.registerEvent(this.engine.on("activity-reviewed", (key: string) => {
+      if (this.activeTab === "today" || this.activeTab === "board" || this.activeTab === "team") this.refreshBehindSheet();
+      if (this.selectedCompanyKey === key) {
+        const scroll = this.drawerEl.scrollTop;
+        this.renderDrawer();
+        this.drawerEl.scrollTop = scroll;
+        this.drawerEl.querySelector<HTMLElement>(".cdh-feed-filters .is-active,.cdh-drawer-close")?.focus({ preventScroll: true });
+      }
+    }));
+    this.registerEvent(this.engine.on("search-ready", () => {
+      if (this.activeTab === "search" && this.filter.query.trim()) this.refreshResults?.();
+    }));
+    this.registerEvent(
+      this.engine.on("calendar-updated", (immediate = false) => {
+        if (mobile && !immediate) {
+          if (this.selectedCompanyKey || this.activeTab === "board" || this.activeTab === "agenda" || this.activeTab === "today") this.scheduleRender();
+          return;
+        }
+        if (this.activeTab === "board") {
+          if (this.boardDay !== localDay()) this.renderBody();
+          else this.refreshCalendarStrip();
+        }
+        if (this.activeTab === "agenda" || this.activeTab === "today") {
+          if (immediate) this.renderBody();
+          else this.scheduleRender();
+        }
+        if (this.selectedCompanyKey) this.refreshRelatedMeetings();
+      })
+    );
+  }
+
+  // Obsidian usually shrinks the leaf itself. Only reserve the remaining
+  // overlap on WebViews where the keyboard shrinks the visual viewport instead.
+  private fitKeyboard = (): void => {
+    const win = this.rootEl.ownerDocument.defaultView!;
+    if (this.viewportFrame) return;
+    this.viewportFrame = win.requestAnimationFrame(() => {
+      this.viewportFrame = 0;
+      const input = this.rootEl.querySelector<HTMLElement>("input:focus:not([type=checkbox]),textarea:focus");
+      const viewport = win.visualViewport;
+      const rect = this.rootEl.getBoundingClientRect();
+      const covered = input && viewport && viewport.scale === 1
+        ? Math.max(0, Math.round(rect.bottom - viewport.height - viewport.offsetTop)) : 0;
+      const keyboard = parseFloat(win.getComputedStyle(this.rootEl).getPropertyValue("--keyboard-height")) || 0;
+      // A short pane by itself is not proof that the keyboard is up.
+      const typing = !!input && (keyboard > 80 || covered > 80);
+      this.rootEl.toggleClass("is-typing", typing);
+      this.rootEl.style.setProperty("--cdh-covered", `${covered}px`);
+      if (!input || !typing) return;
+      const scroller = this.drawerEl.contains(input) ? this.drawerEl : this.bodyEl;
+      const field = input.getBoundingClientRect();
+      const region = scroller.getBoundingClientRect();
+      const top = region.top + (scroller === this.drawerEl ? this.drawerEl.querySelector<HTMLElement>(".cdh-drawer-head")!.offsetHeight : 0) + 8;
+      const bottom = region.bottom - 12;
+      // Keep the save button with its editor whenever both fit above the keyboard.
+      const group = input.closest(".cdh-action-editor,.cdh-inline-memo")?.getBoundingClientRect();
+      const target = group && group.height <= bottom - top ? group : field;
+      if (target.top < top) scroller.scrollTop += target.top - top;
+      else if (target.bottom > bottom) scroller.scrollTop += Math.min(target.top - top, target.bottom - bottom);
+    });
+  };
+
+  async onClose(): Promise<void> {
+    this.captureWorkspace();
+    this.plugin.work.flush();
+    const win = this.rootEl.ownerDocument.defaultView!;
+    this.paneObserver?.disconnect();
+    win.visualViewport?.removeEventListener("resize", this.fitKeyboard);
+    if (this.viewportFrame) win.cancelAnimationFrame(this.viewportFrame);
+    if (this.detailTimer) win.clearTimeout(this.detailTimer);
+    this.laneLayout?.stopResize();
+    if (this.renderTimer) window.clearTimeout(this.renderTimer);
+    if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    this.clearInputTimers();
+    this.railObserver?.disconnect();
+    this.snippets?.disconnect();
+    this.engine.setSearchUsage(this, "", false);
+  }
+
+  private restoreWorkspace(): void {
+    const state = this.plugin.work.state;
+    this.activeTab = phone || state.home === "today" ? "today" : "board";
+    const saved = state.board;
+    if (!saved) return;
+    this.boardFilters = { ...clearFilters(), ...saved.filters };
+    const order = getBoardStageOrder(this.plugin.getVaultMode());
+    if (this.boardFilters.stage && !order.includes(this.boardFilters.stage)) this.boardFilters.stage = null;
+    this.boardSubMode = saved.mode;
+    this.eigenRecent = saved.eigenRecent ?? false;
+    this.heatmapSelectedSector = saved.sector;
+    this.heatmapSelectedSubsector = saved.subsector;
+    this.laneLimits = new Map(saved.pages.filter(([stage]) => order.includes(stage)));
+    this.pendingBoardRestore = true;
+  }
+
+  private captureWorkspace(): void {
+    if (this.positionTimer !== undefined) window.clearTimeout(this.positionTimer);
+    this.positionTimer = undefined;
+    if (!this.bodyEl || !this.engine.isMetadataReady || this.plugin.getVaultMode() !== this.viewMode) return;
+    const work = this.plugin.work;
+    if (this.renderedTab === "board" && !this.pendingBoardRestore) {
+      work.state.board = { ...this.boardPosition(), top: this.bodyEl.scrollTop, filters: { ...this.boardFilters },
+        pages: [...this.laneLimits], mode: this.boardSubMode, eigenRecent: this.eigenRecent,
+        sector: this.heatmapSelectedSector, subsector: this.heatmapSelectedSubsector };
+      work.schedule();
+    } else if (this.renderedTab === "search") {
+      this.searchTop = this.bodyEl.scrollTop;
+      work.state.search = { filter: { ...this.filter }, page: this.searchPage, top: this.searchTop };
+      work.schedule();
+    }
+  }
+
+  private clearInputTimers(): void {
+    if (this.searchTimer !== null) window.clearTimeout(this.searchTimer);
+    if (this.boardTimer !== null) window.clearTimeout(this.boardTimer);
+    this.searchTimer = this.boardTimer = null;
+  }
+
+  private saveDisplay(): void {
+    this.app.saveLocalStorage?.("cdh-deal-hub:display", {
+      compact: this.compact, calendarCollapsed: this.calendarStripCollapsed, sort: this.boardSort,
+    });
+  }
+
+  private onHubKey(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    const el = event.target as HTMLElement;
+    if (this.selectedCompanyKey) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeCompanyDrawer();
+      } else if (event.key === "Tab") {
+        const controls = this.rootEl.querySelectorAll<HTMLElement>(
+          ".cdh-drawer :is(button:not(:disabled),input,textarea,[tabindex='0']), .cdh-toast:not(.is-hidden) button:not(:disabled)"
+        );
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (el === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && el.matches(".cdh-dc-name,.cdh-sc-name")) {
+      const key = el.closest<HTMLElement>("[data-company-key]")?.dataset.companyKey;
+      const latest = key && this.engine.getCompany(key)?.notes[0];
+      if (latest) {
+        event.preventDefault();
+        event.stopPropagation();
+        void this.openNoteFile(latest.path, true);
+      }
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey || el.closest("textarea,select,[contenteditable=true]")) return;
+    if (event.key === "Escape" && this.boardFocus && this.activeTab === "board" && !el.matches("input") && !this.bodyEl.querySelector(".is-sizing")) {
+      event.preventDefault();
+      this.toggleBoardFocus();
+      return;
+    }
+    const boardInput = this.rootEl.querySelector<HTMLInputElement>(".cdh-board-search-input");
+    if (event.key === "/" && !el.matches("input")) {
+      event.preventDefault();
+      if (boardInput) { boardInput.focus(); boardInput.select(); }
+      else this.focusSearch();
+      return;
+    }
+    const fromInput = el === boardInput || el === this.searchInputEl;
+    if (fromInput && event.key === "Escape") {
+      event.preventDefault();
+      if ((el as HTMLInputElement).value) {
+        (el as HTMLInputElement).value = "";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      } else if (phone) el.blur();
+      else this.rootEl.querySelector<HTMLElement>(".cdh-nav-btn.is-active")?.focus();
+      return;
+    }
+    if (fromInput && (event.key === "Enter" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      if (this.boardTimer !== null) this.renderBoardContentOnly();
+      if (this.searchTimer !== null) this.refreshResults?.();
+      const first = this.bodyEl.querySelector<HTMLElement>(".cdh-dc-name,.cdh-hm-tile,.cdh-sc-name,.cdh-note-result-card");
+      if (event.key === "Enter") first?.click();
+      else first?.focus();
+      return;
+    }
+    if (!event.key.startsWith("Arrow")) return;
+    if (el.matches(".cdh-nav-btn")) {
+      const next = event.key === "ArrowRight" ? el.nextElementSibling : event.key === "ArrowLeft" ? el.previousElementSibling : null;
+      if (next) {
+        event.preventDefault();
+        (next as HTMLElement).focus();
+      }
+    } else if (el.matches(".cdh-sc-name,.cdh-note-result-card,.cdh-dc-name")) {
+      const lane = el.closest(".cdh-kanban-col");
+      const selector = lane ? ".cdh-dc-name" : ".cdh-sc-name,.cdh-note-result-card,.cdh-dc-name";
+      const items = (lane ?? this.bodyEl).querySelectorAll<HTMLElement>(selector);
+      const index = Array.prototype.indexOf.call(items, el);
+      let target: HTMLElement | null = null;
+      if (event.key === "ArrowDown") target = items[index + 1];
+      if (event.key === "ArrowUp") target = items[index - 1] ?? boardInput ?? this.searchInputEl;
+      if (lane && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        let other = event.key === "ArrowLeft" ? lane.previousElementSibling : lane.nextElementSibling;
+        while (other && !target) {
+          const cards = other.querySelectorAll<HTMLElement>(selector);
+          target = cards[Math.min(index, cards.length - 1)];
+          other = event.key === "ArrowLeft" ? other.previousElementSibling : other.nextElementSibling;
+        }
+      }
+      if (target) {
+        event.preventDefault();
+        target.focus();
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  }
+
+  public switchTab(tab: TabId): void {
+    this.closeCompanyDrawer();
+    if (tab !== this.activeTab) {
+      this.captureWorkspace();
+      this.tabTops.set(this.activeTab, this.bodyEl.scrollTop);
+      if (tab === "board") this.pendingBoardRestore = !!this.plugin.work.state.board;
+      if (tab !== "board") this.boardFocus = false;
+    }
+    if (tab === "today" || tab === "board") {
+      this.plugin.work.state.home = tab;
+      this.plugin.work.schedule();
+    }
+    this.activeTab = tab;
+    this.updateNavActive();
+    this.renderBody();
+    if (tab === "search") this.searchInputEl?.focus({ preventScroll: true });
+  }
+
+  public focusSearch(initialQuery?: string): void {
+    if (typeof initialQuery === "string") this.jumpToSearch({ query: initialQuery });
+    else this.switchTab("search");
+    this.searchInputEl?.select();
+  }
+
+  public openCompanyDrawer(companyKey: string, tab: "notes" | "files" | "review" | "updates" = "notes"): void {
+    if (!this.engine.getCompany(companyKey)) {
+      new Notice("找不到对应档案，请刷新索引后再试。");
+      return;
+    }
+    if (!this.selectedCompanyKey) {
+      this.returnFocus = this.rootEl.ownerDocument.activeElement as HTMLElement | null;
+      this.drawerHistory = [];
+    } else if (companyKey !== this.selectedCompanyKey) {
+      this.drawerHistory.push(this.selectedCompanyKey);
+    }
+    this.plugin.work.visit("project", companyKey);
+    this.activityFeed.selectProject(companyKey, tab === "updates" && this.activeTab === "board" && this.boardFilters.scope === "later");
+    this.detailQuery = "";
+    this.detailTab = tab;
+    this.selectedCompanyKey = companyKey;
+    this.bodyEl.inert = true;
+    this.rootEl.querySelector<HTMLElement>(".cdh-header")!.inert = true;
+    if (phone) this.rootEl.querySelector<HTMLElement>(".cdh-nav")!.inert = true;
+    this.renderDrawer();
+    this.drawerEl.scrollTop = 0;
+    this.drawerEl.querySelector<HTMLElement>(".cdh-drawer-close")?.focus({ preventScroll: true });
+    if (this.detailTab !== "notes") this.revealLibrary();
+    this.syncSelectedCardHighlight();
+  }
+
+  private revealLibrary(): void {
+    const controls = this.drawerEl.querySelector<HTMLElement>(".cdh-library-controls");
+    controls?.scrollIntoView({ block: "start", inline: "nearest" });
+    controls?.querySelector<HTMLElement>(".is-active")?.focus({ preventScroll: true });
+  }
+
+  public closeCompanyDrawer(): void {
+    if (!this.selectedCompanyKey) return;
+    if (this.detailTimer) window.clearTimeout(this.detailTimer);
+    this.drawerEl.querySelector<HTMLTextAreaElement>(".cdh-memo-input:focus")?.blur();
+    const originKey = this.drawerHistory[0] ?? this.selectedCompanyKey;
+    const origin = this.returnFocus;
+    this.selectedCompanyKey = null;
+    this.drawerHistory = [];
+    this.returnFocus = null;
+    this.drawerEl.addClass("is-hidden");
+    this.backdropEl.addClass("is-hidden");
+    this.bodyEl.inert = false;
+    this.rootEl.querySelector<HTMLElement>(".cdh-header")!.inert = false;
+    if (phone) this.rootEl.querySelector<HTMLElement>(".cdh-nav")!.inert = false;
+    this.refreshRecents();
+    this.syncSelectedCardHighlight();
+    if (this.pendingPaint) this.scheduleRender();
+    const fallback = this.bodyEl.querySelector<HTMLElement>(`[data-company-key="${CSS.escape(originKey)}"] .cdh-dc-name`);
+    const target = origin && this.bodyEl.contains(origin) ? origin : fallback ?? this.rootEl.querySelector<HTMLElement>(".cdh-nav-btn.is-active");
+    target?.focus({ preventScroll: true });
+    this.drawerEl.empty();
+  }
+
+  private syncSelectedCardHighlight(): void {
+    this.rootEl.querySelectorAll(".cdh-deal-card, .cdh-hm-row").forEach((el) => {
+      el.toggleClass("is-selected", el.getAttribute("data-company-key") === this.selectedCompanyKey);
+    });
+  }
+
+  private refreshBehindSheet(): void {
+    if (mobile && this.selectedCompanyKey) this.pendingPaint = true;
+    else this.renderBody();
+  }
+
+  private scheduleRender(): void {
+    if (this.renderTimer !== null) return;
+    this.renderTimer = window.setTimeout(() => {
+      this.renderTimer = null;
+      if (mobile) {
+        if (this.rootEl.ownerDocument.hidden || this.app.workspace.activeLeaf !== this.leaf ||
+            this.drawerEl.querySelector("textarea:focus,input:focus") || this.bodyEl.querySelector("textarea:focus")) {
+          this.pendingPaint = true;
+          return;
+        }
+        if (performance.now() - this.lastScroll < 180) { this.scheduleRender(); return; }
+        this.pendingPaint = false;
+        if (this.selectedCompanyKey) {
+          // The underlying tab is inert. Refresh it once, when the sheet closes.
+          this.pendingPaint = true;
+          const top = this.drawerEl.scrollTop;
+          this.renderDrawer();
+          this.drawerEl.scrollTop = top;
+          return;
+        }
+      }
+      const mode = this.plugin.getVaultMode();
+      if (mode !== this.viewMode) {
+        this.closeCompanyDrawer();
+        this.boardFilters = clearFilters();
+        this.archiveFeedFilter = "all";
+        this.laneLimits.clear();
+        this.eigenRecent = false;
+        this.boardFocus = false;
+        this.pendingBoardRestore = false;
+        this.filter.space = this.filter.member = "all";
+        this.filter.sector = this.filter.subsector = "all";
+        this.rootEl.empty();
+        this.buildShell();
+      }
+      if (this.activeTab === "search" && this.refreshResults && this.bodyEl.contains(this.searchInputEl)) {
+        this.refreshResults();
+      } else if (this.activeTab === "board" && this.bodyEl.querySelector(":focus:is(input,textarea)")) {
+        if (!this.bodyEl.querySelector("textarea:focus")) this.renderBoardContentOnly();
+      } else {
+        this.renderBody();
+      }
+      if (this.selectedCompanyKey && !this.drawerEl.matches(":focus-within")) this.renderDrawer();
+    }, 80);
+  }
+
+  // ==================== FLOATING LIQUID GLASS SHELL ====================
+
+  private buildShell(): void {
+    const mode = this.plugin.getVaultMode();
+    this.viewMode = mode;
+    this.laneLayout = new LaneLayout(this.app, mode);
+    this.rootEl.dataset.mode = mode;
+    const header = this.rootEl.createDiv({ cls: "cdh-header" });
+    header.addEventListener("click", (e) => {
+      if (e.target === header && this.selectedCompanyKey) {
+        this.closeCompanyDrawer();
+      }
+    });
+
+    const isGeneral = this.plugin.getVaultMode() === "general";
+
+    const brand = header.createDiv({ cls: "cdh-brand" });
+    actionable(brand, "设备与同步");
+    brand.title = "查看版本、设备与同步设置";
+    brand.addEventListener("click", () => this.plugin.openDevicePanel());
+    const logo = brand.createDiv({ cls: "cdh-brand-logo" });
+    setIcon(logo, "layers");
+    const brandText = brand.createDiv({ cls: "cdh-brand-text" });
+    brandText.createSpan({
+      text: isGeneral ? "Everything Hub" : "Deal Hub",
+      cls: "cdh-brand-title",
+    });
+    this.statusBadgeEl = brandText.createSpan({ cls: "cdh-status-pill" });
+    this.updateStatusBadge();
+
+    const nav = header.createEl("nav", { cls: "cdh-nav cdh-glass-pill", attr: { "aria-label": "工作台" } });
+    const tabs: Array<{ id: TabId; label: string; icon: string }> = [
+      { id: "today", label: "今日", icon: "sun" },
+      { id: "board", label: "看板", icon: "kanban" },
+      { id: "agenda", label: "日程", icon: "calendar" },
+      { id: "search", label: "检索", icon: "search" },
+      { id: "team", label: isGeneral ? "空间" : "团队", icon: isGeneral ? "grid" : "users" },
+      { id: "archive", label: "归档", icon: "inbox" },
+    ];
+
+    const actions = header.createDiv({ cls: "cdh-header-actions" });
+    for (const t of tabs) {
+      const agenda = phone && t.id === "agenda";
+      const btn = (agenda ? actions : nav).createEl("button", {
+        cls: `cdh-nav-btn ${this.activeTab === t.id ? "is-active" : ""}`,
+        attr: { "data-tab": t.id, "aria-current": this.activeTab === t.id ? "page" : "false" },
+      });
+      addSvgIcon(btn, t.icon, "cdh-nav-icon");
+      if (agenda) {
+        btn.addClass("cdh-agenda-shortcut");
+        btn.setAttribute("aria-label", "日程与行动");
+      } else btn.createSpan({ text: t.label });
+      btn.addEventListener("click", () => {
+        if (phone && this.activeTab === t.id) {
+          this.bodyEl.scrollTop = 0;
+          if (t.id === "search") this.searchInputEl?.focus();
+          return;
+        }
+        this.switchTab(t.id);
+      });
+    }
+
+    const intakeBtn = actions.createEl("button", {
+      cls: "cdh-cta-btn", attr: { "aria-label": mobile ? "快速收集到 Inbox" : `上传归档 (${shortcut("U")})` },
+    });
+    addSvgIcon(intakeBtn, mobile ? "plus" : "upload-cloud", "cdh-nav-icon");
+    if (!phone) intakeBtn.createSpan({ text: mobile ? "收集" : "上传归档" });
+    intakeBtn.addEventListener("click", () => this.plugin.openIntakeModal());
+
+    const utilityGroup = actions.createDiv({ cls: "cdh-glass-pill cdh-util-capsule" });
+
+    if (!mobile) {
+      const claudianBtn = utilityGroup.createEl("button", {
+        cls: "cdh-util-btn",
+        attr: { title: "打开 Claudian AI 侧栏" },
+      });
+      addSvgIcon(claudianBtn, "sparkles", "cdh-nav-icon");
+      claudianBtn.createSpan({ text: "Claudian" });
+      claudianBtn.addEventListener("click", () => openClaudianSidebar(this.app));
+
+      const quickBtn = utilityGroup.createEl("button", {
+        cls: "cdh-util-btn",
+        attr: { title: `快捷实体检索 (${shortcut("K")})` },
+      });
+      addSvgIcon(quickBtn, "search", "cdh-nav-icon");
+      quickBtn.createEl("kbd", { text: shortcut("K"), cls: "cdh-kbd" });
+      quickBtn.addEventListener("click", () => this.plugin.openQuickSwitcher());
+
+      const radarBtn = utilityGroup.createEl("button", {
+        cls: "cdh-util-icon",
+        attr: { title: "伴随雷达" },
+      });
+      setIcon(radarBtn, "radar");
+      radarBtn.addEventListener("click", () => this.plugin.activateRadarView());
+      for (const button of [claudianBtn, quickBtn, radarBtn]) button.setAttribute("aria-label", button.title);
+    }
+
+    const refreshBtn = utilityGroup.createEl("button", {
+      cls: "cdh-util-icon",
+      attr: { title: "刷新索引、日程与设备记录" },
+    });
+    setIcon(refreshBtn, "refresh-cw");
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.disabled = true;
+      try {
+        await this.plugin.refreshHub();
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    });
+    actions.appendChild(intakeBtn);
+    refreshBtn.setAttribute("aria-label", refreshBtn.title);
+
+    const main = this.rootEl.createDiv({ cls: "cdh-main" });
+    this.bodyEl = main.createDiv({ cls: "cdh-body" });
+    if (phone) this.rootEl.appendChild(nav);
+
+    this.backdropEl = this.rootEl.createDiv({ cls: "cdh-drawer-backdrop is-hidden" });
+    this.backdropEl.addEventListener("click", () => this.closeCompanyDrawer());
+
+    this.drawerEl = this.rootEl.createDiv({ cls: "cdh-drawer is-hidden", attr: { role: "dialog", "aria-modal": "true" } });
+    this.toastEl = this.rootEl.createDiv({ cls: "cdh-toast is-hidden", attr: { "aria-live": "polite" } });
+  }
+
+  private updateNavActive(): void {
+    this.rootEl.querySelectorAll(".cdh-nav-btn").forEach((el) => {
+      const id = el.getAttribute("data-tab");
+      el.toggleClass("is-active", id === this.activeTab);
+      el.setAttribute("aria-current", id === this.activeTab ? "page" : "false");
+    });
+  }
+
+  private updateStatusBadge(): void {
+    if (!this.statusBadgeEl) return;
+    if (!this.engine.isMetadataReady) {
+      this.statusBadgeEl.setText("索引中…");
+      return;
+    }
+    if (this.engine.isHydratingFullText) {
+      const p = this.engine.fullTextProgress;
+      this.statusBadgeEl.setText(`全文 ${p.done}/${p.total}`);
+      this.statusBadgeEl.addClass("is-loading");
+    } else {
+      const st = this.engine.getStats();
+      const general = this.plugin.getVaultMode() === "general";
+      const sync = this.plugin.devices;
+      const status = sync.conflicts.length ? `${sync.conflicts.length} 项冲突 · 请查看设置` : sync.error ? "同步待检查 · 请查看设置"
+        : mobile && sync.team && !sync.enabled ? "本机记录 · 可在设置中配对" : "";
+      this.statusBadgeEl.setText(status || `${st.totalCompanies} ${general ? "项目" : "标的"} · ${st.totalNotes} 笔记`);
+      this.statusBadgeEl.removeClass("is-loading");
+    }
+  }
+
+  private getVisibleCalendarEvents(): CalendarEventItem[] {
+    return this.plugin.calendarData.events.filter(
+      (e) => !this.plugin.settings.hideHolidayCalendars || !e.isHoliday
+    );
+  }
+
+  private renderBody(): void {
+    if (this.renderTimer !== null) window.clearTimeout(this.renderTimer);
+    this.renderTimer = null;
+    this.pendingPaint = false;
+    this.laneLayout.stopResize();
+    const sameTab = this.renderedTab === this.activeTab;
+    const scroll = sameTab ? this.bodyEl.scrollTop : this.tabTops.get(this.activeTab) ?? 0;
+    const boardPosition = sameTab && this.activeTab === "board" ? this.boardPosition() : null;
+    this.rootEl.toggleClass("is-board-focus", this.activeTab === "board" && this.boardFocus);
+    this.clearInputTimers();
+    this.railObserver?.disconnect();
+    this.railObserver = undefined;
+    this.snippets?.disconnect();
+    this.snippets = undefined;
+    this.refreshResults = undefined;
+    if (!sameTab && this.renderedTab === "archive") {
+      for (const form of this.archiveForms.values()) form.el.remove();
+    }
+    if (!sameTab && this.renderedTab === "search") this.engine.setSearchUsage(this, "", false);
+    this.renderedTab = this.activeTab;
+    this.bodyEl.dataset.tab = this.activeTab;
+    this.bodyEl.toggleClass("is-compact", this.activeTab === "board" && this.compact);
+    if (!sameTab || this.activeTab !== "archive") this.bodyEl.empty();
+    this.searchInputEl = null;
+
+    if (!this.engine.isMetadataReady && this.activeTab !== "search" && this.activeTab !== "archive") {
+      if (this.activeTab === "today") this.renderBoardCalendarStrip();
+      this.bodyEl.createDiv({ cls: "cdh-day-clear", text: "正在整理项目和笔记…", attr: { role: "status" } });
+      return;
+    }
+    if (this.activeTab === "today") {
+      this.renderTodayTab();
+    } else if (this.activeTab === "board") {
+      this.renderBoardTab();
+    } else if (this.activeTab === "agenda") {
+      this.renderAgendaTab();
+    } else if (this.activeTab === "search") {
+      this.renderSearchTab();
+    } else if (this.activeTab === "team") {
+      this.renderTeamTab();
+    } else {
+      this.renderArchiveTab();
+    }
+    this.bodyEl.scrollTop = this.activeTab === "search" ? this.searchTop : scroll;
+    if (this.activeTab === "board" && this.pendingBoardRestore && this.engine.isMetadataReady) {
+      const saved = this.plugin.work.state.board;
+      this.pendingBoardRestore = false;
+      if (saved) {
+        this.bodyEl.scrollTop = saved.top;
+        this.restoreBoardPosition(saved);
+      }
+    } else if (boardPosition) this.restoreBoardPosition(boardPosition);
+  }
+
+  private boardPosition(): BoardPosition {
+    const grid = this.bodyEl.querySelector<HTMLElement>(".cdh-kanban-grid");
+    const state: BoardPosition = { left: grid?.scrollLeft ?? 0, tops: {} };
+    if (phone) return state;
+    grid?.querySelectorAll<HTMLElement>(".cdh-kanban-list").forEach(el => {
+      state.tops[el.parentElement!.dataset.stage as BoardStage] = el.scrollTop;
+    });
+    return state;
+  }
+
+  private restoreBoardPosition(position: BoardPosition): void {
+    if (phone) return;
+    const grid = this.bodyEl.querySelector<HTMLElement>(".cdh-kanban-grid");
+    if (!grid) return;
+    grid.scrollLeft = position.left;
+    grid.querySelectorAll<HTMLElement>(".cdh-kanban-list").forEach(el => {
+      el.scrollTop = position.tops[el.parentElement!.dataset.stage as BoardStage] ?? 0;
+    });
+  }
+
+  // ==================== FLOATING LIQUID GLASS ACTION TOAST ====================
+
+  private showStageActionToast(state: ActionToastState): void {
+    this.toastState = state;
+    if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    this.renderToast();
+    this.toastTimer = window.setTimeout(() => this.hideToast(), 12000);
+  }
+
+  private hideToast(): void {
+    this.toastState = null;
+    if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    this.toastEl.addClass("is-hidden");
+    this.toastEl.empty();
+  }
+
+  private renderToast(): void {
+    this.toastEl.empty();
+    if (!this.toastState) {
+      this.toastEl.addClass("is-hidden");
+      return;
+    }
+    const s = this.toastState;
+    const targetMeta = getStageMeta(this.plugin.getVaultMode(), s.targetStage);
+    this.toastEl.removeClass("is-hidden");
+
+    const left = this.toastEl.createDiv({ cls: "cdh-toast-text" });
+    const dot = left.createSpan({ cls: "cdh-stage-dot" });
+    dot.style.backgroundColor = targetMeta.dotColor;
+    left.createSpan({ text: `「${s.companyName}」移至 ` });
+    left.createEl("strong", { text: targetMeta.label });
+
+    const btns = this.toastEl.createDiv({ cls: "cdh-toast-actions" });
+
+    if (s.movableCount > 0 && s.targetStage !== "dd") {
+      const moveBtn = btns.createEl("button", {
+        text: `同步目录 (${s.movableCount})`,
+        cls: "cdh-toast-primary",
+      });
+      moveBtn.addEventListener("click", () => {
+        const comp = this.engine.getCompany(s.companyKey);
+        this.hideToast();
+        if (comp) {
+          this.plugin.openFolderMoveModal(comp, s.targetStage, () => {
+            this.renderBody();
+            if (this.selectedCompanyKey === comp.key) this.renderDrawer();
+          });
+        }
+      });
+    }
+
+    const undoBtn = btns.createEl("button", { text: "撤销", cls: "cdh-toast-ghost" });
+    undoBtn.addEventListener("click", async () => {
+      undoBtn.disabled = true;
+      try {
+        await this.plugin.restoreCompanyStage(s.companyKey, s.prevStage, s.hadOverride, s.targetStage);
+      } catch (error) {
+        undoBtn.disabled = false;
+        new Notice(error instanceof Error ? error.message : "撤销未保存，请检查写入权限后重试。");
+        return;
+      }
+      this.hideToast();
+      this.refreshBehindSheet();
+      if (this.selectedCompanyKey === s.companyKey) this.renderDrawer();
+      new Notice(`已撤销「${s.companyName}」状态变更`);
+    });
+
+    const closeBtn = btns.createEl("button", { cls: "cdh-toast-close", attr: { title: "关闭" } });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => this.hideToast());
+  }
+
+  private async handleMoveCompanyStage(comp: CompanyEntity, targetStage: BoardStage): Promise<void> {
+    const currentStage = this.plugin.getEffectiveStage(comp);
+    if (currentStage === targetStage) return;
+
+    let previous: { prevStage: BoardStage; hadOverride: boolean };
+    try {
+      previous = await this.plugin.setCompanyStage(comp, targetStage);
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : "看板位置未保存，请检查写入权限后重试。");
+      return;
+    }
+    const movableCount = this.plugin.getMovableFileCount(comp, targetStage);
+
+    this.refreshBehindSheet();
+    if (this.selectedCompanyKey === comp.key) {
+      this.renderDrawer();
+      this.drawerEl.querySelector<HTMLElement>(".cdh-step-btn.is-active")?.focus({ preventScroll: true });
+    }
+
+    this.showStageActionToast({
+      companyKey: comp.key,
+      companyName: comp.name,
+      targetStage,
+      ...previous,
+      movableCount,
+    });
+  }
+
+  // ==================== TODAY & CENTERED CALENDAR RAIL ====================
+
+  private renderEigenDigest(parent: HTMLElement): void {
+    const projects = this.engine.getAllCompanies().filter(c => c.spaces.includes("Eigen"));
+    const latest = eigenUpdates(projects).slice(0, 3);
+    if (!latest.length) return;
+    const section = parent.createDiv({ cls: "cdh-day-section cdh-eigen-digest" });
+    const head = section.createDiv({ cls: "cdh-fb-head" });
+    head.createSpan({ cls: "cdh-block-title", text: "Eigen 进展" });
+    head.createEl("button", { cls: "cdh-link-btn", text: "全部进展" }).addEventListener("click", () => {
+      this.boardFilters = clearFilters();
+      this.eigenRecent = true;
+      this.phoneLane = "dd";
+      this.focusLane("dd");
+    });
+    for (const { company, note, topic, time } of latest) {
+      const row = section.createEl("button", { cls: "cdh-brief-row", attr: { title: note.path } });
+      const main = row.createDiv({ cls: "cdh-fr-info" });
+      main.createSpan({ cls: "cdh-muted-text", text: [company.name.replace(/^Eigen · /, ""), topic].filter(Boolean).join(" · ") });
+      main.createSpan({ cls: "cdh-fr-name", text: note.title });
+      row.createSpan({ cls: "cdh-note-date", text: localDay(new Date(time)).slice(5) });
+      row.addEventListener("click", e => void this.openNoteFile(note.path, e.metaKey || e.ctrlKey));
+    }
+  }
+
+  private renderTodayTab(): void {
+    this.renderBoardCalendarStrip();
+    this.bodyEl.createDiv({ cls: "cdh-resume" });
+    this.refreshRecents();
+    const layout = this.bodyEl.createDiv({ cls: "cdh-today-layout" });
+    const left = layout.createDiv({ cls: "cdh-day-column" });
+    this.actions.renderDue(left.createDiv({ cls: "cdh-day-section cdh-today-due" }));
+    if (mobile && this.plugin.getVaultMode() === "general") this.renderEigenDigest(left);
+
+    if (this.plugin.feed.available && (!mobile || !this.plugin.calendarData.error)) {
+      const meetings = this.getVisibleCalendarEvents().filter(pendingMeeting).reverse();
+      const section = left.createDiv({ cls: "cdh-day-section cdh-daily-meetings" });
+      const head = section.createDiv({ cls: "cdh-fb-head" });
+      head.createSpan({ cls: "cdh-block-title", text: meetings.length ? `待归档会议 · ${meetings.length}` : "会议纪要" });
+      head.createEl("button", { cls: "cdh-link-btn", text: "查看日程" }).addEventListener("click", () => this.openAgenda(meetings.length ? "pending" : "all"));
+      const calendar = this.plugin.calendarData;
+      if (!meetings.length) {
+        const text = calendar.error ? "日历未连接，无法判断归档情况。" : !calendar.fetchedAt ? "正在读取日历…" : "近 7 天没有待归档的会议。";
+        section.createDiv({ cls: "cdh-day-clear", text });
+      }
+      renderBatch(section, meetings, phone ? 2 : 5, event => {
+        const row = section.createDiv({ cls: "cdh-daily-row" });
+        const time = row.createDiv({ cls: "cdh-daily-time" });
+        time.createSpan({ text: event.dateStr.slice(5) });
+        time.createSpan({ text: event.startTime, cls: "cdh-muted-text" });
+        const body = row.createDiv({ cls: "cdh-fr-info" });
+        body.createSpan({ cls: "cdh-fr-name", text: event.summary, attr: { title: event.summary } });
+        const first = event.review?.candidates[0];
+        const candidate = first && this.engine.getNote(first.path);
+        body.createSpan({ cls: "cdh-muted-text", text: candidate ? `候选：${candidate.title}` : event.matchedCompany?.name ?? event.calendarName });
+        this.addReviewButton(row, event);
+      });
+    }
+    const inbox = this.engine.getPendingInboxItems();
+    if (inbox.length) {
+      const intake = left.createDiv({ cls: "cdh-day-section cdh-daily-inbox" });
+      const bar = intake.createDiv({ cls: "cdh-fb-head" });
+      bar.createSpan({ text: `待整理文件 · ${inbox.length}`, cls: "cdh-block-title" });
+      bar.createEl("button", { text: "去归档", cls: "cdh-link-btn" }).addEventListener("click", () => {
+        this.archiveSection = "queue";
+        this.switchTab("archive");
+      });
+      for (const item of inbox.slice(0, 3)) {
+        const row = intake.createEl("button", { cls: "cdh-recent-file", attr: { title: item.path } });
+        row.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
+        row.createSpan({ text: item.name, cls: "cdh-fr-name" });
+        row.createSpan({ text: formatTimeAgo(item.mtime), cls: "cdh-muted-text" });
+        row.addEventListener("click", e => void this.openNoteFile(item.path, e.metaKey || e.ctrlKey));
+      }
+    }
+    const right = layout.createDiv({ cls: "cdh-day-column" });
+    if (phone) {
+      const details = right.createEl("details", { cls: "cdh-phone-feed" });
+      const unread = this.plugin.activity.changes.size;
+      details.createEl("summary", { text: unread ? `项目动态 · ${unread} 个项目有更新` : "项目与空间动态" });
+      const host = details.createDiv({ cls: "cdh-day-section" });
+      const populate = () => {
+        this.feedExpanded = details.open;
+        if (details.open && !host.childElementCount) this.activityFeed.render(host);
+        if (!details.open) host.empty();
+      };
+      details.open = this.feedExpanded;
+      if (this.feedExpanded) populate();
+      details.addEventListener("toggle", populate);
+    } else this.activityFeed.render(right.createDiv({ cls: "cdh-day-section" }));
+    const cutoff = Date.now() - 7 * 86400_000;
+    const stages = this.plugin.work.state.stages.filter(item => item.at >= cutoff && this.engine.getCompany(item.key));
+    if (stages.length) {
+      const stageBox = right.createDiv({ cls: "cdh-day-section" });
+      stageBox.createDiv({ cls: "cdh-block-title", text: "近 7 天看板变动" });
+      const mode = this.plugin.getVaultMode();
+      renderBatch(stageBox, stages, 5, change => {
+        const company = this.engine.getCompany(change.key)!;
+        const row = stageBox.createEl("button", { cls: "cdh-recent-file" });
+        row.createSpan({ text: company.name, cls: "cdh-fr-name" });
+        row.createSpan({ text: getStageMeta(mode, change.from).shortLabel, cls: "cdh-muted-text" });
+        addSvgIcon(row, "arrow-right", "cdh-xs-svg");
+        row.createSpan({ text: getStageMeta(mode, change.to).shortLabel, cls: "cdh-muted-text" });
+        row.addEventListener("click", () => this.openCompanyDrawer(company.key));
+      });
+    }
+  }
+
+  private refreshRecents(): void {
+    const bar = this.bodyEl?.querySelector<HTMLElement>(".cdh-resume");
+    if (!bar) return;
+    bar.empty();
+    const work = this.plugin.work;
+    if (phone && !work.state.search && !work.state.recent.length) return;
+    bar.createSpan({ cls: "cdh-resume-label", text: "继续工作" });
+    const list = bar.createDiv({ cls: "cdh-resume-list" });
+    const add = (label: string, icon: string, title: string, run: () => void) => {
+      const button = list.createEl("button", { cls: "cdh-resume-btn", attr: { title } });
+      addSvgIcon(button, icon, "cdh-xs-svg");
+      button.createSpan({ text: label });
+      button.addEventListener("click", run);
+    };
+    const saved = work.state.board;
+    add(saved ? "上次看板" : "打开看板", "kanban", "返回看板筛选、页码和滚动位置", () => this.switchTab("board"));
+    const search = work.state.search;
+    if (search) add("上次检索", "search", search.filter.query || "恢复检索条件", () => {
+      this.filter = { ...search.filter };
+      this.searchBodyEnabled = search.filter.includeBody !== false;
+      this.searchPage = search.page;
+      this.searchTop = search.top;
+      this.switchTab("search");
+    });
+    for (const entry of work.state.recent) {
+      if (entry.kind === "project") {
+        const comp = this.engine.getCompany(entry.id);
+        if (comp) add(comp.name, "folder-open", `打开档案：${comp.name}`, () => this.openCompanyDrawer(entry.id));
+      } else {
+        const note = this.engine.getNote(entry.id);
+        if (note) add(note.title, "file-text", note.path, () => void this.openNoteFile(entry.id, !mobile));
+      }
+    }
+    if (search || work.state.recent.length) {
+      const clear = bar.createEl("button", { cls: "cdh-link-btn cdh-clear-recents", text: "清除记录", attr: { title: "只清除本机最近项目、笔记与检索记录" } });
+      clear.addEventListener("click", () => {
+        work.clearRecent();
+        this.filter = { ...INITIAL_SEARCH };
+        this.searchPage = 1;
+        this.searchTop = 0;
+        this.refreshRecents();
+      });
+    }
+  }
+
+  private addReviewButton(host: HTMLElement, event: CalendarEventItem): void {
+    if (!event.review) return;
+    const labels = { pending: "核对纪要", candidate: "核对候选", skipped: "恢复", linked: "查看关联" };
+    const compact = phone && host.classList.contains("cdh-cc-actions");
+    const label = labels[event.review.state];
+    const button = host.createEl("button", { cls: "cdh-cc-btn cdh-review-btn", text: compact ? label.slice(0, 2) : label,
+      attr: { "aria-label": `${labels[event.review.state]}：${event.summary}` } });
+    button.addEventListener("click", () => new MeetingReviewModal(this.plugin, event).open());
+  }
+
+  private openAgenda(scope: "all" | "upcoming" | "pending" | "actions", date: string | null = null): void {
+    this.agendaScope = scope;
+    this.agendaSelectedDate = date;
+    this.switchTab("agenda");
+    this.bodyEl.scrollTop = 0;
+    this.bodyEl.querySelector<HTMLElement>(".cdh-agenda-tools .is-active")?.focus({ preventScroll: true });
+  }
+
+  private refreshCalendarStrip(): void {
+    this.railObserver?.disconnect();
+    this.railObserver = undefined;
+    this.bodyEl.querySelector(".cdh-cal-section")?.remove();
+    this.renderBoardCalendarStrip();
+  }
+
+  private addCalendarTime(host: HTMLElement): void {
+    const label = this.plugin.feed.describe(this.plugin.calendarData.fetchedAt);
+    if (label) this.setCalendarTime(host.createSpan({ cls: "cdh-sync-stamp" }), label);
+  }
+
+  private setCalendarTime(stamp: HTMLElement, label: string): void {
+    const offline = !macCalendar && !navigator.onLine;
+    const text = `${offline ? "离线 · " : ""}${label}`;
+    if (stamp.textContent !== text) stamp.setText(text);
+    stamp.toggleClass("is-stale", offline || label.includes("过期") || label.includes("快照"));
+  }
+
+  private refreshClock(): void {
+    const data = this.plugin.calendarData;
+    const stamp = this.bodyEl.querySelector<HTMLElement>(".cdh-sync-stamp");
+    if (stamp) this.setCalendarTime(stamp, this.plugin.feed.describe(data.fetchedAt));
+    this.bodyEl.querySelectorAll<HTMLElement>("[data-meeting-time]").forEach(el => {
+      const event = data.events.find(item => item.id === el.dataset.meetingTime);
+      if (!event) return;
+      const text = formatRelativeDay(event);
+      if (el.textContent !== text) el.setText(text);
+    });
+  }
+
+  private joinMeeting(event: CalendarEventItem): void {
+    const url = mobile ? safeMeetingUrl(event.meetingUrl) : event.meetingUrl;
+    if (url && Date.now() < event.endMs) window.open(url, "_blank", "noopener,noreferrer");
+    else new Notice("会议已结束或链接不可用，请刷新日程。");
+  }
+
+  private renderBoardCalendarStrip(): void {
+    const daily = this.activeTab === "today";
+    if (!daily && (!this.plugin.feed.available || this.boardFocus || !this.plugin.settings.showCalendarStripOnBoard)) return;
+    const collapsed = daily ? this.todayCalendarCollapsed : this.calendarStripCollapsed;
+    if (phone && !daily && collapsed) return;
+    const events = this.getVisibleCalendarEvents();
+    const pastEvents = events.filter((e) => e.isPast).slice(phone ? -3 : -6);
+    const upcoming = events.filter(e => !e.isPast);
+    const upcomingEvents = upcoming.slice(0, phone ? 4 : 7);
+    const unarchivedCount = events.filter(pendingMeeting).length;
+    const section = this.bodyEl.createDiv({ cls: "cdh-cal-section" });
+    if (daily || phone) this.bodyEl.prepend(section);
+    else this.bodyEl.querySelector(".cdh-metrics-ribbon")?.after(section);
+    const head = section.createDiv({ cls: "cdh-sec-head" });
+
+    const left = head.createDiv({ cls: "cdh-kh-left" });
+    const today = localDay();
+    const todayCount = events.filter(event => event.dateStr === today).length;
+    const title = daily && this.plugin.calendarData.fetchedAt && !this.plugin.calendarData.error
+      ? `${Number(today.slice(5, 7))} 月 ${Number(today.slice(8))} 日  周${formatWeekdayShort(today)} · ${todayCount ? `今天 ${todayCount} 场` : "今天暂无日程"}`
+      : "近期日程";
+    const shortDate = `${Number(today.slice(5, 7))}月${Number(today.slice(8))}日 周${formatWeekdayShort(today)}`;
+    left.createSpan({ text: phone && daily ? shortDate : title, cls: "cdh-sec-title" });
+    if (!this.plugin.feed.available) {
+      left.empty();
+      left.createSpan({ text: `${Number(today.slice(5, 7))} 月 ${Number(today.slice(8))} 日  周${formatWeekdayShort(today)}`, cls: "cdh-sec-title" });
+      this.addCalendarTime(section);
+      return;
+    }
+    if (!phone && unarchivedCount > 0) {
+      const pending = left.createEl("button", { text: `${unarchivedCount} 场待归档`, cls: "cdh-micro-badge is-amber" });
+      pending.addEventListener("click", () => this.openAgenda("pending"));
+    }
+    if (!phone && upcomingEvents.length > 0) {
+      const next = left.createEl("button", { text: `接下来 ${upcoming.length} 场`, cls: "cdh-micro-badge is-neutral" });
+      next.addEventListener("click", () => this.openAgenda("upcoming"));
+    }
+
+    const right = head.createDiv({ cls: "cdh-cal-strip-actions" });
+
+    let trackEl: HTMLElement | null = null;
+    let nowAnchorEl: HTMLElement | null = null;
+    let previous: HTMLButtonElement | undefined;
+    let next: HTMLButtonElement | undefined;
+    const motion = this.rootEl.ownerDocument.defaultView!.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncPanButtons = () => {
+      if (!trackEl || !previous || !next) return;
+      previous.disabled = trackEl.scrollLeft <= 1;
+      next.disabled = trackEl.scrollLeft + trackEl.clientWidth >= trackEl.scrollWidth - 1;
+    };
+    const centerOnNow = (smooth: boolean) => {
+      if (!trackEl || !nowAnchorEl || !trackEl.clientWidth || !trackEl.isConnected) return;
+      const rect = trackEl.getBoundingClientRect();
+      const anchor = nowAnchorEl.getBoundingClientRect();
+      const left = trackEl.scrollLeft + anchor.left - rect.left + (anchor.width - rect.width) / 2;
+      trackEl.scrollTo({ left, behavior: smooth && !motion.matches ? "smooth" : "instant" });
+      syncPanButtons();
+    };
+    const pan = (dir: number) => {
+      if (!trackEl) return;
+      const width = trackEl.querySelector<HTMLElement>(".cdh-cal-card")?.offsetWidth ?? trackEl.clientWidth;
+      trackEl.scrollBy({ left: dir * (width + 10), behavior: motion.matches ? "instant" : "smooth" });
+    };
+    if (!collapsed && (pastEvents.length > 0 || upcomingEvents.length > 0)) {
+      const navBtns = right.createDiv({ cls: "cdh-cal-pan-group" });
+      const prevBtn = navBtns.createEl("button", { cls: "cdh-pan-btn", attr: { title: "查看过去日程" } });
+      setIcon(prevBtn, "chevron-left");
+      previous = prevBtn;
+      prevBtn.setAttribute("aria-label", prevBtn.title);
+      prevBtn.addEventListener("click", () => pan(-1));
+
+      const todayBtn = navBtns.createEl("button", { text: "今天", cls: "cdh-pan-today" });
+      todayBtn.title = "将今天移回中央 (Home)";
+      todayBtn.addEventListener("click", () => centerOnNow(true));
+
+      const nextBtn = navBtns.createEl("button", { cls: "cdh-pan-btn", attr: { title: "查看未来日程" } });
+      setIcon(nextBtn, "chevron-right");
+      next = nextBtn;
+      nextBtn.setAttribute("aria-label", nextBtn.title);
+      nextBtn.addEventListener("click", () => pan(1));
+    }
+
+    const allBtn = right.createEl("button", { text: phone ? "全部" : "全部日程", cls: "cdh-link-btn", attr: { "aria-label": "全部日程" } });
+    addSvgIcon(allBtn, "chevron-right", "cdh-xs-svg");
+    allBtn.addEventListener("click", () => this.openAgenda("all"));
+
+    const toggleBtn = right.createEl("button", {
+      cls: "cdh-collapse-btn",
+      attr: { title: collapsed ? "展开日程" : "收起日程" },
+    });
+    toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    setIcon(toggleBtn, collapsed ? "chevron-down" : "chevron-up");
+    toggleBtn.addEventListener("click", () => {
+      if (daily) this.todayCalendarCollapsed = !collapsed;
+      else {
+        this.calendarStripCollapsed = !collapsed;
+        this.saveDisplay();
+      }
+      if (phone && !daily) this.renderBody();
+      else this.refreshCalendarStrip();
+      this.bodyEl.querySelector<HTMLElement>(".cdh-collapse-btn")?.focus({ preventScroll: true });
+    });
+
+    if (collapsed) return;
+    this.addCalendarTime(section);
+
+    if (this.plugin.calendarData.error) {
+      const warning = section.createDiv({ text: this.plugin.calendarData.error, cls: "cdh-cal-error" });
+      const retry = warning.createEl("button", { cls: "cdh-link-btn", text: "重试" });
+      retry.addEventListener("click", () => void this.plugin.refreshCalendar(true));
+      return;
+    }
+
+    const addToday = (parent: HTMLElement) => {
+      const label = `查看今天的日程，${todayCount} 场`;
+      const day = parent.createEl("button", { cls: "cdh-now-divider", attr: { title: label, "aria-label": label } });
+      day.createSpan({ text: `${Number(today.slice(5, 7))} 月`, cls: "cdh-now-month" });
+      day.createSpan({ text: String(Number(today.slice(8))), cls: "cdh-now-day" });
+      day.createSpan({ text: `今天 · 周${formatWeekdayShort(today)}`, cls: "cdh-now-chip" });
+      if (todayCount) day.createSpan({ text: `${todayCount} 场`, cls: "cdh-now-count" });
+      day.addEventListener("click", () => this.openAgenda("all", today));
+      return day;
+    };
+    if (!events.length) {
+      const empty = section.createDiv({ cls: "cdh-cal-empty-day" });
+      addToday(empty);
+      empty.createSpan({ text: this.plugin.calendarData.fetchedAt ? "近期暂无日程" : "正在读取日历…", cls: "cdh-muted-text" });
+      return;
+    }
+    const track = section.createDiv({ cls: "cdh-cal-rail-track", attr: { role: "region", "aria-label": "近期日程时间轴", tabindex: "0" } });
+    trackEl = track;
+    track.style.setProperty("--past-count", String(pastEvents.length));
+    track.style.setProperty("--next-count", String(Math.max(1, upcomingEvents.length)));
+    if (!phone) track.addEventListener("scroll", syncPanButtons, { passive: true });
+    track.addEventListener("keydown", e => {
+      if (e.key === "Home") {
+        e.preventDefault();
+        centerOnNow(true);
+      }
+    });
+
+    const renderRichCard = (ev: CalendarEventItem) => {
+      const rel = formatRelativeDay(ev);
+      const isLive = rel === "进行中";
+      const place = detectPlatformOrLocation(ev);
+
+      const card = track.createDiv({
+        cls: `cdh-cal-card ${
+          pendingMeeting(ev)
+            ? "is-past-todo"
+            : ev.isPast
+            ? "is-past-done"
+            : isLive
+            ? "is-live"
+            : ev.isToday
+            ? "is-today"
+            : ""
+        }`,
+      });
+
+      const r1 = card.createDiv({ cls: "cdh-cc-top" });
+      const timeWrap = r1.createDiv({ cls: "cdh-kh-left" });
+      const dot = timeWrap.createSpan({ cls: "cdh-stage-dot-sm" });
+      dot.style.backgroundColor = pendingMeeting(ev)
+        ? "#ff9f0a"
+        : isLive || ev.isToday
+        ? "#34c759"
+        : ev.isPast
+        ? "var(--cdh-ink-3)"
+        : ev.calendarColor || "#0a84ff";
+      const timeRange = ev.allDay
+        ? `${ev.dateStr.slice(5)} · 全天`
+        : `${ev.dateStr.slice(5)} · ${ev.startTime}${ev.endTime && !phone ? `–${ev.endTime}` : ""}`;
+      timeWrap.createSpan({ text: timeRange, cls: "cdh-cc-time" });
+
+      if (ev.review) {
+        const mark = pendingMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral";
+        r1.createSpan({ text: reviewLabel(ev.review.state), cls: `cdh-micro-badge ${mark}` });
+      } else if (isLive) {
+        r1.createSpan({ text: "进行中", cls: "cdh-micro-badge is-live" });
+      } else {
+        r1.createSpan({
+          text: rel, attr: { "data-meeting-time": ev.id },
+          cls: `cdh-micro-badge ${ev.isToday ? "is-green" : "is-neutral"}`,
+        });
+      }
+
+      if (phone) {
+        const detail = card.createEl("button", { text: ev.summary, cls: "cdh-phone-meeting",
+          attr: { "aria-label": `${ev.summary}，查看 ${ev.dateStr} 的日程` } });
+        detail.addEventListener("click", () => this.openAgenda("all", ev.dateStr));
+      } else card.createDiv({ text: ev.summary, cls: "cdh-cc-title", attr: { title: ev.summary } });
+
+      const r3 = card.createDiv({ cls: "cdh-cc-context" });
+      if (!phone && ev.matchedCompany) {
+        const comp = ev.matchedCompany;
+        const matchBtn = r3.createEl("button", {
+          cls: "cdh-cc-match-btn",
+          attr: { title: `查看「${comp.name}」档案` },
+        });
+        const eff = this.plugin.getEffectiveStage(comp);
+        const cDot = matchBtn.createSpan({ cls: "cdh-stage-dot-sm" });
+        cDot.style.backgroundColor = getStageMeta(this.plugin.getVaultMode(), eff).dotColor;
+        matchBtn.createSpan({ text: `${comp.name} · ${comp.noteCount} 篇` });
+        matchBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.openCompanyDrawer(comp.key);
+        });
+      }
+      if (!phone && place && (!ev.meetingUrl || ev.isPast)) {
+        const pChip = r3.createSpan({ cls: "cdh-cc-place" });
+        addSvgIcon(pChip, place.isOnline ? "video" : "map-pin", "cdh-xs-svg");
+        pChip.createSpan({ text: place.label });
+      } else if (!ev.matchedCompany && ev.calendarName && ev.calendarName !== "日历") {
+        r3.createSpan({ text: ev.calendarName, cls: "cdh-muted-text" });
+      }
+
+      const r4 = card.createDiv({ cls: "cdh-cc-actions" });
+      if (ev.isPast) {
+        if (ev.review) this.addReviewButton(r4, ev);
+        if (ev.review?.state !== "skipped") {
+          const label = ev.review?.state === "linked" ? "补充纪要" : "上传纪要";
+          const upload = r4.createEl("button", { cls: `cdh-cc-btn ${ev.review?.state === "pending" ? "is-primary" : ""}`, attr: { "aria-label": label } });
+          addSvgIcon(upload, "upload-cloud", "cdh-xs-svg");
+          upload.createSpan({ text: label });
+          upload.addEventListener("click", () => this.plugin.openIntakeModal({ company: ev.matchedCompany?.name, date: ev.dateStr, titleHint: ev.summary }));
+        }
+      } else {
+        if (ev.meetingUrl) {
+          const jBtn = r4.createEl("button", { cls: "cdh-cc-btn is-join" });
+          addSvgIcon(jBtn, "video", "cdh-xs-svg");
+          jBtn.createSpan({ text: !phone && place?.isOnline ? `加入${place.label}` : "入会" });
+          jBtn.setAttribute("aria-label", place?.isOnline ? `加入${place.label}` : "入会");
+          jBtn.addEventListener("click", () => this.joinMeeting(ev));
+        }
+        if (!mobile) {
+          const prepBtn = r4.createEl("button", { cls: "cdh-cc-btn" });
+          addSvgIcon(prepBtn, "sparkles", "cdh-xs-svg");
+          prepBtn.createSpan({ text: "会前准备" });
+          prepBtn.setAttribute("aria-label", "会前准备");
+          prepBtn.addEventListener("click", () => {
+            void sendPromptToAssistant(this.app, buildMeetingPrepPrompt(ev), "claudian");
+          });
+        }
+        const noteBtn = r4.createEl("button", { text: "归档", cls: "cdh-cc-btn" });
+        noteBtn.addEventListener("click", () => {
+          this.plugin.openIntakeModal({
+            company: ev.matchedCompany?.name || "",
+            date: ev.dateStr,
+            titleHint: ev.summary,
+          });
+        });
+      }
+    };
+
+    for (const ev of pastEvents) renderRichCard(ev);
+
+    nowAnchorEl = addToday(track);
+
+    if (upcomingEvents.length === 0) {
+      const freeCard = track.createDiv({ cls: "cdh-cal-free-card" });
+      addSvgIcon(freeCard, "check-circle-2", "cdh-nav-icon");
+      const txt = freeCard.createDiv();
+      txt.createDiv({ text: "暂无后续日程", cls: "cdh-cc-title" });
+      if (unarchivedCount) {
+        const review = txt.createEl("button", { text: `整理 ${unarchivedCount} 场会议`, cls: "cdh-link-btn" });
+        review.addEventListener("click", () => this.openAgenda("pending"));
+      }
+    } else {
+      for (const ev of upcomingEvents) renderRichCard(ev);
+    }
+
+    // During startup a restored Obsidian leaf can be detached or have zero width.
+    // Wait for its real pane size; later resizes also change the number of visible meetings.
+    this.railObserver = new ResizeObserver(() => centerOnNow(false));
+    this.railObserver.observe(track);
+    this.railObserver.observe(nowAnchorEl);
+  }
+
+  // ==================== TAB 1: 投资看板 / 全库总控看板 ====================
+
+  private renderBoardMetrics(board: Board): void {
+    const mode = this.plugin.getVaultMode();
+    const general = mode === "general";
+    const stats = this.engine.getStats();
+    const inbox = this.engine.getPendingInboxItems().length;
+    const ribbon = this.bodyEl.createDiv({ cls: "cdh-metrics-ribbon" });
+    const stageMetric = (stage: BoardStage, label: string, sub: string) => {
+      const lane = board.lanes.get(stage)!;
+      this.createMetricCell(ribbon, label, String(lane.visible), sub, getStageMeta(mode, stage).dotColor, () => {
+        if (general && stage === "portfolio" && lane.total === 1) {
+          const personal = this.engine.getAllCompanies().find(c => this.plugin.getEffectiveStage(c) === stage);
+          if (personal) this.openCompanyDrawer(personal.key);
+          return;
+        }
+        this.boardFilters = clearFilters();
+        this.focusLane(stage);
+      });
+    };
+    if (general) {
+      let eigen = 0;
+      for (const note of this.engine.getAllNotes()) if (!note.isIndexOrUtility && note.space === "Eigen") eigen++;
+      stageMetric("active", "CDH 重点推进", `含历史 ${board.lanes.get("active")!.total} 项`);
+      stageMetric("dd", "Eigen Partner", "个工作流");
+      this.createMetricCell(ribbon, "Eigen 资料", String(eigen), "篇笔记", SPACE_META.Eigen.color,
+        () => this.jumpToSearch({ space: "Eigen", groupByCompany: false }));
+      stageMetric("portfolio", "个人一级投资", "直投项目");
+    } else {
+      stageMetric("active", "在手立项", `另有 ${board.lanes.get("dd")!.total} 家跟进`);
+      stageMetric("portfolio", "投后管理", "已投企业");
+      this.createMetricCell(ribbon, "近 30 天活跃", String(stats.activeCompanies30d), `${stats.notes30d} 篇笔记`, "#ff9f0a",
+        () => this.jumpToSearch({ days: 30 }));
+      this.createMetricCell(ribbon, "跨成员协作", String(stats.crossMemberCompanies), "共同覆盖", "#af52de",
+        () => this.jumpToSearch({ member: "cross" }));
+    }
+    this.createMetricCell(ribbon, "近 7 天更新", String(stats.notes7d), inbox ? `Inbox 待整理 ${inbox}` : "篇笔记", "var(--cdh-action)", () => {
+      this.archiveFeedFilter = "all";
+      this.archiveDays = 7;
+      this.switchTab("archive");
+    });
+
+  }
+
+  private toggleBoardFocus(): void {
+    this.boardFocus = !this.boardFocus;
+    this.renderBody();
+    this.bodyEl.scrollTop = 0;
+    this.bodyEl.querySelector<HTMLElement>(".cdh-board-focus")?.focus({ preventScroll: true });
+  }
+
+  private renderBoardTab(): void {
+    this.boardDay = localDay();
+    const general = this.plugin.getVaultMode() === "general";
+    const board = this.getBoard();
+    if (!this.boardFocus) {
+      if (!phone) this.renderBoardMetrics(board);
+      this.renderBoardCalendarStrip();
+    }
+    const toolbar = this.bodyEl.createDiv({ cls: "cdh-subtoolbar cdh-board-toolbar" });
+    const phoneBar = phone ? toolbar.createDiv({ cls: "cdh-phone-board-bar" }) : null;
+    toolbar.toggleClass("is-heatmap", this.boardSubMode === "sectors");
+    const left = toolbar.createDiv({ cls: "cdh-toolbar-left" });
+    const seg = left.createDiv({ cls: "cdh-seg-group" });
+    const switchMode = (id: BoardSubMode, icon: string, label: string) => {
+      const active = this.boardSubMode === id;
+      const btn = seg.createEl("button", {
+        cls: `cdh-seg-btn ${active ? "is-active" : ""}`, attr: { "aria-pressed": String(active) },
+      });
+      addSvgIcon(btn, icon, "cdh-nav-icon");
+      btn.createSpan({ text: label });
+      btn.addEventListener("click", () => {
+        if (active) return;
+        this.boardSubMode = id;
+        this.boardFilters.stage = null;
+        this.renderBody();
+        this.bodyEl.querySelector<HTMLElement>(".cdh-board-toolbar .is-active")?.focus({ preventScroll: true });
+      });
+    };
+    switchMode("kanban", "kanban", general ? "总控看板" : "阶段看板");
+    switchMode("sectors", "grid-2x2", general ? "领域热力图" : "赛道热力图");
+    const focus = left.createEl("button", { cls: "cdh-queue-btn cdh-board-focus", attr: {
+      "aria-pressed": String(this.boardFocus), title: this.boardFocus ? "退出专注 (Esc)" : "隐藏顶部统计和日程，专注看板",
+    } });
+    addSvgIcon(focus, this.boardFocus ? "minimize" : "maximize", "cdh-nav-icon");
+    focus.createSpan({ text: this.boardFocus ? "退出专注" : "专注" });
+    focus.addEventListener("click", () => this.toggleBoardFocus());
+    if (!phone) {
+      const queue = left.createDiv({ cls: "cdh-queue-links" });
+      const tasks = this.actions.entries().filter(entry => !entry.action.completedAt);
+      const today = this.boardDay;
+      const overdue = tasks.filter(({action}) => action.due && action.due < today).length;
+      const follow = queue.createEl("button", { cls: `cdh-queue-btn cdh-open-actions ${overdue ? "is-overdue" : ""}`,
+        attr: { title: `全部 ${tasks.length} 条待办，${overdue} 条已逾期` } });
+      addSvgIcon(follow, "list-checks", "cdh-nav-icon");
+      follow.createSpan({ text: overdue ? `逾期 ${overdue}` : tasks.length ? `待办 ${tasks.length}` : "待办" });
+      follow.addEventListener("click", () => this.openAgenda("actions"));
+      const hasUpdates = this.plugin.activity.changes.size;
+      const isChanges = this.boardFilters.scope === "changes";
+      const updates = queue.createEl("button", { cls: `cdh-queue-btn cdh-open-updates ${hasUpdates ? "has-updates" : ""}`,
+        attr: { "aria-pressed": String(isChanges), title: "筛选有未读笔记或附件的项目" } });
+      addSvgIcon(updates, "bell", "cdh-nav-icon");
+      updates.createSpan({ text: hasUpdates ? `动态 ${hasUpdates}` : "动态" });
+      updates.addEventListener("click", () => {
+        this.boardFilters = clearFilters();
+        if (updates.getAttribute("aria-pressed") !== "true") this.boardFilters.scope = "changes";
+        this.focusLane(null);
+        this.bodyEl.querySelector<HTMLElement>(".cdh-open-updates")?.focus({ preventScroll: true });
+      });
+      if (!mobile && this.boardSubMode === "kanban" && !this.boardFilters.stage) {
+        const reset = queue.createEl("button", { cls: "cdh-queue-btn cdh-layout-reset", attr: { "aria-label": "还原全部列宽并展开折叠列" } });
+        addSvgIcon(reset, "rotate-ccw", "cdh-xs-svg");
+        reset.createSpan({ text: "还原布局" });
+        reset.addEventListener("click", () => {
+          this.laneLayout.reset();
+          this.renderBoardContentOnly();
+          this.bodyEl.querySelector<HTMLElement>(".cdh-lane-title")?.focus({ preventScroll: true });
+        });
+      }
+    }
+    const toggle = (phoneBar ?? left).createEl("button", { cls: "cdh-filter-toggle", attr: { "aria-label": "看板视图与筛选" } });
+    addSvgIcon(toggle, "sliders-horizontal", "cdh-xs-svg");
+    const filterLabel = toggle.createSpan();
+    const filters = toolbar.createDiv({ cls: "cdh-inline-filters" });
+    const updateToggle = () => {
+      const f = this.boardFilters;
+      const count = [f.scope, f.member, f.space, f.sector].filter(value => value !== "all").length;
+      filterLabel.setText(count ? `筛选 ${count}` : phone && this.filtersExpanded ? "收起" : "筛选");
+      toggle.setAttribute("aria-expanded", String(this.filtersExpanded));
+      toolbar.toggleClass("show-filters", this.filtersExpanded);
+    };
+    updateToggle();
+    toggle.addEventListener("click", () => {
+      this.filtersExpanded = !this.filtersExpanded;
+      if (phone && this.filtersExpanded && !filters.childElementCount) populateFilters();
+      updateToggle();
+    });
+    const search = (phoneBar ?? filters).createDiv({ cls: "cdh-board-search" });
+    if (phoneBar) {
+      phoneBar.prepend(search);
+      if (this.calendarStripCollapsed && !this.boardFocus && this.plugin.feed.available && this.plugin.settings.showCalendarStripOnBoard) {
+        const show = phoneBar.createEl("button", { cls: "cdh-collapse-btn", attr: { "aria-label": "展开近期日程", "aria-expanded": "false" } });
+        setIcon(show, "calendar");
+        show.addEventListener("click", () => {
+          this.calendarStripCollapsed = false;
+          this.saveDisplay();
+          this.renderBody();
+          this.bodyEl.querySelector<HTMLElement>(".cdh-collapse-btn")?.focus({ preventScroll: true });
+        });
+      }
+    }
+    addSvgIcon(search, "search", "cdh-mini-icon");
+    const input = search.createEl("input", {
+      type: "text", cls: "cdh-board-search-input", placeholder: general ? "筛项目、行动或备忘" : "筛公司、行动或备忘",
+      value: this.boardFilters.query, attr: { "aria-label": "筛选看板", "aria-keyshortcuts": "/", autocapitalize: "off", enterkeyhint: "search" },
+    });
+    search.createEl("kbd", { cls: "cdh-kbd", text: "/" });
+    const changed = () => {
+      this.laneLimits.clear();
+      this.renderBoardContentOnly();
+    };
+    input.addEventListener("input", (e) => {
+      this.boardFilters.query = input.value;
+      if (this.boardTimer !== null) window.clearTimeout(this.boardTimer);
+      if (!(e as InputEvent).isComposing) this.boardTimer = window.setTimeout(changed, 90);
+    });
+    const select = (label: string, choices: Record<string, string>, value: string, change: (v: string) => void) => {
+      const sel = filters.createEl("select", { cls: "cdh-select", attr: { "aria-label": label, title: label } });
+      for (const [v, text] of Object.entries(choices)) sel.createEl("option", { value: v, text });
+      sel.value = value;
+      sel.addEventListener("change", () => {
+        change(sel.value);
+        toolbar.querySelector(".cdh-open-updates")?.setAttribute("aria-pressed", String(this.boardFilters.scope === "changes"));
+        updateToggle();
+        changed();
+      });
+    };
+    const populateFilters = () => {
+      const f = this.boardFilters;
+      select("跟进范围", SCOPE_LABELS, f.scope, v => f.scope = v as BoardScope);
+      if (general) {
+        select("空间", { all: "全部空间", ...Object.fromEntries(SPACE_LIST.map(sp => [sp, SPACE_META[sp].label])) },
+          f.space, v => f.space = v as SpaceId | "all");
+      } else {
+        select("成员", { all: "全员", cross: "跨成员协作", ...Object.fromEntries([...this.plugin.profile.members, "Team"].map(m => [m, m])) },
+          f.member, v => f.member = v as MemberId | "all" | "cross");
+      }
+      const sectors = general ? GENERAL_SECTORS : CANONICAL_SECTORS;
+      select(general ? "领域" : "赛道", { all: general ? "全部领域" : "全部赛道", ...Object.fromEntries(sectors.map(s => [s, s])) },
+        f.sector, v => f.sector = v);
+      if (this.boardSubMode === "kanban") {
+        select("列内排序，置顶优先", SORT_LABELS, this.boardSort, v => {
+          this.boardSort = v as BoardSort;
+          this.saveDisplay();
+        });
+        const density = filters.createEl("button", { cls: "cdh-icon-btn" });
+        const updateDensity = () => {
+          const label = this.compact ? "恢复标准卡片" : "紧凑卡片";
+          density.title = label;
+          density.setAttribute("aria-label", label);
+          density.setAttribute("aria-pressed", String(this.compact));
+          setIcon(density, this.compact ? "rows-2" : "rows-3");
+          if (phone) density.createSpan({ text: label });
+          this.bodyEl.toggleClass("is-compact", this.compact);
+        };
+        updateDensity();
+        density.addEventListener("click", () => {
+          this.compact = !this.compact;
+          updateDensity();
+          this.saveDisplay();
+        });
+      }
+    };
+    if (!phone || this.filtersExpanded) populateFilters();
+    this.bodyEl.createDiv({ cls: "cdh-board-stage-wrap" });
+    this.renderBoardContentOnly(board);
+  }
+
+  private getBoard(): Board {
+    const filters = this.boardSubMode === "sectors" ? { ...this.boardFilters, history: true } : this.boardFilters;
+    return buildBoard(this.plugin, this.plugin.getVaultMode(), filters, this.boardSort);
+  }
+
+  private focusLane(stage: BoardStage | null): void {
+    if (this.activeTab !== "board") this.captureWorkspace();
+    this.pendingBoardRestore = false;
+    this.activeTab = "board";
+    this.updateNavActive();
+    this.boardSubMode = "kanban";
+    this.boardFilters.stage = stage;
+    this.laneLimits.clear();
+    this.renderBody();
+    const wrap = this.bodyEl.querySelector<HTMLElement>(".cdh-board-stage-wrap")!;
+    wrap.querySelector<HTMLElement>(".cdh-lane-title")?.focus({ preventScroll: true });
+    wrap.scrollIntoView({ block: "nearest" });
+  }
+
+  private renderBoardContentOnly(board?: Board): void {
+    if (this.boardTimer !== null) window.clearTimeout(this.boardTimer);
+    this.boardTimer = null;
+    const wrap = this.bodyEl.querySelector<HTMLElement>(".cdh-board-stage-wrap");
+    if (!wrap) return;
+    this.laneLayout.stopResize();
+    board ??= this.getBoard();
+    wrap.empty();
+    const f = this.boardFilters;
+    const mode = this.plugin.getVaultMode();
+    if (hasCriteria(f) || f.stage || f.history) {
+      const state = wrap.createDiv({ cls: "cdh-board-state" });
+      if (f.stage) {
+        const back = state.createEl("button", { cls: "cdh-link-btn" });
+        addSvgIcon(back, "columns-3", "cdh-xs-svg");
+        back.createSpan({ text: "返回看板" });
+        back.addEventListener("click", () => this.focusLane(null));
+      }
+      const caption = f.stage ? getStageMeta(mode, f.stage).label : "筛选结果";
+      state.createSpan({ text: `${caption} · ${board.count} 项${board.includeHistory ? "（含历史）" : ""}`, attr: { role: "status" } });
+      if (hasCriteria(f) || f.history) {
+        const reset = state.createEl("button", { text: "清除筛选", cls: "cdh-link-btn" });
+        reset.addEventListener("click", () => {
+          this.boardFilters = { ...clearFilters(), stage: f.stage };
+          this.laneLimits.clear();
+          this.renderBody();
+          this.bodyEl.querySelector<HTMLInputElement>(".cdh-board-search-input")?.focus();
+        });
+      }
+    }
+    if (!board.count && !this.engine.getAllCompanies().length && this.engine.isMetadataReady && !hasCriteria(f)) {
+      const empty = wrap.createDiv({ cls: "cdh-first-project" });
+      empty.createEl("h3", { text: "把笔记归到项目下" });
+      empty.createEl("p", { text: "在笔记属性中添加 project 或 company，填入项目名。相同名称的笔记会自动汇总到一张卡片。" });
+      empty.createEl("button", { cls: "cdh-cc-btn is-primary", text: "检索全部笔记" })
+        .addEventListener("click", () => this.jumpToSearch({ groupByCompany: false }));
+      empty.createEl("button", { cls: "cdh-link-btn", text: "设备与同步" })
+        .addEventListener("click", () => this.plugin.openDevicePanel());
+      return;
+    }
+    if (!board.count && hasCriteria(f)) {
+      const empty = wrap.createDiv({ cls: "cdh-empty" });
+      const messages: Partial<Record<BoardScope, string>> = {
+        pinned: "没有符合条件的置顶项目。点卡片上的星标即可置顶。",
+        actions: "没有匹配的待办。在项目卡片上点加号，安排下一步。",
+        due: "今天没有到期或逾期的行动。",
+        changes: "没有未读动态。已读和稍后处理的资料可在「今日」查看。",
+        later: "没有稍后处理的资料。在动态旁点击「稍后」即可保留。",
+        teammates: "暂时没有其他成员的新动态。",
+      };
+      empty.createDiv({ text: messages[f.scope] ?? "没有匹配项目。可以减少筛选条件，或改搜笔记正文。" });
+      if (f.scope === "changes") {
+        const week = empty.createEl("button", { cls: "cdh-link-btn", text: "查看近 7 天更新" });
+        week.addEventListener("click", () => {
+          this.boardFilters = { ...clearFilters(), scope: "week" };
+          this.focusLane(null);
+        });
+      }
+      if (f.query.trim()) {
+        const search = empty.createEl("button", { cls: "cdh-link-btn", text: "检索全部笔记" });
+        search.addEventListener("click", () => this.jumpToSearch({ query: f.query, groupByCompany: false }));
+      }
+      return;
+    }
+    if (this.boardSubMode === "kanban") this.renderKanbanLanes(wrap, board);
+    else this.renderSectorHeatmap(wrap, Array.from(board.lanes.values()).flatMap(l => l.items));
+  }
+
+  private renderKanbanLanes(parent: HTMLElement, board: Board): void {
+    const mode = this.plugin.getVaultMode();
+    const focused = this.boardFilters.stage;
+    if (phone && !focused) {
+      const lanes = [...board.lanes];
+      const valid = this.phoneLane && board.lanes.get(this.phoneLane);
+      if (!valid || (!valid.items.length && hasCriteria(this.boardFilters))) {
+        this.phoneLane = lanes.find(([, lane]) => lane.items.length)?.[0] ?? lanes[0]?.[0];
+      }
+      const selector = parent.createDiv({ cls: "cdh-lane-picker", attr: { role: "group", "aria-label": "选择看板列" } });
+      for (const [id, lane] of lanes) {
+        const meta = getStageMeta(mode, id);
+        const selected = id === this.phoneLane;
+        const button = selector.createEl("button", { cls: "cdh-pick-stage", attr: {
+          "aria-pressed": String(selected), "aria-label": `${meta.label}，${lane.items.length} 项`,
+        } });
+        button.createSpan({ text: mode === "general" && id === "dropped" ? "研究归档" : meta.shortLabel });
+        button.createSpan({ text: String(lane.items.length), cls: "cdh-pick-count" });
+        button.disabled = !lane.items.length && hasCriteria(this.boardFilters);
+        button.addEventListener("click", () => {
+          if (selected) return;
+          this.phoneLane = id;
+          this.renderBoardContentOnly(this.boardTimer === null ? board : undefined);
+          this.bodyEl.querySelector<HTMLElement>(".cdh-pick-stage[aria-pressed=true]")?.focus({ preventScroll: true });
+        });
+      }
+    }
+    const grid = parent.createDiv({ cls: `cdh-kanban-grid ${focused ? "is-focused" : ""}` });
+    if (phone) grid.classList.add("is-phone-list");
+    if (!focused && !mobile) this.laneLayout.apply(grid);
+    const refresh = (stage: BoardStage) => {
+      const position = this.boardPosition();
+      this.renderBoardContentOnly();
+      this.restoreBoardPosition(position);
+      this.bodyEl.querySelector<HTMLElement>(`[data-stage="${stage}"] :is(.cdh-lane-expand,.cdh-lane-fold:not(:disabled),.cdh-lane-title)`)?.focus({ preventScroll: true });
+    };
+    for (const [stage, { items, visible, total }] of board.lanes) {
+      if (focused ? stage !== focused : phone && stage !== this.phoneLane) continue;
+      const meta = getStageMeta(mode, stage);
+      const col = grid.createDiv({
+        cls: `cdh-kanban-col is-stage-${stage}`,
+        attr: { "data-stage": stage, "aria-label": meta.label, role: "region" },
+      });
+      if (!mobile) {
+        if (!focused && this.laneLayout.renderFolded(col, stage, items.length, refresh)) continue;
+        col.addEventListener("dragover", (e) => {
+          if (!this.draggedCompanyKey) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          col.addClass("is-drag-over");
+        });
+
+        col.addEventListener("dragleave", (e) => {
+          const related = e.relatedTarget as Node | null;
+          if (related && col.contains(related)) return;
+          col.removeClass("is-drag-over");
+        });
+
+        col.addEventListener("drop", async (e) => {
+          e.preventDefault();
+          col.removeClass("is-drag-over");
+          const key = this.draggedCompanyKey;
+          this.draggedCompanyKey = null;
+          if (!key) return;
+          const comp = this.engine.getCompany(key);
+          if (!comp) return;
+          await this.handleMoveCompanyStage(comp, stage);
+        });
+      }
+
+      const head = col.createDiv({ cls: "cdh-kanban-head" });
+      const title = head.createEl("button", {
+        cls: "cdh-lane-title", attr: { title: focused ? "返回看板" : `展开${meta.label}`, "aria-expanded": String(!!focused) },
+      });
+      const dot = title.createSpan({ cls: "cdh-stage-dot" });
+      dot.style.backgroundColor = meta.dotColor;
+      title.createSpan({ text: meta.label, cls: "cdh-kanban-title" });
+      title.createSpan({ text: String(items.length), cls: "cdh-count-badge" });
+      addSvgIcon(title, focused ? "minimize-2" : "maximize-2", "cdh-xs-svg");
+      title.addEventListener("click", e => {
+        if (e.detail <= 1) this.focusLane(focused ? null : stage);
+      });
+      head.addEventListener("dblclick", e => {
+        if (!(e.target as HTMLElement).closest("button")) this.focusLane(focused ? null : stage);
+      });
+      if (stage === board.limitedStage && visible < total && !hasCriteria(this.boardFilters)) {
+        const toggle = head.createEl("button", {
+          cls: "cdh-history-btn", text: board.includeHistory ? "收起历史" : "看历史",
+          attr: { title: board.includeHistory ? "隐藏 90 天前的非重点储备" : `显示全部 ${total} 项，含 90 天前的项目储备` },
+        });
+        toggle.addEventListener("click", () => {
+          this.boardFilters.history = !this.boardFilters.history;
+          this.laneLimits.delete(stage);
+          this.renderBoardContentOnly();
+          this.bodyEl.querySelector<HTMLElement>(".cdh-history-btn")?.focus({ preventScroll: true });
+        });
+      }
+      const eigen = mode === "general" && stage === "dd";
+      if (eigen) {
+        col.addClass("is-eigen-lane");
+        const modes = head.createDiv({ cls: "cdh-eigen-views" });
+        for (const [recent, label] of [[false, "工作流"], [true, "近期进展"]] as const) {
+          const selected = recent === this.eigenRecent;
+          const button = modes.createEl("button", { text: label, cls: `cdh-eigen-mode ${selected ? "is-active" : ""}`,
+            attr: { "aria-pressed": String(selected), title: recent ? "最近 30 天的子目录更新，不含归档与历史交接" : "按 Eigen 工作流查看" } });
+          button.addEventListener("click", () => {
+            if (selected) return;
+            const position = this.boardPosition();
+            position.tops.dd = 0;
+            this.eigenRecent = recent;
+            this.laneLimits.delete(stage);
+            this.renderBoardContentOnly();
+            this.restoreBoardPosition(position);
+            this.bodyEl.querySelector<HTMLElement>(".cdh-eigen-mode.is-active")?.focus({ preventScroll: true });
+          });
+        }
+      }
+      if (!focused && !mobile) this.laneLayout.attach(grid, col, head, stage, refresh);
+      if (!mobile) col.createDiv({ cls: "cdh-drop-banner", text: `松开移至「${meta.shortLabel}」` });
+      const list = col.createDiv({ cls: "cdh-kanban-list" });
+      if (items.length === 0) {
+        list.createDiv({
+          text: hasCriteria(this.boardFilters) ? "本列无匹配项" : focused || mobile ? "本列暂无项目" : `拖入${meta.shortLabel}项目`,
+          cls: "cdh-lane-empty",
+        });
+        continue;
+      }
+      if (eigen && this.eigenRecent) {
+        const progress = eigenUpdates(items);
+        list.addClass("is-eigen-progress");
+        if (!progress.length) list.createDiv({ cls: "cdh-lane-empty", text: "近 30 天暂无非归档进展。切回工作流可查看全部资料。" });
+        renderBatch(list, progress, phone ? 7 : 12, ({ company, note, topic, time }) => {
+          const row = list.createDiv({ cls: "cdh-eigen-entry", attr: { "data-company-key": company.key } });
+          const head = row.createDiv({ cls: "cdh-fb-head" });
+          const name = head.createEl("button", { cls: "cdh-dc-name", text: company.name.replace(/^Eigen · /, "") });
+          name.addEventListener("click", () => this.openCompanyDrawer(company.key));
+          head.createSpan({ cls: "cdh-note-date", text: localDay(new Date(time)).slice(5) });
+          if (topic) row.createDiv({ cls: "cdh-eigen-topic", text: topic });
+          const open = row.createEl("button", { cls: "cdh-eigen-note", attr: { title: note.path } });
+          addSvgIcon(open, "file-text", "cdh-xs-svg");
+          open.createSpan({ text: note.title });
+          open.addEventListener("click", e => void this.openNoteFile(note.path, e.metaKey || e.ctrlKey));
+          const task = row.createEl("button", { cls: "cdh-link-btn cdh-eigen-task", text: "转行动" });
+          task.addEventListener("click", () => {
+            this.actions.start(company.key, { path: note.path, label: note.title, mtime: note.mtime });
+            this.openCompanyDrawer(company.key);
+            this.drawerEl.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
+          });
+        }, page => this.laneLimits.set(stage, page), this.laneLimits.get(stage));
+      } else {
+        renderBatch(list, items, phone ? 7 : mobile ? 10 : focused ? 32 : 12, comp => this.renderCompanyCard(list, comp, !mobile && !focused, eigen),
+          page => this.laneLimits.set(stage, page), this.laneLimits.get(stage));
+      }
+    }
+  }
+
+  // ==================== THERMAL HEATMAP ====================
+
+  private renderSectorHeatmap(parent: HTMLElement, companies: CompanyEntity[]): void {
+    const mode = this.plugin.getVaultMode();
+    const isGeneral = mode === "general";
+    const unitLabel = isGeneral ? "项" : "家";
+    const now = Date.now();
+    const d30 = now - 30 * 86400_000;
+    const d90 = now - 90 * 86400_000;
+    const weekMs = 7 * 86400_000;
+
+    const bySector = new Map<string, CompanyEntity[]>();
+    for (const c of companies) {
+      const arr = bySector.get(c.sector) || [];
+      arr.push(c);
+      bySector.set(c.sector, arr);
+    }
+
+    const { member, space } = this.boardFilters;
+
+    interface SectorRow {
+      sector: string;
+      list: CompanyEntity[];
+      active30: number;
+      active90: number;
+      inHand: number;
+      inDd: number;
+      port: number;
+      notes30: number;
+      weeks: number[];
+      heatScore: number;
+    }
+
+    const rows: SectorRow[] = [...bySector.entries()].map(([sector, list]) => {
+      const active30 = list.filter((c) => c.latestDateMs >= d30).length;
+      const active90 = list.filter((c) => c.latestDateMs >= d90).length;
+      const inHand = list.filter((c) => this.plugin.getEffectiveStage(c) === "active").length;
+      const inDd = list.filter((c) => this.plugin.getEffectiveStage(c) === "dd").length;
+      const port = list.filter((c) => this.plugin.getEffectiveStage(c) === "portfolio").length;
+      const weeks: number[] = new Array(12).fill(0);
+      let notes30 = 0;
+      for (const entity of list) {
+        for (const note of entity.notes) {
+          const age = now - note.dateMs;
+          if (age >= 12 * weekMs) break;
+          if (age < 0 || (member !== "all" && member !== "cross" && note.member !== member)) continue;
+          if (space !== "all" && note.space !== space) continue;
+          weeks[11 - Math.floor(age / weekMs)]++;
+          if (note.dateMs >= d30) notes30++;
+        }
+      }
+      const heatScore = active30 * 4 + active90 + inHand * 3 + inDd * 2;
+      return { sector, list, active30, active90, inHand, inDd, port, notes30, weeks, heatScore };
+    });
+
+    rows.sort((a, b) => b.heatScore - a.heatScore || b.list.length - a.list.length);
+    const maxHeat = Math.max(1, ...rows.map((r) => r.heatScore));
+
+    if (!this.heatmapSelectedSector || !bySector.has(this.heatmapSelectedSector)) {
+      this.heatmapSelectedSector = rows[0]?.sector || null;
+      this.heatmapSelectedSubsector = "all";
+    }
+
+    const legendBar = parent.createDiv({ cls: "cdh-hm-legend-bar" });
+    legendBar.createSpan({
+      text: isGeneral ? "点击色块查看领域项目 · 右侧为近12周产出节奏" : "点击色块查看赛道标的 · 右侧为近12周纪要节奏",
+      cls: "cdh-hm-legend-hint",
+    });
+    const legendScale = legendBar.createDiv({ cls: "cdh-hm-scale" });
+    legendScale.createSpan({ text: "冷", cls: "cdh-muted-text" });
+    for (let lv = 0; lv <= 4; lv++) legendScale.createSpan({ cls: `cdh-hm-swatch is-heat-${lv}` });
+    legendScale.createSpan({ text: "热", cls: "cdh-muted-text" });
+
+    const tileGrid = parent.createDiv({ cls: "cdh-hm-grid" });
+
+    for (const r of rows) {
+      const ratio = r.heatScore / maxHeat;
+      const heatLevel =
+        r.active30 === 0 && r.active90 === 0
+          ? 0
+          : ratio >= 0.72
+          ? 4
+          : ratio >= 0.42
+          ? 3
+          : ratio >= 0.18
+          ? 2
+          : 1;
+
+      const selected = this.heatmapSelectedSector === r.sector;
+      const tile = tileGrid.createDiv({
+        cls: `cdh-hm-tile is-heat-${heatLevel} ${selected ? "is-selected" : ""}`,
+      });
+      actionable(tile, `${r.sector}，${r.list.length} ${unitLabel}，近 30 天 ${r.notes30} 篇`);
+      tile.setAttribute("aria-pressed", String(selected));
+      tile.addEventListener("click", () => {
+        this.heatmapSelectedSector = r.sector;
+        this.heatmapSelectedSubsector = "all";
+        this.renderBoardContentOnly();
+        this.bodyEl.querySelector<HTMLElement>(".cdh-hm-tile.is-selected")?.focus({ preventScroll: true });
+      });
+
+      const top = tile.createDiv({ cls: "cdh-hm-top" });
+      top.createSpan({ text: r.sector, cls: "cdh-hm-name" });
+      if (r.active30 > 0) top.createSpan({ text: `+${r.active30}`, cls: "cdh-hm-delta" });
+      else if (r.active90 > 0) top.createSpan({ text: `${r.active90}·90d`, cls: "cdh-hm-delta is-mild" });
+
+      const mid = tile.createDiv({ cls: "cdh-hm-mid" });
+      const nums = mid.createDiv({ cls: "cdh-hm-nums" });
+      nums.createSpan({ text: String(r.list.length), cls: "cdh-hm-total" });
+      nums.createSpan({ text: unitLabel, cls: "cdh-hm-unit" });
+      renderWeeklyBarsSvg(mid, r.weeks);
+
+      const total = Math.max(1, r.list.length);
+      const bar = tile.createDiv({ cls: "cdh-hm-stagebar" });
+      const segs: Array<[number, string]> = [
+        [r.inHand, "#34c759"],
+        [r.inDd, "#af52de"],
+        [r.port, "#0a84ff"],
+      ];
+      for (const [cnt, color] of segs) {
+        if (cnt <= 0) continue;
+        const s = bar.createSpan({ cls: "cdh-hm-sb-seg" });
+        s.style.width = `${Math.max(4, Math.round((cnt / total) * 100))}%`;
+        s.style.backgroundColor = color;
+      }
+
+      const foot = tile.createDiv({ cls: "cdh-hm-foot" });
+      const parts: string[] = [];
+      if (r.inHand) parts.push(`${getStageMeta(mode, "active").shortLabel} ${r.inHand}`);
+      if (r.inDd) parts.push(`${getStageMeta(mode, "dd").shortLabel} ${r.inDd}`);
+      if (r.port) parts.push(`${getStageMeta(mode, "portfolio").shortLabel} ${r.port}`);
+      foot.setText(parts.length ? parts.join(" · ") : `近30天 ${r.notes30} 篇`);
+    }
+
+    if (!this.heatmapSelectedSector) return;
+    const selRow = rows.find((r) => r.sector === this.heatmapSelectedSector);
+    if (!selRow) return;
+
+    const detail = parent.createDiv({ cls: "cdh-hm-detail" });
+    const dHead = detail.createDiv({ cls: "cdh-hm-detail-head" });
+    const dhLeft = dHead.createDiv({ cls: "cdh-kh-left" });
+    dhLeft.createSpan({ text: selRow.sector, cls: "cdh-hm-detail-title" });
+    dhLeft.createSpan({ text: `${selRow.list.length} ${unitLabel}`, cls: "cdh-count-badge" });
+
+    const openInSearch = dHead.createEl("button", { text: "在检索台展开", cls: "cdh-link-btn" });
+    addSvgIcon(openInSearch, "chevron-right", "cdh-xs-svg");
+    openInSearch.addEventListener("click", () => {
+      this.jumpToSearch({
+        sector: selRow.sector,
+        member, space, query: this.boardFilters.query, subsector: this.heatmapSelectedSubsector,
+      });
+    });
+
+    const subCounts = new Map<string, number>();
+    for (const c of selRow.list) {
+      if (c.subsector) subCounts.set(c.subsector, (subCounts.get(c.subsector) || 0) + 1);
+    }
+    const sortedSubs = [...subCounts.entries()].sort((a, b) => b[1] - a[1]);
+    if (!subCounts.has(this.heatmapSelectedSubsector)) this.heatmapSelectedSubsector = "all";
+    if (sortedSubs.length > 0) {
+      const subBar = detail.createDiv({ cls: "cdh-hm-subbar" });
+      const allPill = subBar.createEl("button", {
+        text: `全部 (${selRow.list.length})`,
+        cls: `cdh-sub-pill ${this.heatmapSelectedSubsector === "all" ? "is-active" : ""}`,
+      });
+      allPill.addEventListener("click", () => {
+        this.heatmapSelectedSubsector = "all";
+        this.renderBoardContentOnly();
+      });
+      for (const [sub, cnt] of sortedSubs) {
+        const p = subBar.createEl("button", {
+          text: `${sub} (${cnt})`,
+          cls: `cdh-sub-pill ${this.heatmapSelectedSubsector === sub ? "is-active" : ""}`,
+        });
+        p.addEventListener("click", () => {
+          this.heatmapSelectedSubsector = sub;
+          this.renderBoardContentOnly();
+        });
+      }
+    }
+
+    const filteredList = selRow.list
+      .filter(
+        (c) => this.heatmapSelectedSubsector === "all" || c.subsector === this.heatmapSelectedSubsector
+      )
+      .sort((a, b) => b.latestDateMs - a.latestDateMs || b.noteCount - a.noteCount);
+
+    const table = detail.createDiv({ cls: "cdh-hm-table" });
+    const tHead = table.createDiv({ cls: "cdh-hm-thead" });
+    tHead.createSpan({ text: isGeneral ? "项目 / 主题" : "标的" });
+    tHead.createSpan({ text: isGeneral ? "状态" : "阶段" });
+    tHead.createSpan({ text: isGeneral ? "细分" : "子赛道" });
+    tHead.createSpan({ text: isGeneral ? "空间" : "成员" });
+    tHead.createSpan({ text: "资料" });
+    tHead.createSpan({ text: "最近更新" });
+
+    renderBatch(table, filteredList, phone ? 10 : 60, c => {
+      const eff = this.plugin.getEffectiveStage(c);
+      const effMeta = getStageMeta(mode, eff);
+      const row = table.createDiv({
+        cls: `cdh-hm-row ${this.selectedCompanyKey === c.key ? "is-selected" : ""}`,
+        attr: { "data-company-key": c.key },
+      });
+      actionable(row);
+      row.addEventListener("click", () => this.openCompanyDrawer(c.key));
+
+      const col1 = row.createDiv({ cls: "cdh-hm-c1" });
+      col1.createSpan({ text: c.name, cls: "cdh-hm-comp" });
+      if (!isGeneral && c.isCrossMember) col1.createSpan({ text: "协作", cls: "cdh-mini-cross" });
+      const memo = this.plugin.getCompanyMemo(c.key);
+      if (memo) col1.createSpan({ text: memo, cls: "cdh-hm-memo-inline" });
+
+      const col2 = row.createDiv({ cls: "cdh-hm-c2" });
+      const d = col2.createSpan({ cls: "cdh-stage-dot-sm" });
+      d.style.backgroundColor = effMeta.dotColor;
+      col2.createSpan({ text: effMeta.shortLabel });
+
+      row.createSpan({ text: c.subsector || "—", cls: "cdh-hm-c3" });
+
+      const col4 = row.createDiv({ cls: "cdh-hm-c4" });
+      if (isGeneral) {
+        this.renderSpacePill(col4, c.primarySpace);
+      } else {
+        this.renderAvatarStack(col4, c.members);
+      }
+
+      const col5 = row.createDiv({ cls: "cdh-hm-c5" });
+      col5.createSpan({ text: `${c.noteCount}` });
+      if (c.attachmentCount > 0) {
+        const att = col5.createSpan({ cls: "cdh-inline-stat" });
+        addSvgIcon(att, "paperclip", "cdh-xxs-svg");
+        att.createSpan({ text: String(c.attachmentCount) });
+      }
+      row.createSpan({ text: c.latestDate, cls: "cdh-hm-c6" });
+    });
+  }
+
+  // ==================== TAB 2: 日程与待办 ====================
+
+  private renderAgendaTab(): void {
+    if (!this.plugin.feed.available) this.agendaScope = "actions";
+    const toolbar = this.bodyEl.createDiv({ cls: "cdh-subtoolbar cdh-agenda-tools" });
+    const left = toolbar.createDiv({ cls: "cdh-toolbar-left" });
+    left.createSpan({ text: "日程与待办", cls: "cdh-section-heading" });
+    const events = this.getVisibleCalendarEvents();
+    const needsArchive = events.filter(pendingMeeting).reverse();
+    const seg = left.createDiv({ cls: "cdh-seg-group" });
+    const entries = this.actions.entries();
+    const actionDays = new Map<string, number>();
+    let activeCount = 0;
+    for (const { action } of entries) {
+      if (action.completedAt) continue;
+      activeCount++;
+      if (action.due) actionDays.set(action.due, (actionDays.get(action.due) ?? 0) + 1);
+    }
+    const actionScope = this.agendaScope === "actions";
+    if (!this.plugin.feed.available) seg.remove();
+    for (const [value, label] of [["all", "全部"], ["upcoming", "接下来"], ["pending", needsArchive.length ? `待归档 ${needsArchive.length}` : "待归档"], ["actions", activeCount ? `行动 ${activeCount}` : "行动"]] as const) {
+      if (!this.plugin.feed.available) break;
+      const active = this.agendaScope === value && (!this.agendaSelectedDate || actionScope);
+      const btn = seg.createEl("button", { text: label, cls: `cdh-seg-btn ${active ? "is-active" : ""}`, attr: { "aria-pressed": String(active) } });
+      btn.addEventListener("click", () => this.openAgenda(value));
+    }
+    const right = toolbar.createDiv({ cls: "cdh-inline-filters" });
+    if (this.plugin.feed.readsMac) {
+      const holLabel = right.createEl("label", { cls: "cdh-checkbox-label" });
+      const holCb = holLabel.createEl("input", { type: "checkbox" });
+      holCb.checked = this.plugin.settings.hideHolidayCalendars;
+      holLabel.appendText(" 隐藏节假日");
+      holCb.addEventListener("change", async () => {
+        this.plugin.settings.hideHolidayCalendars = holCb.checked;
+        await this.plugin.saveSettings();
+        this.renderBody();
+      });
+    }
+
+    this.addCalendarTime(right);
+    const syncBtn = right.createEl("button", { cls: "cdh-cc-btn" });
+    addSvgIcon(syncBtn, "refresh-cw", "cdh-xs-svg");
+    syncBtn.createSpan({ text: macCalendar ? "刷新日历" : "刷新" });
+    syncBtn.addEventListener("click", async () => {
+      syncBtn.disabled = true;
+      try {
+        if (macCalendar) await this.plugin.refreshCalendar(true);
+        else await this.plugin.refreshHub();
+      } finally { syncBtn.disabled = false; }
+    });
+
+    if (this.plugin.feed.available && this.plugin.calendarData.error) {
+      this.bodyEl.createDiv({ text: this.plugin.calendarData.error, cls: "cdh-callout-warn" });
+    }
+
+    if (!actionScope && !this.plugin.calendarData.fetchedAt && !this.plugin.calendarData.error) {
+      this.bodyEl.createDiv({ cls: "cdh-empty", text: macCalendar ? "正在读取 Mac 日历…" : "正在读取日程快照…", attr: { role: "status" } });
+      return;
+    }
+    const eventsByDate = new Map<string, CalendarEventItem[]>();
+    for (const ev of events) {
+      const arr = eventsByDate.get(ev.dateStr) || [];
+      arr.push(ev);
+      eventsByDate.set(ev.dateStr, arr);
+    }
+
+    const dateStrip = this.bodyEl.createDiv({ cls: "cdh-date-strip" });
+    for (let offset = -3; offset <= 7; offset++) {
+      const ds = isoDateOffset(offset);
+      const dayEvs = eventsByDate.get(ds) || [];
+      const dueCount = actionDays.get(ds) ?? 0;
+      const isToday = offset === 0;
+      const isSel = this.agendaSelectedDate === ds;
+
+      const cell = dateStrip.createDiv({
+        cls: `cdh-date-cell ${isToday ? "is-today" : ""} ${isSel ? "is-selected" : ""} ${
+          !dayEvs.length && !dueCount ? "is-empty" : ""
+        }`,
+      });
+      actionable(cell, `${formatWeekdayLabel(ds)}，${dayEvs.length} 场日程，${dueCount} 条待办`);
+      cell.setAttribute("aria-pressed", String(isSel));
+      cell.dataset.date = ds;
+      cell.addEventListener("click", () => {
+        if (!actionScope) this.agendaScope = "all";
+        this.agendaSelectedDate = isSel ? null : ds;
+        this.renderBody();
+        this.bodyEl.querySelector<HTMLElement>(`[data-date="${ds}"]`)?.focus();
+      });
+
+      cell.createSpan({ text: isToday ? "今" : `周${formatWeekdayShort(ds)}`, cls: "cdh-dc-wk" });
+      cell.createSpan({ text: String(Number(ds.slice(8, 10))), cls: "cdh-dc-daynum" });
+
+      if (dueCount) cell.createSpan({ cls: "cdh-day-actions", text: String(dueCount), attr: { title: `${dueCount} 条行动到期` } });
+      const dots = cell.createDiv({ cls: "cdh-dc-dots" });
+      for (let i = 0; i < Math.min(4, dayEvs.length); i++) {
+        const dot = dots.createSpan({ cls: "cdh-dc-dot" });
+        dot.style.backgroundColor = pendingMeeting(dayEvs[i])
+          ? "#ff9f0a"
+          : dayEvs[i].matchedCompany
+          ? "#34c759"
+          : "var(--cdh-ink-3)";
+      }
+    }
+
+    if (mobile) {
+      const date = dateStrip.querySelector<HTMLElement>(".is-selected") ?? dateStrip.querySelector<HTMLElement>(".is-today");
+      if (date) {
+        this.railObserver = new ResizeObserver(() => {
+          dateStrip.scrollLeft += date.getBoundingClientRect().left - dateStrip.getBoundingClientRect().left + (date.offsetWidth - dateStrip.clientWidth) / 2;
+        });
+        this.railObserver.observe(dateStrip);
+      }
+    }
+    const filteredEvents = this.agendaSelectedDate ? eventsByDate.get(this.agendaSelectedDate) ?? [] : events;
+    const pending = this.agendaScope === "pending";
+    const upcoming = pending || actionScope ? [] : filteredEvents.filter((e) => !e.isPast);
+    const pastRecent = pending ? needsArchive : actionScope || this.agendaScope === "upcoming" ? [] : filteredEvents.filter((e) => e.isPast).reverse();
+
+    const layout = this.bodyEl.createDiv({ cls: "cdh-agenda-layout" });
+    const leftCol = layout.createDiv({ cls: "cdh-agenda-main" });
+
+    if (actionScope) this.actions.renderAgenda(leftCol, entries, this.agendaSelectedDate, true);
+    if (!actionScope && !this.plugin.calendarData.error && (pending || (this.agendaSelectedDate && !filteredEvents.length))) {
+      if (!pastRecent.length) {
+        const box = leftCol.createDiv({ cls: "cdh-empty" });
+        box.createDiv({ text: pending ? "近期没有待归档会议" : `${formatWeekdayLabel(this.agendaSelectedDate!)} 暂无日程` });
+        box.createEl("button", { cls: "cdh-link-btn", text: "查看全部日程" }).addEventListener("click", () => this.openAgenda("all"));
+      }
+    }
+    if (!actionScope && !pending && !this.plugin.calendarData.error && (upcoming.length > 0 || !this.agendaSelectedDate)) {
+      const upSec = leftCol.createDiv({ cls: "cdh-agenda-section" });
+      upSec.createDiv({
+        text: this.agendaSelectedDate
+          ? formatWeekdayLabel(this.agendaSelectedDate)
+          : `进行中与即将开始 · ${upcoming.length}`,
+        cls: "cdh-block-title",
+      });
+
+      if (upcoming.length === 0) {
+        upSec.createDiv({ text: "暂无即将开始的日程", cls: "cdh-empty-small" });
+      } else {
+        const grouped = new Map<string, CalendarEventItem[]>();
+        for (const ev of upcoming) {
+          const arr = grouped.get(ev.dateStr) || [];
+          arr.push(ev);
+          grouped.set(ev.dateStr, arr);
+        }
+        for (const [dateStr, dayEvents] of grouped.entries()) {
+          const dayBlock = upSec.createDiv({ cls: "cdh-day-group" });
+          if (!this.agendaSelectedDate) {
+            dayBlock.createDiv({ text: formatWeekdayLabel(dateStr), cls: "cdh-day-header" });
+          }
+          for (const ev of dayEvents) this.renderAgendaEventCard(dayBlock, ev);
+        }
+      }
+    }
+
+    if (pastRecent.length > 0) {
+      const pastSec = leftCol.createDiv({ cls: "cdh-agenda-section" });
+      const label = pending ? "待归档会议" : this.agendaSelectedDate ? `${formatWeekdayLabel(this.agendaSelectedDate)} 已结束` : "近期已结束";
+      pastSec.createDiv({ text: `${label} · ${pastRecent.length}`, cls: "cdh-block-title" });
+      renderBatch(pastSec, pastRecent, phone ? 5 : 18, ev => this.renderAgendaEventCard(pastSec, ev));
+    }
+
+    const rightCol = layout.createDiv({ cls: "cdh-agenda-side" });
+    if (!actionScope && !pending) this.actions.renderAgenda(rightCol, entries, this.agendaSelectedDate, false);
+
+    if (!pending && !this.plugin.calendarData.error) {
+      const box = rightCol.createDiv({ cls: "cdh-focus-box" });
+      const head = box.createDiv({ cls: "cdh-fb-head" });
+      head.createSpan({ text: needsArchive.length ? `近期待归档 · ${needsArchive.length}` : "近期归档", cls: "cdh-fb-title" });
+      const all = head.createEl("button", { text: needsArchive.length ? "查看全部" : "去归档页", cls: "cdh-link-btn" });
+      all.addEventListener("click", () => needsArchive.length ? this.openAgenda("pending") : this.switchTab("archive"));
+      if (!needsArchive.length) box.createDiv({ text: "近期没有待归档会议", cls: "cdh-empty-small" });
+      for (const ev of needsArchive.slice(0, 5)) {
+        const row = box.createDiv({ cls: "cdh-focus-row" });
+        const info = row.createDiv({ cls: "cdh-fr-info" });
+        info.createDiv({ text: ev.summary, cls: "cdh-fr-name", attr: { title: ev.summary } });
+        info.createDiv({ text: `${ev.dateStr.slice(5)} ${ev.startTime}`, cls: "cdh-muted-text" });
+        this.addReviewButton(row, ev);
+      }
+    }
+    const companies = this.engine.getAllCompanies();
+    const pinnedOrMemo = companies.filter(
+      (c) => this.plugin.isCompanyPinned(c.key) || Boolean(this.plugin.getCompanyMemo(c.key))
+    );
+    const box2 = rightCol.createDiv({ cls: "cdh-focus-box" });
+    box2.createDiv({ text: pinnedOrMemo.length ? `置顶与备忘 · ${pinnedOrMemo.length}` : "置顶与备忘", cls: "cdh-fb-title" });
+    if (pinnedOrMemo.length === 0) {
+      box2.createDiv({ text: "在看板上置顶项目或写下备忘，这里会集中显示。", cls: "cdh-empty-small" });
+    } else {
+      const mode = this.plugin.getVaultMode();
+      renderBatch(box2, pinnedOrMemo, 8, c => {
+        const eff = this.plugin.getEffectiveStage(c);
+        const effMeta = getStageMeta(mode, eff);
+        const memo = this.plugin.getCompanyMemo(c.key);
+        const row = box2.createDiv({ cls: "cdh-focus-row is-clickable" });
+        actionable(row);
+        row.addEventListener("click", () => this.openCompanyDrawer(c.key));
+        const info = row.createDiv({ cls: "cdh-fr-info" });
+        const line1 = info.createDiv({ cls: "cdh-kh-left" });
+        const d = line1.createSpan({ cls: "cdh-stage-dot-sm" });
+        d.style.backgroundColor = effMeta.dotColor;
+        line1.createSpan({ text: c.name, cls: "cdh-fr-name" });
+        line1.createSpan({ text: effMeta.shortLabel, cls: "cdh-stage-chip" });
+        if (memo) info.createDiv({ text: memo, cls: "cdh-card-memo" });
+      });
+    }
+    const now = Date.now();
+    const vaultMode = this.plugin.getVaultMode();
+    const quietDeals = companies.filter(c => isQuiet(c, this.plugin.getEffectiveStage(c), now, vaultMode, this.plugin));
+    const box3 = rightCol.createDiv({ cls: "cdh-focus-box" });
+    const quietHead = box3.createDiv({ cls: "cdh-fb-head" });
+    quietHead.createSpan({ text: quietDeals.length ? `超 14 天未跟进 · ${quietDeals.length}` : "跟进提醒", cls: "cdh-fb-title" });
+    if (quietDeals.length) {
+      const view = quietHead.createEl("button", { cls: "cdh-link-btn", text: "看板查看" });
+      view.addEventListener("click", () => {
+        this.boardFilters = { ...clearFilters(), scope: "quiet" };
+        this.focusLane(null);
+      });
+    }
+    if (quietDeals.length === 0) {
+      box3.createDiv({ text: "重点项目近期均有更新", cls: "cdh-empty-small" });
+    } else {
+      for (const c of quietDeals.slice(0, 8)) {
+        const row = box3.createDiv({ cls: "cdh-focus-row is-clickable" });
+        actionable(row);
+        row.addEventListener("click", () => this.openCompanyDrawer(c.key));
+        const info = row.createDiv({ cls: "cdh-fr-info" });
+        info.createDiv({ text: c.name, cls: "cdh-fr-name" });
+        info.createDiv({ text: `${c.latestDate} · ${c.sector}`, cls: "cdh-muted-text" });
+      }
+    }
+  }
+
+  private renderAgendaEventCard(parent: HTMLElement, ev: CalendarEventItem, inSheet = false): void {
+    const place = detectPlatformOrLocation(ev);
+    const card = parent.createDiv({
+      cls: `cdh-agenda-card ${pendingMeeting(ev) ? "is-needs-archive" : ev.isPast ? "is-past" : ""}`,
+    });
+
+    const timeCol = card.createDiv({ cls: "cdh-ac-time" });
+    const dot = timeCol.createSpan({ cls: "cdh-stage-dot-sm" });
+    dot.style.backgroundColor = pendingMeeting(ev) ? "#ff9f0a" : ev.calendarColor || "#0a84ff";
+    const tStack = timeCol.createDiv();
+    tStack.createDiv({ text: ev.allDay ? "全天" : ev.startTime, cls: "cdh-ac-start" });
+    if (!ev.allDay && ev.endTime) tStack.createDiv({ text: ev.endTime, cls: "cdh-ac-end" });
+
+    const mainCol = card.createDiv({ cls: "cdh-ac-main" });
+    const titleRow = mainCol.createDiv({ cls: "cdh-ac-title-row" });
+    titleRow.createSpan({ text: ev.summary, cls: "cdh-ac-title" });
+    if (ev.review) titleRow.createSpan({ text: reviewLabel(ev.review.state), cls: `cdh-micro-badge ${pendingMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral"}` });
+    if (formatRelativeDay(ev) === "进行中") titleRow.createSpan({ text: "进行中", cls: "cdh-micro-badge is-live" });
+
+    const metaRow = mainCol.createDiv({ cls: "cdh-ac-meta" });
+    if (inSheet) {
+      const date = metaRow.createEl("button", { text: formatWeekdayLabel(ev.dateStr), cls: "cdh-link-btn" });
+      date.addEventListener("click", () => this.openAgenda("all", ev.dateStr));
+    } else if (ev.isPast) metaRow.createSpan({ text: ev.dateStr.slice(5), cls: "cdh-date-text" });
+    if (ev.matchedCompany && !inSheet) {
+      const compBtn = metaRow.createEl("button", {
+        text: `${ev.matchedCompany.name} · ${ev.matchedCompany.sector} · ${ev.matchedCompany.noteCount}篇`,
+        cls: "cdh-cp-match",
+      });
+      compBtn.addEventListener("click", () => {
+        if (ev.matchedCompany) this.openCompanyDrawer(ev.matchedCompany.key);
+      });
+    }
+    if (place) {
+      const pChip = metaRow.createSpan({ cls: "cdh-cc-place" });
+      addSvgIcon(pChip, place.isOnline ? "video" : "map-pin", "cdh-xs-svg");
+      pChip.createSpan({ text: place.label });
+    }
+
+    const actCol = card.createDiv({ cls: "cdh-ac-actions" });
+    if (ev.meetingUrl && !ev.isPast) {
+      const join = actCol.createEl("button", { cls: "cdh-cc-btn is-join" });
+      addSvgIcon(join, "video", "cdh-xs-svg");
+      join.createSpan({ text: "入会" });
+      join.addEventListener("click", () => this.joinMeeting(ev));
+    }
+    if (!ev.isPast && !mobile) {
+      const prep = actCol.createEl("button", { cls: "cdh-cc-btn" });
+      addSvgIcon(prep, "sparkles", "cdh-xs-svg");
+      prep.createSpan({ text: "会前准备" });
+      prep.addEventListener("click", () => {
+        void sendPromptToAssistant(this.app, buildMeetingPrepPrompt(ev), "claudian");
+      });
+    }
+    if (ev.review) this.addReviewButton(actCol, ev);
+    if (ev.review?.state === "skipped") return;
+    const arch = actCol.createEl("button", {
+      text: ev.review?.state === "linked" ? "补充纪要" : "归档",
+      cls: ev.review?.state === "pending" ? "cdh-cc-btn is-primary" : "cdh-cc-btn",
+    });
+    arch.addEventListener("click", () => {
+      this.plugin.openIntakeModal({
+        company: ev.matchedCompany?.name || "",
+        date: ev.dateStr,
+        titleHint: ev.summary,
+      });
+    });
+  }
+
+  // ==================== TAB 3: 多维检索 (LAZY FULL-TEXT & LAZY SNIPPETS) ====================
+
+  private renderSearchTab(): void {
+    const mode = this.plugin.getVaultMode();
+    const isGeneral = mode === "general";
+    const searchWrap = this.bodyEl.createDiv({ cls: "cdh-search-panel" });
+
+    const inputBar = searchWrap.createDiv({ cls: "cdh-search-bar" });
+    addSvgIcon(inputBar, "search", "cdh-search-icon");
+
+    const input = inputBar.createEl("input", {
+      type: phone ? "search" : "text", cls: "cdh-search-input",
+      placeholder: isGeneral ? "搜索项目、策略、工具或笔记" : "搜索公司、赛道、参会人或笔记",
+      value: this.filter.query, attr: { "aria-label": "检索关键词", "aria-keyshortcuts": "/", autocapitalize: "off", enterkeyhint: "search" },
+    });
+    inputBar.createSpan({ cls: "cdh-search-hint", text: "空格分词 · 方向键选择 · 回车打开" });
+    this.searchInputEl = input;
+
+    const clearBtn = inputBar.createEl("button", { text: "重置", cls: "cdh-ghost-btn" });
+    clearBtn.addEventListener("click", () => {
+      this.jumpToSearch({ groupByCompany: this.filter.groupByCompany });
+      this.bodyEl.scrollTop = 0;
+    });
+
+    const facets = searchWrap.createDiv({ cls: "cdh-facet-bar" });
+    if (mobile) {
+      const expand = inputBar.createEl("button", { text: "筛选", cls: "cdh-link-btn", attr: { "aria-expanded": "false" } });
+      facets.addClass("is-folded");
+      expand.addEventListener("click", () => {
+        const open = !facets.classList.toggle("is-folded");
+        if (open && !facets.childElementCount) populateFacets();
+        expand.setAttribute("aria-expanded", String(open));
+        expand.setText(open ? "收起" : "筛选");
+      });
+    }
+    const addSelect = (
+      label: string,
+      options: Array<{ value: string; label: string }>,
+      current: string,
+      onChange: (val: string) => void
+    ) => {
+      const grp = facets.createEl("label", { cls: "cdh-facet-item" });
+      grp.createSpan({ text: label, cls: "cdh-facet-label" });
+      const sel = grp.createEl("select", { cls: "cdh-select", attr: { "aria-label": label } });
+      for (const o of options) sel.createEl("option", { value: o.value, text: o.label });
+      sel.value = current;
+      sel.addEventListener("change", () => onChange(sel.value));
+    };
+
+    const populateFacets = () => {
+      if (isGeneral) {
+        addSelect(
+          "空间",
+          [
+            { value: "all", label: "全部空间" },
+            ...SPACE_LIST.map((sp) => ({ value: sp, label: SPACE_META[sp].label })),
+            { value: "CodingDaily", label: "Coding & 日常" },
+          ],
+          this.filter.space,
+          (v) => {
+            this.filter.space = v as SearchFilter["space"];
+            renderResults();
+          }
+        );
+      }
+
+      addSelect(
+        "栏目",
+        [
+          { value: "all", label: "全部" },
+          { value: "active", label: isGeneral ? "CDH 在手项目" : "在手项目" },
+          { value: "pipeline", label: isGeneral ? "待推进 / 储备" : "项目储备" },
+          { value: "portfolio", label: "投后管理" },
+          { value: "research", label: isGeneral ? "研究 / 量化" : "行业研究" },
+          { value: "weekly_pb", label: "周会 / PB" },
+          { value: "lp", label: "LP 关系" },
+          { value: "dropped", label: "已放弃" },
+          { value: "internal", label: "内部事务" },
+          { value: "other", label: "其他 / 剪藏" },
+        ],
+        this.filter.bucket,
+        (v) => {
+          this.filter.bucket = v as BucketId | "all";
+          renderResults();
+        }
+      );
+
+      if (!isGeneral) {
+        addSelect(
+          "成员",
+          [
+            { value: "all", label: "全员" },
+            { value: "cross", label: "跨成员协作" },
+            ...[...this.plugin.profile.members, "Team"].map((m) => ({ value: m, label: m })),
+          ],
+          this.filter.member,
+          (v) => {
+            this.filter.member = v as MemberId | "all" | "cross";
+            renderResults();
+          }
+        );
+      }
+
+      const sectorChoices = isGeneral ? GENERAL_SECTORS : CANONICAL_SECTORS;
+      addSelect(
+        isGeneral ? "领域" : "行业",
+        [{ value: "all", label: isGeneral ? "全部领域" : "全部行业" }, ...sectorChoices.map((s) => ({ value: s, label: s }))],
+        this.filter.sector,
+        (v) => {
+          this.filter.sector = v;
+          this.filter.subsector = "all";
+          facets.empty();
+          populateFacets();
+          renderResults();
+          facets.querySelector<HTMLElement>(`select[aria-label="${isGeneral ? "领域" : "行业"}"]`)?.focus({ preventScroll: true });
+        }
+      );
+
+      const subs = this.engine.getSubsectorsForSector(this.filter.sector);
+      if (subs.length > 0 && this.filter.sector !== "all") {
+        addSelect(
+          "子赛道",
+          [{ value: "all", label: "全部" }, ...subs.map((s) => ({ value: s, label: s }))],
+          this.filter.subsector,
+          (v) => {
+            this.filter.subsector = v;
+            renderResults();
+          }
+        );
+      }
+
+      addSelect(
+        "类型",
+        [
+          { value: "all", label: "全部" },
+          { value: "with_attachments", label: "项目有附件" },
+          ...Object.entries(DOC_TYPE_LABELS).map(([k, v]) => ({ value: k, label: v })),
+        ],
+        this.filter.docType,
+        (v) => {
+          this.filter.docType = v as DocTypeCategory | "all" | "with_attachments";
+          renderResults();
+        }
+      );
+
+      addSelect(
+        "时间",
+        [
+          { value: "0", label: "全部" },
+          { value: "7", label: "7天" },
+          { value: "30", label: "30天" },
+          { value: "90", label: "90天" },
+          { value: "365", label: "1年" },
+        ],
+        String(this.filter.days),
+        (v) => {
+          this.filter.days = Number(v);
+          renderResults();
+        }
+      );
+    };
+    if (!mobile) populateFacets();
+
+    const modeBar = searchWrap.createDiv({ cls: "cdh-results-meta" });
+    const countEl = modeBar.createSpan({ cls: "cdh-results-count", attr: { role: "status" } });
+
+    const rightToggles = modeBar.createDiv({ cls: "cdh-toggle-group" });
+    const bodyLabel = rightToggles.createEl("label", { cls: "cdh-checkbox-label" });
+    const bodyCheck = bodyLabel.createEl("input", { type: "checkbox" });
+    bodyLabel.appendText(" 含正文");
+    if (mobile) bodyLabel.remove();
+    bodyCheck.addEventListener("change", () => {
+      this.searchBodyEnabled = bodyCheck.checked;
+      renderResults();
+    });
+    const reviewLabel = rightToggles.createEl("label", { cls: "cdh-checkbox-label" });
+    const reviewCb = reviewLabel.createEl("input", { type: "checkbox" });
+    reviewCb.checked = this.filter.onlyNeedsReview;
+    reviewLabel.appendText(" 未复核");
+    reviewCb.addEventListener("change", () => {
+      this.filter.onlyNeedsReview = reviewCb.checked;
+      renderResults();
+    });
+
+    const seg = rightToggles.createDiv({ cls: "cdh-seg-group" });
+    const byCompBtn = seg.createEl("button", {
+      text: isGeneral ? "按项目" : "按公司",
+      cls: `cdh-seg-btn ${this.filter.groupByCompany ? "is-active" : ""}`,
+    });
+    const byNoteBtn = seg.createEl("button", {
+      text: "按笔记",
+      cls: `cdh-seg-btn ${!this.filter.groupByCompany ? "is-active" : ""}`,
+    });
+
+    byCompBtn.addEventListener("click", () => {
+      this.filter.groupByCompany = true;
+      byCompBtn.addClass("is-active");
+      byNoteBtn.removeClass("is-active");
+      renderResults();
+    });
+    byNoteBtn.addEventListener("click", () => {
+      this.filter.groupByCompany = false;
+      byNoteBtn.addClass("is-active");
+      byCompBtn.removeClass("is-active");
+      renderResults();
+    });
+
+    const resultsEl = searchWrap.createDiv({ cls: "cdh-results-list" });
+    let renderGen = 0;
+
+    const renderResults = (preservePage = false) => {
+      if (!preservePage) {
+        this.searchPage = 1;
+        this.searchTop = 0;
+        this.bodyEl.scrollTop = 0;
+      }
+      if (this.searchTimer !== null) window.clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+      const gen = ++renderGen;
+      this.snippets?.disconnect();
+      this.snippets = undefined;
+      byCompBtn.setAttribute("aria-pressed", String(this.filter.groupByCompany));
+      byNoteBtn.setAttribute("aria-pressed", String(!this.filter.groupByCompany));
+      resultsEl.empty();
+      const q = this.filter.query.trim();
+      if (!this.engine.isMetadataReady) { countEl.setText("正在整理笔记…"); return; }
+      bodyCheck.disabled = mobile || !this.plugin.settings.enableFullTextIndex;
+      this.filter.includeBody = bodyCheck.checked = !bodyCheck.disabled && this.searchBodyEnabled;
+      bodyLabel.title = bodyCheck.disabled ? "在插件设置中启用按需正文检索" : "输入关键词后按需加载，取消勾选可释放正文索引";
+      this.engine.setSearchUsage(this, q, this.filter.includeBody);
+      if (q && this.filter.includeBody) {
+        this.snippets = new IntersectionObserver((entries, observer) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting || gen !== renderGen) continue;
+            const el = entry.target as HTMLElement;
+            observer.unobserve(el);
+            void this.engine.loadSnippetForPath(el.dataset.path!, q).then(txt => {
+              if (gen !== renderGen || !el.isConnected) return;
+              delete el.dataset.path;
+              if (txt) highlightText(el, txt, q);
+            });
+          }
+        }, { root: this.bodyEl, rootMargin: "150px 0px" });
+      }
+      const ftTag = !q ? "" : !this.filter.includeBody ? " · 标题与元数据" : this.engine.isFullTextReady
+        ? " · 含正文" : " · 正在加载正文，结果将自动更新";
+      const noMatches = (message: string) => {
+        const empty = resultsEl.createDiv({ cls: "cdh-empty" });
+        empty.createDiv({ text: this.filter.includeBody && this.engine.isHydratingFullText ? "暂未匹配，仍在检索正文…" : message });
+        if (this.filter.groupByCompany) {
+          empty.createEl("button", { cls: "cdh-link-btn", text: "改按笔记检索" }).addEventListener("click", () => byNoteBtn.click());
+        }
+        empty.createEl("button", { cls: "cdh-link-btn", text: "重置筛选" }).addEventListener("click", () => clearBtn.click());
+      };
+
+      if (phone && this.filter.groupByCompany) {
+        const f = this.filter;
+        const all = !q && f.bucket === "all" && f.member === "all" && f.space === "all" && f.sector === "all" &&
+          f.subsector === "all" && f.docType === "all" && !f.days && !f.onlyNeedsReview;
+        // Empty search can page the already-sorted company list directly. Do
+        // not allocate and sort one hit per note before the first keystroke.
+        const hits = all ? this.engine.getAllCompanies() : this.engine.searchCompanies(f, Infinity);
+        countEl.setText(`${hits.length} ${isGeneral ? "个项目" : "家公司"}${q ? " · 元数据" : ""}`);
+        if (!hits.length) { noMatches("未找到匹配项目，试试按笔记检索。"); return; }
+        renderBatch<CompanyEntity | SearchCompanyHit>(resultsEl, hits, 8, hit => {
+          const company = "matchingNotes" in hit ? hit.company : hit;
+          const row = resultsEl.createDiv({ cls: "cdh-search-company-card cdh-phone-hit", attr: { "data-company-key": company.key } });
+          const head = row.createDiv({ cls: "cdh-phone-match" });
+          const title = head.createEl("button", { cls: "cdh-sc-name", attr: { "aria-label": `打开${company.name}档案` } });
+          highlightText(title, company.name, q);
+          title.addEventListener("click", () => this.openCompanyDrawer(company.key));
+          const stage = getStageMeta(mode, this.plugin.getEffectiveStage(company));
+          head.createSpan({ text: `${stage.shortLabel} · ${company.noteCount} 篇`, cls: "cdh-note-date" });
+          const memo = this.plugin.getCompanyMemo(company.key);
+          if (memo) row.createDiv({ cls: "cdh-card-memo", text: memo });
+          const addNote = (note: CompanyEntity["notes"][number]) => {
+            const item = row.createEl("button", { cls: "cdh-phone-result", attr: { title: note.path } });
+            highlightText(item.createSpan(), note.title, q);
+            item.createSpan({ cls: "cdh-note-date", text: (note.date || localDay(new Date(note.mtime))).slice(5) });
+            item.addEventListener("click", e => void this.openNoteFile(note.path, e.ctrlKey || e.metaKey));
+          };
+          if ("matchingNotes" in hit) for (const match of hit.matchingNotes) addNote(match.note);
+          else addNote(company.notes[0]);
+        }, page => { this.searchPage = page; }, this.searchPage);
+        return;
+      }
+      if (this.filter.groupByCompany) {
+        const compHits = this.engine.searchCompanies(this.filter, Infinity);
+        countEl.setText(`${compHits.length} ${isGeneral ? "个项目" : "家公司"}${ftTag}`);
+        if (!compHits.length) {
+          noMatches(isGeneral ? "没有匹配项目，独立笔记不归入项目。" : "没有匹配公司，行业研究和周会可能没有关联公司。");
+          return;
+        }
+        renderBatch(resultsEl, compHits, 24, hit => {
+          const c = hit.company;
+          const eff = this.plugin.getEffectiveStage(c);
+          const effMeta = getStageMeta(mode, eff);
+          const row = resultsEl.createDiv({ cls: "cdh-search-company-card", attr: { "data-company-key": c.key } });
+
+          const header = row.createDiv({ cls: "cdh-sc-header" });
+          const left = header.createDiv({ cls: "cdh-sc-left" });
+          const sDot = left.createSpan({ cls: "cdh-stage-dot" });
+          sDot.style.backgroundColor = effMeta.dotColor;
+
+          const nameBtn = left.createEl("button", { cls: "cdh-sc-name" });
+          highlightText(nameBtn, c.name, q);
+          nameBtn.addEventListener("click", () => this.openCompanyDrawer(c.key));
+
+          left.createSpan({ text: effMeta.shortLabel, cls: "cdh-stage-chip" });
+          if (isGeneral) this.renderSpacePill(left, c.primarySpace);
+          left.createSpan({
+            text: c.subsector ? `${c.sector} · ${c.subsector}` : c.sector,
+            cls: "cdh-muted-text",
+          });
+          if (!isGeneral && c.isCrossMember) left.createSpan({ text: "协作", cls: "cdh-mini-cross" });
+
+          const right = header.createDiv({ cls: "cdh-sc-right" });
+          if (!isGeneral) this.renderAvatarStack(right, c.members);
+          right.createSpan({ text: `${c.noteCount}篇`, cls: "cdh-muted-text" });
+          if (c.attachmentCount > 0) {
+            const att = right.createSpan({ cls: "cdh-inline-stat" });
+            addSvgIcon(att, "paperclip", "cdh-xxs-svg");
+            att.createSpan({ text: String(c.attachmentCount) });
+          }
+          right.createSpan({ text: c.latestDate, cls: "cdh-date-text" });
+
+          const memo = this.plugin.getCompanyMemo(c.key);
+          if (memo) row.createDiv({ text: memo, cls: "cdh-card-memo" });
+
+          const notesWrap = row.createDiv({ cls: "cdh-sc-notes" });
+          for (const nh of hit.matchingNotes) {
+            const nRow = notesWrap.createDiv({ cls: "cdh-sc-note-item" });
+            actionable(nRow, `打开 ${nh.note.title}`);
+            nRow.title = nh.note.title;
+            nRow.addEventListener("click", (e) => {
+              e.stopPropagation();
+              this.openNoteFile(nh.note.path, e.metaKey || e.ctrlKey);
+            });
+            nRow.createSpan({ text: nh.note.date.slice(2) || "—", cls: "cdh-note-date" });
+            nRow.createSpan({
+              text: memberInitial(nh.note.member),
+              cls: `cdh-avatar-sm is-m-${this.plugin.profile.tone(nh.note.member)}`,
+              attr: { title: nh.note.member },
+            });
+            const tSpan = nRow.createSpan({ cls: "cdh-note-title" });
+            highlightText(tSpan, nh.note.title, q);
+
+            if (this.snippets) {
+              const snipEl = notesWrap.createDiv({ cls: "cdh-snippet", attr: { "data-path": nh.note.path } });
+              if (nh.snippet) highlightText(snipEl, nh.snippet, q);
+              this.snippets.observe(snipEl);
+            }
+          }
+
+          if (c.noteCount > 3) {
+            const openAll = row.createEl("button", { text: `全部 ${c.noteCount} 篇`, cls: "cdh-link-btn" });
+            addSvgIcon(openAll, "chevron-right", "cdh-xs-svg");
+            openAll.addEventListener("click", () => this.openCompanyDrawer(c.key));
+          }
+        }, page => { this.searchPage = page; this.snippets?.disconnect(); }, this.searchPage);
+      } else {
+        const noteHits = this.engine.searchNotes(this.filter, this.plugin.settings.showIndexUtilityNotesInSearch, Infinity);
+        countEl.setText(`${noteHits.length} 篇笔记${ftTag}`);
+        if (!noteHits.length) {
+          noMatches("未找到匹配笔记，试试更短的关键词或其他时间范围。");
+          return;
+        }
+        renderBatch(resultsEl, noteHits, phone ? 10 : 40, nh => {
+          const n = nh.note;
+          const card = resultsEl.createDiv({ cls: "cdh-note-result-card" });
+          actionable(card, `打开 ${n.title}`);
+          card.addEventListener("click", (e) => this.openNoteFile(n.path, e.metaKey || e.ctrlKey));
+
+          const top = card.createDiv({ cls: "cdh-nr-top" });
+          const titleEl = top.createSpan({ cls: "cdh-nr-title" });
+          highlightText(titleEl, n.title, q);
+
+          const meta = top.createDiv({ cls: "cdh-nr-meta" });
+          if (isGeneral) {
+            this.renderSpacePill(meta, n.space);
+          } else {
+            meta.createSpan({ text: BUCKET_META[n.bucket].shortLabel, cls: "cdh-stage-chip" });
+            meta.createSpan({ text: n.member, cls: `cdh-member-pill is-m-${this.plugin.profile.tone(n.member)}` });
+          }
+          meta.createSpan({ text: n.sector, cls: "cdh-muted-text" });
+          meta.createSpan({ text: n.date || "—", cls: "cdh-date-text" });
+
+          const snipEl = card.createDiv({ cls: "cdh-snippet" });
+          if (nh.snippet) highlightText(snipEl, nh.snippet, q);
+          if (this.snippets) {
+            snipEl.dataset.path = n.path;
+            this.snippets.observe(snipEl);
+          }
+
+          const pathLine = card.createDiv({ cls: "cdh-nr-path" });
+          pathLine.createSpan({ text: n.path });
+          if (n.companyKey) {
+            const compLink = pathLine.createEl("button", { text: n.company, cls: "cdh-inline-link" });
+            compLink.addEventListener("click", (e) => {
+              e.stopPropagation();
+              this.openCompanyDrawer(n.companyKey);
+            });
+          }
+        }, page => { this.searchPage = page; this.snippets?.disconnect(); }, this.searchPage);
+      }
+    };
+    this.refreshResults = () => {
+      const top = this.bodyEl.scrollTop || this.searchTop;
+      renderResults(true);
+      this.bodyEl.scrollTop = top;
+    };
+    input.addEventListener("input", (e) => {
+      this.filter.query = input.value;
+      if (this.searchTimer !== null) window.clearTimeout(this.searchTimer);
+      if ((e as InputEvent).isComposing) return;
+      if (this.filter.query.trim()) this.searchTimer = window.setTimeout(renderResults, phone ? 105 : 160);
+      else renderResults();
+    });
+
+    renderResults(true);
+  }
+
+  // ==================== TAB 4: 团队动态 / 空间总览 ====================
+
+  private renderTeamTab(): void {
+    const general = this.plugin.getVaultMode() === "general";
+    const toolbar = this.bodyEl.createDiv({ cls: "cdh-subtoolbar cdh-pulse-head" });
+    const title = toolbar.createDiv({ cls: "cdh-toolbar-left" });
+    title.createSpan({ text: general ? "空间动态" : "团队动态", cls: "cdh-section-heading" });
+    const seg = toolbar.createDiv({ cls: "cdh-seg-group" });
+    for (const d of [7, 30, 90]) {
+      const active = this.teamDays === d;
+      const btn = seg.createEl("button", {
+        text: `${d} 天`, cls: `cdh-seg-btn ${active ? "is-active" : ""}`, attr: { "aria-pressed": String(active) },
+      });
+      btn.addEventListener("click", () => {
+        this.teamDays = d;
+        this.renderBody();
+        this.bodyEl.querySelector<HTMLElement>(".cdh-pulse-head .is-active")?.focus({ preventScroll: true });
+      });
+    }
+    const cutoff = Date.now() - this.teamDays * 86400_000;
+    const all = this.engine.getAllNotes();
+    const notes = all.filter(n => !n.isIndexOrUtility && n.dateMs >= cutoff)
+      .sort((a, b) => b.dateMs - a.dateMs || b.mtime - a.mtime);
+    const recent = { days: this.teamDays, groupByCompany: false };
+    const review = notes.filter(n => n.needsReview).length;
+    title.createEl("button", { text: `${notes.length} 篇笔记`, cls: "cdh-link-btn" })
+      .addEventListener("click", () => this.jumpToSearch(recent));
+    if (review) title.createEl("button", { text: `${review} 篇待复核`, cls: "cdh-micro-badge is-amber" })
+      .addEventListener("click", () => this.jumpToSearch({ ...recent, onlyNeedsReview: true }));
+
+    if (!general) {
+      const weekly = all.filter(n => n.bucket === "weekly_pb" && n.path.includes("00-周会") && !n.isIndexOrUtility)
+        .sort((a, b) => b.dateMs - a.dateMs).slice(0, 6);
+      if (weekly.length) {
+        const bar = this.bodyEl.createDiv({ cls: "cdh-weekly-strip" });
+        bar.createSpan({ text: "最近周会", cls: "cdh-facet-label" });
+        for (const w of weekly) {
+          bar.createEl("button", { text: w.basename.replace(/^每周复盘\s*-\s*/, ""), cls: "cdh-sub-pill" })
+            .addEventListener("click", e => this.openNoteFile(w.path, e.metaKey || e.ctrlKey));
+        }
+      }
+    }
+    const featured = this.engine.getAllCompanies().filter(c => c.latestDateMs >= cutoff && (general || c.isCrossMember));
+    if (featured.length) {
+      const block = this.bodyEl.createDiv({ cls: "cdh-team-block" });
+      const head = block.createDiv({ cls: "cdh-block-head" });
+      head.createSpan({ text: `${general ? "活跃项目与工作流" : "跨成员共同覆盖"} · ${featured.length}`, cls: "cdh-block-title" });
+      const more = head.createEl("button", { text: "查看全部", cls: "cdh-link-btn" });
+      addSvgIcon(more, "chevron-right", "cdh-xs-svg");
+      more.addEventListener("click", () => this.jumpToSearch({ days: this.teamDays, member: general ? "all" : "cross" }));
+      const cards = block.createDiv({ cls: "cdh-cross-grid" });
+      for (const c of featured.slice(0, phone ? 2 : 8)) this.renderCompanyCard(cards, c, false);
+    }
+    const grid = this.bodyEl.createDiv({ cls: "cdh-member-grid" });
+    const groups: Array<{ label: string; member?: MemberId; space?: SpaceId | "CodingDaily" }> = general ? [
+      { label: "Eigen Partner", space: "Eigen" }, { label: "Quant & OpenClaw", space: "Quant" },
+      { label: "投资 & CDH", space: "Deals" }, { label: "Coding & 日常", space: "CodingDaily" },
+    ] : this.plugin.profile.members.map(member => ({ member, label: member }));
+    if (phone && general) {
+      const picker = grid.createDiv({ cls: "cdh-mobile-sections", attr: { role: "group", "aria-label": "选择空间" } });
+      for (const group of groups) {
+        const space = group.space!;
+        const button = picker.createEl("button", { cls: "cdh-choice", text: space === "CodingDaily" ? "工具日常" : SPACE_META[space].shortLabel,
+          attr: { "aria-label": group.label, "aria-pressed": String(this.phoneSpace === space) } });
+        button.addEventListener("click", () => {
+          if (this.phoneSpace === space) return;
+          this.phoneSpace = space;
+          this.renderBody();
+        });
+      }
+      toolbar.after(grid);
+    }
+    for (const { label, member, space } of groups) {
+      if (phone && general && this.phoneSpace !== space) continue;
+      const matching = notes.filter(n => member ? n.member === member : space === "CodingDaily" ?
+        n.space === "Coding" || n.space === "Daily" : n.space === space);
+      const entities = new Set(matching.map(n => n.companyKey).filter(Boolean));
+      const col = grid.createDiv({ cls: "cdh-member-col" });
+      const head = col.createDiv({ cls: "cdh-kanban-head" });
+      const left = head.createDiv({ cls: "cdh-kh-left" });
+      if (member) left.createSpan({ text: memberInitial(member), cls: `cdh-avatar is-m-${this.plugin.profile.tone(member)}` });
+      if (space) left.createSpan({ cls: "cdh-stage-dot" }).style.backgroundColor = SPACE_META[space === "CodingDaily" ? "Coding" : space].color;
+      left.createSpan({ text: label, cls: "cdh-kanban-title" });
+      const stats = head.createEl("button", { text: `${matching.length} 篇 · ${entities.size} ${general ? "项" : "家"}`, cls: "cdh-link-btn" });
+      stats.addEventListener("click", () => this.jumpToSearch({ ...recent, member: member ?? "all", space: space ?? "all" }));
+      const list = col.createDiv({ cls: "cdh-team-note-list" });
+      if (!matching.length) list.createDiv({ text: `近 ${this.teamDays} 天暂无更新`, cls: "cdh-empty-small" });
+      renderBatch(list, matching, phone ? 5 : 12, n => {
+        const item = list.createDiv({ cls: "cdh-team-note-item" });
+        item.addEventListener("click", e => this.openNoteFile(n.path, e.metaKey || e.ctrlKey));
+        const row = item.createDiv({ cls: "cdh-tn-row1" });
+        row.createSpan({ text: n.date.slice(5) || localDay(new Date(n.mtime)).slice(5), cls: "cdh-note-date" });
+        if (n.companyKey) {
+          const open = row.createEl("button", { text: n.company, cls: "cdh-inline-company" });
+          open.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(n.companyKey); });
+        }
+        if (n.needsReview) row.createSpan({ cls: "cdh-micro-badge is-amber", text: "待核" });
+        actionable(item.createDiv({ text: n.title, cls: "cdh-tn-title", attr: { title: n.title } }));
+      });
+    }
+  }
+
+  // ==================== TAB 5: 近期上传与归档 ====================
+
+  private renderArchiveTab(): void {
+    const mode = this.plugin.getVaultMode();
+    const isGeneral = mode === "general";
+    const layout = this.bodyEl.querySelector<HTMLElement>(".cdh-archive-layout") ?? this.bodyEl.createDiv({ cls: "cdh-archive-layout" });
+    const pendingItems = this.engine.getPendingInboxItems();
+    if (phone) {
+      const picker = this.bodyEl.querySelector<HTMLElement>(".cdh-mobile-sections") ?? this.bodyEl.createDiv({ cls: "cdh-mobile-sections",
+        attr: { role: "group", "aria-label": "选择归档操作" } });
+      picker.empty();
+      for (const [id, label] of [["capture", "收集"], ["queue", `待整理 ${pendingItems.length}`], ["history", "入库记录"]] as const) {
+        const btn = picker.createEl("button", { cls: "cdh-choice", text: label, attr: { "aria-pressed": String(this.archiveSection === id) } });
+        btn.addEventListener("click", () => {
+          if (this.archiveSection === id) return;
+          this.archiveSection = id;
+          this.renderArchiveTab();
+          this.bodyEl.scrollTop = 0;
+        });
+      }
+      layout.before(picker);
+      layout.dataset.section = this.archiveSection;
+      if (this.archiveSection !== "history") layout.querySelector(".cdh-archive-right")?.remove();
+      if (this.archiveSection !== "queue") layout.querySelector(".cdh-focus-box")?.remove();
+    }
+    const leftCol = layout.querySelector<HTMLElement>(".cdh-archive-left") ?? layout.createDiv({ cls: "cdh-archive-left" });
+    let form = this.archiveForms.get(mode);
+    if (!form) {
+      form = new IntakeForm(leftCol, this.plugin, {}, () => {
+        if (this.activeTab === "archive") {
+          this.inboxQuery = "";
+          if (phone) { this.archiveSection = "queue"; this.bodyEl.scrollTop = 0; }
+          this.renderArchiveTab();
+        }
+      }, true);
+      this.archiveForms.set(mode, form);
+    } else if (form.el.parentElement !== leftCol) leftCol.prepend(form.el);
+    if (phone && this.archiveSection === "capture") return;
+    if (!phone || this.archiveSection === "queue") {
+      const intake = form;
+      const pendingBox = leftCol.querySelector<HTMLElement>(".cdh-focus-box") ?? leftCol.createDiv({ cls: "cdh-focus-box" });
+      const header = pendingBox.querySelector<HTMLElement>(".cdh-fb-head") ?? pendingBox.createDiv({ cls: "cdh-fb-head" });
+      const title = header.querySelector<HTMLElement>(".cdh-fb-title") ?? header.createSpan({ cls: "cdh-fb-title", attr: { role: "status" } });
+      const search = header.querySelector<HTMLInputElement>("input") ?? header.createEl("input", {
+        type: "search", cls: "cdh-text-input cdh-inbox-query", placeholder: "筛选文件或路径", attr: { "aria-label": "筛选待归档文件" },
+      });
+      if (search.value !== this.inboxQuery) search.value = this.inboxQuery;
+      const queue = pendingBox.querySelector<HTMLElement>(".cdh-inbox-queue") ?? pendingBox.createDiv({ cls: "cdh-inbox-queue" });
+      const showQueue = () => {
+        queue.empty();
+        const term = this.inboxQuery.trim().toLowerCase();
+        const items = term ? pendingItems.filter(item => item.path.toLowerCase().includes(term)) : pendingItems;
+        title.setText(`待归档 · ${term ? `${items.length} / ` : ""}${pendingItems.length}`);
+        if (!items.length) {
+          queue.createDiv({ text: term ? "没有匹配文件，试试其他关键词。" : "Inbox 和录音目录没有待整理文件。", cls: "cdh-empty-small" });
+          return;
+        }
+        renderBatch(queue, items, phone ? 8 : 15, item => {
+          const row = queue.createDiv({ cls: "cdh-focus-row" });
+          const info = row.createDiv({ cls: "cdh-fr-info is-clickable", attr: { title: item.path } });
+          actionable(info);
+          info.addEventListener("click", e => this.openNoteFile(item.path, e.metaKey || e.ctrlKey));
+          const line = info.createDiv({ cls: "cdh-kh-left" });
+          line.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
+          line.createSpan({ text: item.name, cls: "cdh-fr-name" });
+          info.createDiv({ text: `${item.subfolder} · ${formatFileSize(item.size)} · ${formatTimeAgo(item.mtime)}`, cls: "cdh-muted-text" });
+          if (mobile) {
+            const open = row.createEl("button", { cls: "cdh-link-btn", text: "打开" });
+            open.addEventListener("click", () => void this.openNoteFile(item.path, false));
+            return;
+          }
+          const btn = row.createEl("button", { cls: "cdh-cc-btn" });
+          addSvgIcon(btn, "sparkles", "cdh-xs-svg");
+          btn.createSpan({ text: "归档" });
+          btn.addEventListener("click", async () => {
+            const prompt = buildArchivalPrompt({ profile: this.plugin.profile, savedPaths: [item.path], date: localDay(new Date(item.mtime)), mode });
+            btn.disabled = true;
+            try { await sendPromptToAssistant(this.app, prompt, intake.target); } finally { btn.disabled = false; }
+          });
+        });
+      };
+      search.oninput = () => { this.inboxQuery = search.value; showQueue(); };
+      showQueue();
+      if (phone) return;
+    }
+
+    const rightCol = layout.querySelector<HTMLElement>(".cdh-archive-right") ?? layout.createDiv({ cls: "cdh-archive-right" });
+    rightCol.empty();
+    const rHead = rightCol.createDiv({ cls: "cdh-subtoolbar cdh-archive-head" });
+    const heading = rHead.createDiv({ cls: "cdh-toolbar-left" });
+    heading.createSpan({ text: "入库记录", cls: "cdh-block-title" });
+    const range = heading.createEl("select", { cls: "cdh-select", attr: { "aria-label": "入库时间" } });
+    range.createEl("option", { value: "7", text: "近 7 天" });
+    range.createEl("option", { value: "30", text: "近 30 天" });
+    range.createEl("option", { value: "0", text: "全部时间" });
+    range.value = String(this.archiveDays);
+    range.addEventListener("change", () => {
+      this.archiveDays = Number(range.value);
+      this.renderArchiveTab();
+      rightCol.querySelector<HTMLElement>("select")?.focus({ preventScroll: true });
+    });
+    const since = this.archiveDays ? Date.now() - this.archiveDays * 86400_000 : 0;
+
+    const seg = rHead.createDiv({ cls: "cdh-seg-group" });
+    const filterModes: Array<{ id: ArchiveFeedFilter; label: string }> = isGeneral
+      ? [
+          { id: "all", label: "全部" },
+          { id: "eigen", label: "Eigen" },
+          { id: "quant", label: "Quant" },
+          { id: "deals", label: "投资" },
+          { id: "attachments", label: "附件" },
+        ]
+      : [
+          { id: "all", label: "全部" },
+          { id: "owner", label: this.plugin.profile.owner },
+          { id: "attachments", label: "附件" },
+          { id: "review", label: "待复核" },
+        ];
+    for (const fm of filterModes) {
+      const btn = seg.createEl("button", {
+        text: fm.label,
+        cls: `cdh-seg-btn ${this.archiveFeedFilter === fm.id ? "is-active" : ""}`,
+      });
+      btn.addEventListener("click", () => {
+        this.archiveFeedFilter = fm.id;
+        this.renderArchiveTab();
+        rightCol.querySelector<HTMLElement>(".cdh-seg-btn.is-active")?.focus({ preventScroll: true });
+      });
+    }
+
+    if (this.archiveFeedFilter === "attachments") {
+      const atts = this.engine
+        .getAllAttachments()
+        .filter(a => a.mtime >= since && !a.path.startsWith("1. Inbox/") && !a.path.startsWith("Recording/Audio/"))
+        .sort((a, b) => b.mtime - a.mtime);
+
+      if (atts.length === 0) {
+        rightCol.createDiv({ text: "暂无已归档附件", cls: "cdh-empty" });
+        return;
+      }
+
+      const list = rightCol.createDiv({ cls: "cdh-archive-feed" });
+      renderBatch(list, atts, phone ? 10 : 30, a => {
+        const card = list.createDiv({ cls: "cdh-archive-item" });
+        card.addEventListener("click", (e) => this.openNoteFile(a.path, e.metaKey || e.ctrlKey));
+        card.createSpan({ text: a.ext.toUpperCase(), cls: "cdh-ext-badge" });
+        const main = card.createDiv({ cls: "cdh-ai-main" });
+        const link = main.createDiv({ text: a.name, cls: "cdh-ai-title", attr: { title: a.name } });
+        actionable(link);
+        main.createDiv({ text: a.path, cls: "cdh-muted-text" });
+        const meta = card.createDiv({ cls: "cdh-ai-meta" });
+        if (a.companyKey) {
+          const cb = meta.createEl("button", { text: a.companyDisplay, cls: "cdh-cp-match" });
+          cb.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.openCompanyDrawer(a.companyKey);
+          });
+        }
+        meta.createSpan({ text: formatFileSize(a.size), cls: "cdh-date-text" });
+        meta.createSpan({ text: formatTimeAgo(a.mtime), cls: "cdh-date-text" });
+      });
+      return;
+    }
+
+    const notes = this.engine
+      .getAllNotes()
+      .filter((n) => {
+        if (n.isIndexOrUtility || n.path.startsWith("1. Inbox/") || Math.max(n.mtime, n.dateMs) < since) return false;
+        if (this.archiveFeedFilter === "owner" && n.member !== this.plugin.profile.owner) return false;
+        if (this.archiveFeedFilter === "review" && !n.needsReview) return false;
+        if (this.archiveFeedFilter === "eigen" && n.space !== "Eigen") return false;
+        if (this.archiveFeedFilter === "quant" && n.space !== "Quant") return false;
+        if (this.archiveFeedFilter === "deals" && n.space !== "Deals") return false;
+        return true;
+      })
+      .sort((a, b) => Math.max(b.mtime, b.dateMs) - Math.max(a.mtime, a.dateMs));
+
+    if (notes.length === 0) {
+      rightCol.createDiv({ text: "该筛选下暂无近期归档笔记", cls: "cdh-empty" });
+      return;
+    }
+
+    const todayStr = isoDateOffset(0);
+    const yesterdayStr = isoDateOffset(-1);
+    const d7 = Date.now() - 7 * 86400_000;
+
+    const groups = new Map<string, typeof notes>();
+    for (const n of notes) {
+      const ts = Math.max(n.mtime, n.dateMs);
+      const ds = localDay(new Date(ts));
+      const label =
+        ds === todayStr
+          ? "今天"
+          : ds === yesterdayStr
+          ? "昨天"
+          : ts >= d7
+          ? "近 7 天"
+          : "更早归档";
+      const arr = groups.get(label) || [];
+      arr.push(n);
+      groups.set(label, arr);
+    }
+
+    for (const [label, list] of groups.entries()) {
+      const grp = rightCol.createDiv({ cls: "cdh-day-group" });
+      grp.createDiv({ text: `${label} (${list.length})`, cls: "cdh-day-header" });
+      const feed = grp.createDiv({ cls: "cdh-archive-feed" });
+
+      renderBatch(feed, list, phone ? 5 : 24, n => {
+        const card = feed.createDiv({ cls: "cdh-archive-item" });
+        card.addEventListener("click", (e) => this.openNoteFile(n.path, e.metaKey || e.ctrlKey));
+
+        if (isGeneral) {
+          this.renderSpacePill(card, n.space);
+        } else {
+          card.createSpan({
+            text: memberInitial(n.member),
+            cls: `cdh-avatar-sm is-m-${this.plugin.profile.tone(n.member)}`,
+            attr: { title: n.member },
+          });
+        }
+
+        const main = card.createDiv({ cls: "cdh-ai-main" });
+        const top = main.createDiv({ cls: "cdh-kh-left" });
+        actionable(top.createSpan({ text: n.title, cls: "cdh-ai-title", attr: { title: n.title } }));
+        if (n.needsReview) top.createSpan({ text: "待核", cls: "cdh-micro-badge is-amber" });
+
+        const sub = main.createDiv({ cls: "cdh-ai-sub" });
+        if (!isGeneral) {
+          sub.createSpan({ text: BUCKET_META[n.bucket].shortLabel, cls: "cdh-stage-chip" });
+        }
+        sub.createSpan({ text: n.sector, cls: "cdh-muted-text" });
+        if (n.companyKey) {
+          const cb = sub.createEl("button", { text: n.company, cls: "cdh-cp-match" });
+          cb.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.openCompanyDrawer(n.companyKey);
+          });
+        }
+
+        const right = card.createDiv({ cls: "cdh-ai-meta" });
+        right.createSpan({ text: n.date || localDay(new Date(n.mtime)), cls: "cdh-date-text" });
+        right.createSpan({ text: formatTimeAgo(n.mtime), cls: "cdh-muted-text" });
+      });
+    }
+  }
+
+  // ==================== FLOATING LIQUID GLASS COMPANY SHEET ====================
+
+  private renderDrawer(): void {
+    if (this.detailTimer) window.clearTimeout(this.detailTimer);
+    this.drawerEl.empty();
+    if (!this.selectedCompanyKey) {
+      this.drawerEl.addClass("is-hidden");
+      this.backdropEl.addClass("is-hidden");
+      return;
+    }
+    const comp = this.engine.getCompany(this.selectedCompanyKey);
+    if (!comp) {
+      this.closeCompanyDrawer();
+      return;
+    }
+    this.drawerEl.setAttribute("aria-label", `${comp.name}档案`);
+    this.drawerEl.removeClass("is-hidden");
+    this.backdropEl.removeClass("is-hidden");
+
+    const mode = this.plugin.getVaultMode();
+    const isGeneral = mode === "general";
+    const effStage = this.plugin.getEffectiveStage(comp);
+    const effMeta = getStageMeta(mode, effStage);
+    const isPinned = this.plugin.isCompanyPinned(comp.key);
+
+    const head = this.drawerEl.createDiv({ cls: "cdh-drawer-head" });
+    if (this.drawerHistory.length) {
+      const back = head.createEl("button", { cls: "cdh-sheet-icon-btn", attr: { "aria-label": "返回上一份档案" } });
+      setIcon(back, "arrow-left");
+      back.addEventListener("click", () => {
+        const previous = this.drawerHistory.pop()!;
+        if (!this.engine.getCompany(previous)) { this.closeCompanyDrawer(); return; }
+        this.selectedCompanyKey = previous;
+        this.openCompanyDrawer(previous);
+      });
+    }
+    const titleWrap = head.createDiv({ cls: "cdh-drawer-title-wrap" });
+    titleWrap.createEl("h2", { text: comp.name, cls: "cdh-drawer-title", attr: { title: comp.name } });
+    const subMeta = titleWrap.createDiv({ cls: "cdh-drawer-aliases" });
+    subMeta.setText(
+      [comp.sector, comp.subsector, `${comp.noteCount} 篇`, comp.attachmentCount ? `${comp.attachmentCount} 附件` : ""]
+        .filter(Boolean)
+        .join(" · ")
+    );
+
+    const headBtns = head.createDiv({ cls: "cdh-drawer-head-btns" });
+    const pinBtn = headBtns.createEl("button", {
+      cls: `cdh-sheet-icon-btn ${isPinned ? "is-pinned" : ""}`,
+      attr: { "aria-label": isPinned ? "取消置顶" : "置顶", "aria-pressed": String(isPinned) },
+    });
+    setIcon(pinBtn, "star");
+    pinBtn.addEventListener("click", () => void this.togglePin(comp, pinBtn));
+
+    const closeBtn = headBtns.createEl("button", {
+      cls: "cdh-sheet-icon-btn cdh-drawer-close",
+      attr: { "aria-label": "关闭档案 (Esc)" },
+    });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => this.closeCompanyDrawer());
+
+    const updates = this.plugin.activity.changes.get(comp.key) ?? [];
+    const later = this.plugin.activity.later.get(comp.key)?.length ?? 0;
+    if (updates.length || later) {
+      const summary = this.drawerEl.createEl("button", { cls: "cdh-change-summary", attr: { title: "逐条查看，关闭档案不会清除未读动态" } });
+      addSvgIcon(summary, "bell", "cdh-nav-icon");
+      summary.createSpan({ text: [updates.length && `未读：${changeSummary(updates, this.plugin.profile.owner)}`, later && `稍后 ${later}`].filter(Boolean).join(" · ") });
+      addSvgIcon(summary, "chevron-right", "cdh-xs-svg");
+      summary.addEventListener("click", () => {
+        this.drawerEl.querySelector<HTMLElement>(".cdh-library-controls [data-section=updates]")?.click();
+        this.revealLibrary();
+      });
+    }
+    const aiBar = this.drawerEl.createDiv({ cls: "cdh-drawer-ai-bar" });
+    if (!mobile) {
+      const claudianBriefBtn = aiBar.createEl("button", { cls: "cdh-ai-action-btn is-primary" });
+      addSvgIcon(claudianBriefBtn, "sparkles", "cdh-nav-icon");
+      claudianBriefBtn.createSpan({ text: "Claudian 速览" });
+      claudianBriefBtn.addEventListener("click", () => {
+        void sendPromptToAssistant(this.app, buildCompanyBriefPrompt(comp, mode), "claudian");
+      });
+    }
+
+    const addNoteBtn = aiBar.createEl("button", { cls: "cdh-ai-action-btn" });
+    addSvgIcon(addNoteBtn, "upload-cloud", "cdh-nav-icon");
+    addNoteBtn.createSpan({ text: mobile ? "记录到 Inbox" : "归档新纪要" });
+    addNoteBtn.addEventListener("click", () => {
+      const defaultBucket = isGeneral
+        ? comp.primarySpace === "Eigen"
+          ? "0. Eigen Partner"
+          : comp.primarySpace === "Quant"
+          ? "0. Quant Everything"
+          : comp.primarySpace === "Coding"
+          ? "0. Coding Everything"
+          : comp.primarySpace === "Daily"
+          ? "Daily Mundane"
+          : effStage === "portfolio" && comp.notes.some(n => n.directInvestment)
+          ? this.plugin.profile.directRoot
+          : effStage === "portfolio"
+          ? "0. 个人一级投资"
+          : effStage === "active" && comp.primaryBucket === "portfolio"
+          ? "Portfolio"
+          : effStage === "active" && comp.primaryBucket === "pipeline"
+          ? "Deal Pipeline"
+          : effMeta.folderName
+        : effMeta.folderName;
+      this.plugin.openIntakeModal({
+        company: comp.name,
+        bucketFolder: defaultBucket,
+      });
+    });
+
+    const stageBox = this.drawerEl.createDiv({ cls: "cdh-drawer-stage-picker" });
+    const stageHead = stageBox.createDiv({ cls: "cdh-drawer-stage-head" });
+    stageHead.createSpan({ text: `${isGeneral ? "看板位置" : "项目阶段"} · ${effMeta.label}`, cls: "cdh-drawer-sec-label" });
+
+    const movableCount = this.plugin.getMovableFileCount(comp, effStage);
+    if (!isGeneral && movableCount > 0 && effStage !== "dd") {
+      const syncDirBtn = stageHead.createEl("button", {
+        text: `同步目录 → ${effMeta.folderName}`,
+        cls: "cdh-sync-dir-btn",
+      });
+      syncDirBtn.addEventListener("click", () => {
+        this.plugin.openFolderMoveModal(comp, effStage, () => {
+          this.renderBody();
+          this.renderDrawer();
+        });
+      });
+    }
+
+    const stepper = stageBox.createDiv({ cls: "cdh-stage-stepper" });
+    for (const st of getBoardStageOrder(mode)) {
+      const m = getStageMeta(mode, st);
+      const active = st === effStage;
+      const btn = stepper.createEl("button", {
+        cls: `cdh-step-btn ${active ? "is-active" : ""}`, attr: { "aria-pressed": String(active), title: m.label },
+      });
+      const d = btn.createSpan({ cls: "cdh-stage-dot-sm" });
+      d.style.backgroundColor = m.dotColor;
+      btn.createSpan({ text: m.shortLabel });
+      btn.addEventListener("click", async () => this.handleMoveCompanyStage(comp, st));
+    }
+
+    const badges = this.drawerEl.createDiv({ cls: "cdh-drawer-badges" });
+    if (isGeneral) {
+      for (const sp of comp.spaces) {
+        this.renderSpacePill(badges, sp);
+      }
+      for (const m of comp.members.filter((x) => x !== this.plugin.profile.owner && x !== "Other")) {
+        badges.createSpan({ text: m, cls: `cdh-member-pill is-m-${this.plugin.profile.tone(m)}` });
+      }
+    } else {
+      for (const m of comp.members) {
+        badges.createSpan({ text: m, cls: `cdh-member-pill is-m-${this.plugin.profile.tone(m)}` });
+      }
+    }
+    if (comp.aliases.length > 0) {
+      badges.createSpan({ text: `别名: ${comp.aliases.slice(0, 2).join("/")}`, cls: "cdh-pill" });
+    }
+
+    if (comp.hasConflict) {
+      const warn = this.drawerEl.createDiv({ cls: "cdh-callout-warn" });
+      addSvgIcon(warn, "alert-triangle", "cdh-xs-svg");
+      warn.createSpan({ text: isGeneral ? "项目分布在不同目录。切换看板列不会移动原文件。" : "在手或投后项目也出现在已放弃目录，请核对来源后再同步。" });
+    }
+
+    if (!badges.childElementCount) badges.remove();
+    const actionPanel = this.drawerEl.createDiv({ cls: "cdh-follow-ups" });
+    this.actions.renderProject(actionPanel, comp);
+
+    const latest = comp.notes[0];
+    const progress = this.drawerEl.createDiv({ cls: "cdh-project-progress" });
+    const progressHead = progress.createDiv({ cls: "cdh-fb-head" });
+    progressHead.createSpan({ text: "最新进展", cls: "cdh-fb-title" });
+    progressHead.createSpan({ text: `${latest.date || localDay(new Date(latest.mtime))} · ${latest.member}`, cls: "cdh-muted-text" });
+    const latestNote = progress.createEl("button", { cls: "cdh-progress-note", attr: { title: latest.path } });
+    addSvgIcon(latestNote, "file-text", "cdh-nav-icon");
+    latestNote.createSpan({ text: latest.title });
+    addSvgIcon(latestNote, "arrow-up-right", "cdh-xs-svg");
+    latestNote.addEventListener("click", e => this.openNoteFile(latest.path, e.metaKey || e.ctrlKey));
+    if (comp.stageNote) progress.createDiv({ cls: "cdh-drawer-stage", text: comp.stageNote });
+    const memoBox = this.drawerEl.createDiv({ cls: "cdh-drawer-memo-box" });
+    const memoHead = memoBox.createDiv({ cls: "cdh-fb-head" });
+    memoHead.createSpan({ text: "项目备忘", cls: "cdh-drawer-sec-label" });
+    const status = memoHead.createSpan({ cls: "cdh-muted-text", attr: { role: "status" } });
+    const memoInput = memoBox.createEl("textarea", {
+      cls: "cdh-memo-input", attr: { rows: "2", "aria-label": "项目备忘", placeholder: "记录判断或背景，移出焦点时保存" },
+    });
+    let savedMemo = this.plugin.getCompanyMemo(comp.key);
+    memoInput.value = this.memoDrafts.get(comp.key) ?? savedMemo;
+    if (this.memoDrafts.has(comp.key)) status.setText("未保存");
+    memoInput.addEventListener("input", () => {
+      if (!this.memoDrafts.has(comp.key)) this.memoBases.set(comp.key, savedMemo);
+      this.memoDrafts.set(comp.key, memoInput.value);
+      status.setText("未保存");
+    });
+    memoInput.addEventListener("keydown", e => {
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+        e.preventDefault();
+        memoInput.blur();
+        closeBtn.focus({ preventScroll: true });
+      }
+    });
+    memoInput.addEventListener("blur", async () => {
+      if (!this.memoDrafts.has(comp.key)) return;
+      const value = memoInput.value;
+      status.setText("保存中…");
+      const saved = await this.saveMemo(comp, value);
+      if (saved) savedMemo = value.trim();
+      if (memoInput.value === value) status.setText(saved ? "已保存" : "未保存，请重试");
+    });
+    this.drawerEl.appendChild(aiBar);
+    this.drawerEl.createDiv({ cls: "cdh-related-meetings" });
+    this.refreshRelatedMeetings();
+    this.renderDetailLibrary(comp);
+    const peers = this.engine.getPeerCompanies(comp, 8);
+    if (peers.length > 0) {
+      const pSec = this.drawerEl.createDiv({ cls: "cdh-drawer-section" });
+      pSec.createDiv({
+        text: `${isGeneral ? "同领域" : "同赛道"} (${comp.subsector || comp.sector})`,
+        cls: "cdh-drawer-sec-label",
+      });
+      const pRow = pSec.createDiv({ cls: "cdh-peer-row" });
+      for (const p of peers) {
+        const pill = pRow.createEl("button", { text: `${p.name} · ${p.noteCount}`, cls: "cdh-sub-pill" });
+        pill.addEventListener("click", () => this.openCompanyDrawer(p.key));
+      }
+    }
+  }
+
+  private refreshRelatedMeetings(): void {
+    const host = this.drawerEl.querySelector<HTMLElement>(".cdh-related-meetings");
+    if (!host || !this.selectedCompanyKey) return;
+    host.empty();
+    const meetings = this.getVisibleCalendarEvents().filter(ev => ev.matchedCompany?.key === this.selectedCompanyKey);
+    if (!meetings.length) return;
+    meetings.sort((a, b) => a.isPast === b.isPast ? (a.isPast ? b.startMs - a.startMs : a.startMs - b.startMs) : a.isPast ? 1 : -1);
+    host.createDiv({ cls: "cdh-fb-title", text: `相关日程 · ${meetings.length}` });
+    renderBatch(host, meetings, 3, ev => this.renderAgendaEventCard(host, ev, true));
+  }
+
+  private renderDetailLibrary(comp: CompanyEntity): void {
+    const section = this.drawerEl.createDiv({ cls: "cdh-drawer-section" });
+    const controls = section.createDiv({ cls: "cdh-library-controls" });
+    const seg = controls.createDiv({ cls: "cdh-seg-group" });
+    const input = controls.createEl("input", {
+      type: "search", cls: "cdh-text-input", placeholder: "筛选档案", value: this.detailQuery,
+      attr: { "aria-label": "在当前档案中筛选标题、成员或附件" },
+    });
+    const results = section.createDiv({ cls: "cdh-library-results" });
+    const render = () => {
+      results.empty();
+      const term = this.detailQuery.trim().toLowerCase();
+      const empty = (text: string) => results.createDiv({ cls: "cdh-empty-small", text: term ? "本栏没有匹配内容" : text });
+      if (this.detailTab === "updates") {
+        this.activityFeed.render(results, comp, term);
+        return;
+      }
+      if (this.detailTab === "files") {
+        const files = term ? comp.attachments.filter(a => a.name.toLowerCase().includes(term)) : comp.attachments;
+        if (!files.length) { empty("尚未关联附件"); return; }
+        const list = results.createDiv({ cls: "cdh-att-list" });
+        renderBatch(list, files, phone ? 8 : 20, file => {
+          const row = list.createDiv({ cls: "cdh-att-item", attr: { title: file.path } });
+          actionable(row);
+          row.addEventListener("click", e => this.openNoteFile(file.path, e.metaKey || e.ctrlKey));
+          row.createSpan({ text: file.ext.toUpperCase(), cls: "cdh-ext-badge" });
+          row.createSpan({ text: file.name, cls: "cdh-att-name" });
+          row.createSpan({ text: formatFileSize(file.size), cls: "cdh-muted-text" });
+        });
+        return;
+      }
+      const notes = !term && this.detailTab === "notes" ? comp.notes : comp.notes.filter(n => (this.detailTab !== "review" || n.needsReview) &&
+        (!term || `${n.title} ${n.member} ${n.date} ${DOC_TYPE_LABELS[n.docType]}`.toLowerCase().includes(term)));
+      if (!notes.length) { empty("没有待复核笔记"); return; }
+      const list = results.createDiv({ cls: "cdh-timeline" });
+      renderBatch(list, notes, phone ? 5 : 16, n => {
+        const item = list.createDiv({ cls: "cdh-tl-item", attr: { title: n.path } });
+        item.addEventListener("click", e => this.openNoteFile(n.path, e.metaKey || e.ctrlKey));
+        const meta = item.createDiv({ cls: "cdh-tl-meta" });
+        meta.createSpan({ text: n.date || localDay(new Date(n.mtime)), cls: "cdh-note-date" });
+        meta.createSpan({ text: n.member, cls: `cdh-member-pill is-m-${this.plugin.profile.tone(n.member)}` });
+        meta.createSpan({ text: DOC_TYPE_LABELS[n.docType], cls: "cdh-type-chip" });
+        if (n.needsReview) meta.createSpan({ text: "待核", cls: "cdh-pill is-warn" });
+        const title = item.createDiv({ cls: "cdh-tl-title" });
+        actionable(title);
+        highlightText(title, n.title, term);
+        const preview = meta.createEl("button", { cls: "cdh-link-btn cdh-preview", text: "预览", attr: { "aria-expanded": "false" } });
+        preview.addEventListener("click", async e => {
+          e.stopPropagation();
+          const existing = item.querySelector(".cdh-tl-excerpt");
+          if (existing) {
+            existing.remove();
+            preview.setText("预览");
+            preview.setAttribute("aria-expanded", "false");
+            return;
+          }
+          preview.disabled = true;
+          preview.setText("读取中…");
+          const text = await this.engine.loadSnippetForPath(n.path, term);
+          if (!item.isConnected) return;
+          const excerpt = item.createDiv({ cls: "cdh-tl-excerpt" });
+          highlightText(excerpt, text || "暂无可用摘要，点击标题查看原文。", term);
+          preview.disabled = false;
+          preview.setText("收起");
+          preview.setAttribute("aria-expanded", "true");
+        });
+      });
+    };
+    const activity = this.plugin.activity;
+    const count = activity.changes.get(comp.key)?.length ?? 0;
+    for (const [id, label] of [["notes", `笔记 ${comp.noteCount}`], ["files", comp.attachmentCount ? `附件 ${comp.attachmentCount}` : "附件"], ["review", comp.needsReviewCount ? `待核 ${comp.needsReviewCount}` : "待核"], ["updates", count ? `动态 ${count}` : "动态"]] as const) {
+      if (id === "updates" && !count && !activity.later.has(comp.key) && !activity.reviewed.has(comp.key) && this.detailTab !== "updates") continue;
+      const active = this.detailTab === id;
+      const btn = seg.createEl("button", { cls: `cdh-seg-btn ${active ? "is-active" : ""}`, text: label, attr: { "aria-pressed": String(active), "data-section": id } });
+      btn.addEventListener("click", () => {
+        this.detailTab = id;
+        seg.querySelectorAll("button").forEach(el => {
+          el.toggleClass("is-active", el === btn);
+          el.setAttribute("aria-pressed", String(el === btn));
+        });
+        render();
+      });
+    }
+    input.addEventListener("input", event => {
+      this.detailQuery = input.value;
+      if (this.detailTimer) window.clearTimeout(this.detailTimer);
+      if ((event as InputEvent).isComposing) return;
+      if (mobile && input.value) this.detailTimer = window.setTimeout(render, 100);
+      else render();
+    });
+    render();
+  }
+
+  // ==================== SHARED HELPERS ====================
+
+  private createMetricCell(
+    parent: HTMLElement,
+    label: string,
+    value: string,
+    sub: string,
+    accentHex: string,
+    onClick: () => void
+  ): void {
+    const cell = parent.createDiv({ cls: "cdh-metric-cell" });
+    actionable(cell);
+    cell.addEventListener("click", onClick);
+    const row1 = cell.createDiv({ cls: "cdh-mc-top" });
+    const dot = row1.createSpan({ cls: "cdh-stage-dot-sm" });
+    dot.style.backgroundColor = accentHex;
+    row1.createSpan({ text: label, cls: "cdh-mc-label" });
+    const row2 = cell.createDiv({ cls: "cdh-mc-bottom" });
+    row2.createSpan({ text: value, cls: "cdh-mc-val" });
+    row2.createSpan({ text: sub, cls: "cdh-mc-sub" });
+  }
+
+  private renderSpacePill(parent: HTMLElement, space: SpaceId): void {
+    const meta = SPACE_META[space];
+    const pill = parent.createSpan({ cls: "cdh-space-pill", attr: { title: meta.label } });
+    const dot = pill.createSpan({ cls: "cdh-stage-dot-sm" });
+    dot.style.backgroundColor = meta.color;
+    pill.createSpan({ text: meta.shortLabel });
+  }
+
+  private renderAvatarStack(parent: HTMLElement, members: MemberId[]): void {
+    const stack = parent.createDiv({ cls: "cdh-avatar-stack" });
+    for (const m of members) {
+      stack.createSpan({
+        text: memberInitial(m),
+        cls: `cdh-avatar-sm is-m-${this.plugin.profile.tone(m)}`,
+        attr: { title: m },
+      });
+    }
+  }
+
+  private async togglePin(comp: CompanyEntity, button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    try {
+      const pinned = await this.plugin.togglePinCompany(comp.key);
+      const inDrawer = this.drawerEl.contains(button);
+      if (inDrawer) {
+        button.toggleClass("is-pinned", pinned);
+        button.setAttribute("aria-label", pinned ? "取消置顶" : "置顶");
+        button.setAttribute("aria-pressed", String(pinned));
+        button.disabled = false;
+        button.focus({ preventScroll: true });
+      }
+      this.refreshBehindSheet();
+      if (!inDrawer && !this.selectedCompanyKey) {
+        const next = this.bodyEl.querySelector<HTMLElement>(`[data-company-key="${CSS.escape(comp.key)}"] .cdh-card-pin`);
+        (next ?? this.bodyEl.querySelector<HTMLElement>(".cdh-board-search-input"))?.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : "置顶状态未保存，请检查写入权限。");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  private async saveMemo(comp: CompanyEntity, value: string): Promise<boolean> {
+    try {
+      const base = this.memoBases.get(comp.key) ?? this.plugin.getCompanyMemo(comp.key);
+      await this.plugin.setCompanyMemo(comp.key, value, base);
+    } catch (error) {
+      const remote = this.plugin.getCompanyMemo(comp.key);
+      if (remote !== this.memoBases.get(comp.key)) {
+        const editor = this.selectedCompanyKey === comp.key ? this.drawerEl.querySelector(".cdh-drawer-memo-box")
+          : this.bodyEl.querySelector(`[data-company-key="${CSS.escape(comp.key)}"] .cdh-inline-memo`);
+        if (editor instanceof HTMLElement) {
+          editor.querySelector(".cdh-memo-review")?.remove();
+          const panel = editor.createDiv({ cls: "cdh-memo-review" });
+          panel.createDiv({ text: `其他设备：${remote || "（已清空）"}` });
+          const keep = panel.createEl("button", { cls: "cdh-cc-btn", text: "采用新版" });
+          const replace = panel.createEl("button", { cls: "cdh-cc-btn", text: "用草稿替换" });
+          keep.addEventListener("click", () => {
+            this.memoDrafts.delete(comp.key);
+            this.memoBases.delete(comp.key);
+            this.renderBody();
+            if (this.selectedCompanyKey) this.renderDrawer();
+          });
+          replace.addEventListener("click", async () => {
+            this.memoBases.set(comp.key, remote);
+            if (await this.saveMemo(comp, this.memoDrafts.get(comp.key) ?? value) && this.selectedCompanyKey) this.renderDrawer();
+          });
+        }
+      }
+      new Notice(error instanceof Error ? error.message : "备忘未保存，草稿仍保留在当前工作台。");
+      return false;
+    }
+    if (this.memoDrafts.get(comp.key) === value) {
+      this.memoDrafts.delete(comp.key);
+      this.memoBases.delete(comp.key);
+    } else if (this.memoDrafts.has(comp.key)) this.memoBases.set(comp.key, value.trim());
+    if (this.activeTab === "board" || this.activeTab === "team" || this.activeTab === "agenda") this.refreshBehindSheet();
+    else if (this.activeTab === "search") {
+      if (mobile && this.selectedCompanyKey) this.pendingPaint = true;
+      else this.refreshResults?.();
+    }
+    return true;
+  }
+
+  private editCardMemo(card: HTMLElement, comp: CompanyEntity, trigger: HTMLButtonElement): void {
+    const existing = card.querySelector<HTMLTextAreaElement>("textarea");
+    if (existing) { existing.focus(); return; }
+    const editor = card.createDiv({ cls: "cdh-inline-memo" });
+    const draggable = card.draggable;
+    card.draggable = false;
+    const input = editor.createEl("textarea", { cls: "cdh-memo-input", attr: {
+      rows: "3", placeholder: "写下下一步…", "aria-label": `${comp.name}的备忘`,
+    } });
+    const savedMemo = this.plugin.getCompanyMemo(comp.key);
+    input.value = this.memoDrafts.get(comp.key) ?? savedMemo;
+    input.addEventListener("input", () => {
+      if (!this.memoDrafts.has(comp.key)) this.memoBases.set(comp.key, savedMemo);
+      this.memoDrafts.set(comp.key, input.value);
+    });
+    const actions = editor.createDiv({ cls: "cdh-inline-edit-actions" });
+    const cancel = actions.createEl("button", { cls: "cdh-ghost-btn", text: "取消" });
+    const save = actions.createEl("button", { cls: "cdh-cc-btn is-primary", text: "保存", attr: { title: `保存备忘 (${modKey} Enter)` } });
+    cancel.addEventListener("click", () => {
+      this.memoDrafts.delete(comp.key);
+      this.memoBases.delete(comp.key);
+      editor.remove();
+      card.draggable = draggable;
+      trigger.focus();
+    });
+    save.addEventListener("click", async () => {
+      save.disabled = cancel.disabled = input.readOnly = true;
+      const ok = await this.saveMemo(comp, input.value);
+      if (ok) {
+        this.bodyEl.querySelector<HTMLElement>(`[data-company-key="${CSS.escape(comp.key)}"] .cdh-card-edit`)?.focus({ preventScroll: true });
+      } else {
+        save.disabled = cancel.disabled = input.readOnly = false;
+        input.focus();
+      }
+    });
+    editor.addEventListener("keydown", e => {
+      if (e.isComposing) return;
+      if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+        e.preventDefault();
+        e.stopPropagation();
+        (e.key === "Escape" ? cancel : save).click();
+      }
+    });
+    input.focus();
+  }
+
+  private renderCompanyCard(parent: HTMLElement, comp: CompanyEntity, draggable: boolean, eigenLane = false): void {
+    const isPinned = this.plugin.isCompanyPinned(comp.key);
+    const memo = this.plugin.getCompanyMemo(comp.key);
+    const overridden = this.plugin.isStageOverridden(comp);
+
+    const card = parent.createDiv({
+      cls: `cdh-deal-card ${this.selectedCompanyKey === comp.key ? "is-selected" : ""} ${
+        isPinned ? "is-pinned" : ""
+      }`,
+      attr: {
+        "data-company-key": comp.key,
+        ...(draggable ? { draggable: "true" } : {}),
+      },
+    });
+
+    if (draggable) {
+      card.addEventListener("dragstart", (e) => {
+        this.draggedCompanyKey = comp.key;
+        card.addClass("is-dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", comp.key);
+        }
+      });
+
+      card.addEventListener("dragend", () => {
+        this.draggedCompanyKey = null;
+        card.removeClass("is-dragging");
+        this.rootEl
+          .querySelectorAll(".cdh-kanban-col.is-drag-over")
+          .forEach((el) => el.removeClass("is-drag-over"));
+      });
+    }
+
+    card.addEventListener("click", e => {
+      if ((e.target as HTMLElement).closest(".cdh-inline-memo,.cdh-card-edit,.cdh-card-pin,.cdh-latest")) return;
+      if ((e.metaKey || e.ctrlKey) && comp.notes[0]) { void this.openNoteFile(comp.notes[0].path, true); return; }
+      this.openCompanyDrawer(comp.key);
+    });
+    const top = card.createDiv({ cls: "cdh-dc-top" });
+    const left = top.createDiv({ cls: "cdh-dc-title-group" });
+    if (draggable) addSvgIcon(left, "grip-vertical", "cdh-drag-grip");
+    left.createEl("button", { text: eigenLane ? comp.name.replace(/^Eigen · /, "") : comp.name, cls: "cdh-dc-name", attr: {
+      title: `${comp.name} · 打开档案，${modKey} Enter 打开最新笔记`, "aria-label": `打开${comp.name}档案`,
+    } });
+    const right = top.createDiv({ cls: "cdh-dc-top-right" });
+    const add = right.createEl("button", { cls: "cdh-card-add", attr: { "aria-label": `为${comp.name}添加行动`, title: "添加跟进行动" } });
+    setIcon(add, "plus");
+    add.addEventListener("click", e => {
+      e.stopPropagation();
+      this.actions.start(comp.key);
+      this.openCompanyDrawer(comp.key);
+      this.drawerEl.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
+    });
+    const edit = right.createEl("button", {
+      cls: `cdh-card-edit ${this.memoDrafts.has(comp.key) ? "has-draft" : ""}`,
+      attr: { "aria-label": `编辑${comp.name}的备忘`, title: this.memoDrafts.has(comp.key) ? "继续编辑草稿" : "编辑备忘" },
+    });
+    setIcon(edit, "square-pen");
+    edit.addEventListener("click", () => this.editCardMemo(card, comp, edit));
+    const pinBtn = right.createEl("button", {
+      cls: `cdh-card-pin ${isPinned ? "is-active" : ""}`,
+      attr: { "aria-label": `${isPinned ? "取消置顶" : "置顶"}${comp.name}`, "aria-pressed": String(isPinned), title: isPinned ? "取消置顶" : "置顶" },
+    });
+    setIcon(pinBtn, "star");
+    pinBtn.addEventListener("click", () => void this.togglePin(comp, pinBtn));
+    const stream = this.plugin.getVaultMode() === "general" && ["Quant", "Eigen", "Coding"].includes(comp.primarySpace);
+    const subLine = card.createDiv({ cls: "cdh-dc-subline" });
+    if (!stream) subLine.createSpan({
+      text: comp.subsector ? `${comp.sector} · ${comp.subsector}` : comp.sector,
+      cls: "cdh-dc-sector-txt",
+    });
+    if (overridden) {
+      subLine.createSpan({ cls: "cdh-sync-dot", attr: { title: "已手动调整看板位置" } });
+    }
+
+    const deferred = this.boardFilters.scope === "later" || !this.plugin.activity.changes.has(comp.key);
+    const changes = (deferred ? this.plugin.activity.later : this.plugin.activity.changes).get(comp.key);
+    if (changes?.length) {
+      const badge = deferred ? `稍后 ${changes.length}` : `${changes.length} 条动态`;
+      const updates = subLine.createEl("button", { cls: "cdh-card-updates", text: badge,
+        attr: { "aria-label": `${comp.name}：${changeSummary(changes, this.plugin.profile.owner)}` } });
+      updates.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key, "updates"); });
+    }
+    const latest = comp.notes[0];
+    const summary = eigenLane && comp.primarySpace === "Eigen" ? eigenHeadline(comp) : stream ? latest.title : comp.stageNote;
+    const action = this.plugin.settings.followUps[comp.key]?.[0];
+    if (action && !action.completedAt) {
+      const today = localDay();
+      const next = card.createEl("button", { cls: `cdh-card-action ${action.due && action.due < today ? "is-overdue" : ""}`,
+        attr: { title: action.text } });
+      addSvgIcon(next, "circle", "cdh-xxs-svg");
+      next.createSpan({ text: dueLabel(action.due, today), cls: "cdh-action-when" });
+      next.createSpan({ text: action.text, cls: "cdh-action-what" });
+      next.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key); });
+    } else if (memo) card.createDiv({ text: memo, cls: "cdh-card-memo", attr: { title: memo } });
+    else if (summary && summary !== comp.name) card.createDiv({ text: summary, cls: "cdh-dc-stage", attr: { title: summary } });
+
+    const foot = card.createDiv({ cls: "cdh-dc-foot" });
+    if (eigenLane && comp.primarySpace === "Eigen") {
+      add.className = "cdh-link-btn cdh-eigen-add";
+      add.createSpan({ text: "行动" });
+      foot.appendChild(add);
+    } else if (this.plugin.getVaultMode() === "general") {
+      this.renderSpacePill(foot, comp.primarySpace);
+    } else {
+      this.renderAvatarStack(foot, comp.members);
+    }
+
+    const counts = foot.createDiv({ cls: "cdh-dc-counts" });
+    if (comp.needsReviewCount) {
+      const review = counts.createEl("button", {
+        text: "待核", cls: "cdh-review-flag", attr: { "aria-label": `查看${comp.name}的 ${comp.needsReviewCount} 篇待复核笔记` },
+      });
+      review.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key, "review"); });
+    }
+    if (comp.hasConflict) {
+      const warnIc = counts.createSpan({ cls: "cdh-warn-icon", attr: { title: "跨目录冲突" } });
+      setIcon(warnIc, "alert-circle");
+    }
+    const nStat = counts.createEl("button", { cls: "cdh-inline-stat cdh-latest", attr: {
+      title: `打开最新笔记：${latest.title}`, "aria-label": `打开${comp.name}最新笔记（共 ${comp.noteCount} 篇）`,
+    } });
+    nStat.addEventListener("click", e => this.openNoteFile(latest.path, e.metaKey || e.ctrlKey));
+    addSvgIcon(nStat, "file-text", "cdh-xxs-svg");
+    nStat.createSpan({ text: String(comp.noteCount) });
+    if (comp.attachmentCount > 0) {
+      const aStat = counts.createEl("button", {
+        cls: "cdh-inline-stat cdh-open-files", attr: { "aria-label": `查看${comp.name}的 ${comp.attachmentCount} 个附件` },
+      });
+      aStat.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key, "files"); });
+      addSvgIcon(aStat, "paperclip", "cdh-xxs-svg");
+      aStat.createSpan({ text: String(comp.attachmentCount) });
+    }
+    const recent = comp.latestDate.startsWith(String(new Date().getFullYear()));
+    counts.createSpan({ text: recent ? comp.latestDate.slice(5) : comp.latestDate.slice(2).replaceAll("-", "/"), cls: "cdh-date-text", attr: { title: comp.latestDate } });
+  }
+
+  private jumpToSearch(partial: Partial<SearchFilter>): void {
+    this.searchPage = 1;
+    this.searchTop = 0;
+    this.filter = { ...INITIAL_SEARCH, ...partial };
+    this.switchTab("search");
+  }
+
+  private async openNoteFile(path: string, newTab: boolean): Promise<boolean> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      new Notice(`找不到文件：${path}`);
+      return false;
+    }
+    this.captureWorkspace();
+    try {
+      if (mobile) await this.plugin.openMobileNote(file, newTab);
+      else await this.app.workspace.getLeaf(newTab ? "tab" : "split").openFile(file);
+      return true;
+    } catch {
+      new Notice(`未能打开 ${file.name}，请确认文件已下载。`);
+      return false;
+    }
+  }
+}

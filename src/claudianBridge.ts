@@ -1,0 +1,275 @@
+import { App, Notice, WorkspaceLeaf } from "obsidian";
+import { CalendarEventItem } from "./calendarService";
+import { CompanyEntity, VaultMode } from "./types";
+
+import { mobile } from "./runtime";
+import type { VaultProfile } from "./vaultProfile";
+
+export type AiAssistantTarget = "claudian" | "codex";
+
+interface InternalApp extends App {
+  commands?: {
+    executeCommandById(id: string): boolean;
+  };
+  plugins?: {
+    enabledPlugins?: Set<string>;
+  };
+}
+
+function getClaudianCommandId(app: App): string | null {
+  const enabled = (app as InternalApp).plugins?.enabledPlugins;
+  if (enabled?.has("realclaudian")) return "realclaudian:open-view";
+  if (enabled?.has("claudian")) return "claudian:open-view";
+  return null;
+}
+
+function findAssistantLeaf(app: App, target: AiAssistantTarget): WorkspaceLeaf | null {
+  const typeCandidates =
+    target === "claudian"
+      ? ["claudian-view", "claudian"]
+      : ["codex-panel", "codex-panel-view"];
+
+  for (const vt of typeCandidates) {
+    const leaves = app.workspace.getLeavesOfType(vt);
+    if (leaves.length > 0) return leaves[0];
+  }
+
+  let matched: WorkspaceLeaf | null = null;
+  app.workspace.iterateAllLeaves((leaf) => {
+    if (matched) return;
+    const vt = leaf.view.getViewType().toLowerCase();
+    if (target === "claudian" && vt.includes("claudian")) matched = leaf;
+    if (target === "codex" && vt.includes("codex")) matched = leaf;
+  });
+  return matched;
+}
+
+function tryInjectIntoLeaf(leaf: WorkspaceLeaf, text: string): boolean {
+  const root = leaf.view.containerEl;
+  if (!root) return false;
+
+  // 1. Claudian 2.3+ (CodeMirror 6 contenteditable composer)
+  const cmContent = root.querySelector(
+    ".claudian-composer-editor .cm-content, .cm-content[contenteditable='true'], [role='textbox'][contenteditable='true']"
+  ) as HTMLElement | null;
+
+  if (cmContent) {
+    // CodeMirror can render a non-empty placeholder inside an empty editor.
+    if (cmContent.textContent?.trim()) {
+      if (!cmContent.querySelector(".cm-placeholder")) return false;
+      const content = cmContent.cloneNode(true) as HTMLElement;
+      content.querySelectorAll(".cm-placeholder").forEach(el => el.remove());
+      if (content.textContent?.trim()) return false;
+    }
+    cmContent.focus();
+    const sel = root.ownerDocument.getSelection();
+    if (sel) {
+      const range = root.ownerDocument.createRange();
+      range.selectNodeContents(cmContent);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    const ok = root.ownerDocument.execCommand("insertText", false, text);
+    if (ok) return true;
+  }
+
+  // 2. Claudian 2.0.x & Codex Panel standard textarea
+  const textarea = root.querySelector("textarea") as HTMLTextAreaElement | null;
+  if (textarea) {
+    if (textarea.value.trim()) return false;
+    textarea.focus();
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value"
+    )?.set;
+    if (nativeSetter) nativeSetter.call(textarea, text);
+    else textarea.value = text;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  return false;
+}
+
+export async function sendPromptToAssistant(
+  app: App,
+  prompt: string,
+  target: AiAssistantTarget = "claudian"
+): Promise<boolean> {
+  if (mobile) return false;
+  const internal = app as InternalApp;
+  const label = target === "claudian" ? "Claudian" : "Codex Panel";
+
+  const copyInstead = async (reason: string) => {
+    try {
+      await navigator.clipboard.writeText(prompt);
+      new Notice(`${reason} 提示词已复制，请在空白输入框中粘贴。`);
+    } catch {
+      new Notice(`${reason} 无法复制提示词，请检查剪贴板权限后重试。`);
+    }
+    return false;
+  };
+
+  const cmdId =
+    target === "claudian"
+      ? getClaudianCommandId(app) || "realclaudian:open-view"
+      : "codex-panel:open-panel";
+
+  let leaf = findAssistantLeaf(app, target);
+  if (!leaf) {
+    const executed =
+      internal.commands?.executeCommandById(cmdId) ||
+      (target === "claudian" && internal.commands?.executeCommandById("claudian:open-view"));
+    if (!executed) {
+      return copyInstead(`未检测到 ${label}。`);
+    }
+    await new Promise((r) => setTimeout(r, 260));
+    leaf = findAssistantLeaf(app, target);
+  } else {
+    app.workspace.revealLeaf(leaf);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  if (leaf && tryInjectIntoLeaf(leaf, prompt)) {
+    new Notice(`已将任务填入 ${label} 输入框（可直接按 Enter 发送）`);
+    return true;
+  }
+
+  return copyInstead(`${label} 输入框不可用或已有草稿，未覆盖原文。`);
+}
+
+export function openClaudianSidebar(app: App): void {
+  if (mobile) return;
+  const internal = app as InternalApp;
+  const existing = findAssistantLeaf(app, "claudian");
+  if (existing) {
+    app.workspace.revealLeaf(existing);
+    return;
+  }
+  const cmdId = getClaudianCommandId(app);
+  const ok =
+    (cmdId && internal.commands?.executeCommandById(cmdId)) ||
+    internal.commands?.executeCommandById("realclaudian:open-view") ||
+    internal.commands?.executeCommandById("claudian:open-view");
+  if (!ok) {
+    new Notice("未检测到已启用的 Claudian 插件。");
+  }
+}
+
+export function buildArchivalPrompt(params: {
+  profile: VaultProfile;
+  savedPaths: string[];
+  mode?: VaultMode;
+  company?: string;
+  bucketFolder?: string;
+  date?: string;
+  extraInstruction?: string;
+}): string {
+  const isGeneral = params.mode === "general";
+  const owner = params.profile.owner;
+  const memberDir = params.profile.ownerRoot ? `${params.profile.ownerRoot}/` : "";
+
+  const lines: string[] = [
+    isGeneral
+      ? "请帮我将刚上传的笔记/资料按当前个人库规范整理并归档："
+      : "请帮我将刚上传的会议资料/笔记按当前团队库规范整理并归档：",
+    "",
+    "【待处理文件】",
+    ...params.savedPaths.map((p) => `- \`${p}\``),
+    "",
+    "【归档要求】",
+  ];
+
+  if (params.company) lines.push(`- 关联项目/主题：${params.company}`);
+  if (params.date) lines.push(`- 日期：${params.date}`);
+  if (params.bucketFolder) {
+    lines.push(
+      isGeneral
+        ? `- 目标目录：\`${params.bucketFolder}/\``
+        : `- 目标栏目：\`${memberDir}${params.bucketFolder}/\``
+    );
+  }
+
+  if (isGeneral) {
+    lines.push(
+      "- 请先读取上述文件，判断属于 Eigen Partner (`0. Eigen Partner/`)、量化研究 (`0. Quant Everything/` 或 `OpenClaw/`)、投资项目 (`Active Deals/`、`Deal Pipeline/`、`Portfolio/`)、开发工具 (`0. Coding Everything/`) 还是日常事务 (`Daily Mundane/`)，并归入对应子目录。",
+      `- 补全规范 YAML Frontmatter：\`title\`、\`date\`、\`type\`、\`owner: ${owner}\`、\`sector\`、\`tags\`（若为公司/项目补充 \`company\`、\`participants\`）。`,
+      "- 正文结构清晰、保留关键数字与结论，不臆造事实；完成后汇报最终归档路径与核心摘要。"
+    );
+  } else {
+    lines.push(
+      `- 请先读取上述文件，再检查 \`${memberDir}\` 下是否已有该公司或同赛道目录（如存在请直接归入同目录并保持命名一致：\`【公司名】- YYYYMMDD - 简短主题.md\`）。`,
+      `- 补全标准 YAML Frontmatter：\`title\`、\`date\`、\`company\`、\`sector\`、\`subsector\`、\`type\`、\`owner: ${owner}\`、\`participants\`、\`tags\`、\`review_status\`。`,
+      "- 正文按投资纪要结构整理：核心结论 / 公司与团队 / 技术与产品 / 客户与订单 / 财务与融资估值 / 风险与下一步核实事项（数字和未核实口径明确标出，不臆造）。",
+      "- 归档完成后，顺手更新对应目录的 `索引.md`（若存在），并在最后汇报归档路径和核心摘要。"
+    );
+  }
+
+  if (params.extraInstruction?.trim()) {
+    lines.push("", `【额外重点要求】\n${params.extraInstruction.trim()}`);
+  }
+
+  return lines.join("\n");
+}
+
+export function buildCompanyBriefPrompt(comp: CompanyEntity, mode: VaultMode = "cdh"): string {
+  const topPaths = comp.notes.slice(0, 12).map((n) => `- \`${n.path}\` (${n.date || "无日期"}, ${n.member})`);
+  const attPaths = comp.attachments.slice(0, 5).map((a) => `- \`${a.path}\``);
+
+  if (mode === "general" && (comp.primarySpace === "Eigen" || comp.primarySpace === "Quant" || comp.primarySpace === "Coding")) {
+    return [
+      `请帮我综合梳理「${comp.name}」（所属领域：${comp.sector}）的最新状态与核心脉络：`,
+      "",
+      "【最近相关文档】",
+      ...topPaths,
+      ...(attPaths.length ? ["", "【相关附件】", ...attPaths] : []),
+      "",
+      "请输出一份高密度进展速览：",
+      "1. 当前最新状态与已完成的关键里程碑",
+      "2. 核心架构/策略结论与关键指标数据",
+      "3. 悬而未决的问题、风险与卡点",
+      "4. 建议的下一步最高优先级行动项（3–5条）",
+    ].join("\n");
+  }
+
+  return [
+    `请帮我综合梳理「${comp.name}」（赛道：${comp.sector}${comp.subsector ? " / " + comp.subsector : ""}）的完整投研进展：`,
+    "",
+    "【库内全团队相关笔记（按时间倒序）】",
+    ...topPaths,
+    ...(attPaths.length ? ["", "【相关附件】", ...attPaths] : []),
+    "",
+    "请输出一份高密度的投资备忘速览：",
+    "1. 公司核心业务与技术壁垒（一句话定位 + 核心差异化）",
+    "2. 历次接触时间线与融资/估值口径变化",
+    "3. 核心财务/订单/客户验证进展（标注数据来源与待核实点）",
+    "4. 团队跨成员覆盖情况与尚存争议/风险",
+    "5. 下一步建议推进动作及 5 个最关键的追问问题（QL）",
+  ].join("\n");
+}
+
+export function buildMeetingPrepPrompt(ev: CalendarEventItem): string {
+  const comp = ev.matchedCompany;
+  const lines = [
+    `我即将参加会议「${ev.summary}」（时间：${ev.dateStr} ${ev.startTime}–${ev.endTime}）。`,
+  ];
+
+  if (comp) {
+    lines.push(
+      `库内已命中「${comp.name}」（${comp.sector}，共 ${comp.noteCount} 篇历史记录）：`,
+      ...comp.notes.slice(0, 8).map((n) => `- \`${n.path}\` (${n.date || "无日期"})`)
+    );
+  } else {
+    lines.push("请先在 Vault 中检索是否有相关主题或标的的历史纪要。");
+  }
+
+  lines.push(
+    "",
+    "请帮我快速准备一份 3 分钟会前速览：",
+    "1. 上次沟通的核心结论与遗留未决问题",
+    "2. 相关参考/对标信息",
+    "3. 本次会议最值得重点追问的 5–8 个核心问题清单（QL）"
+  );
+  return lines.join("\n");
+}

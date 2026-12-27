@@ -1,4 +1,5 @@
-import { App, Modal, Notice, TFile, setIcon } from "obsidian";
+import { Modal, Notice, TFile, setIcon } from "obsidian";
+import { MeetingLedger } from "./meetingLedger";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
@@ -13,8 +14,6 @@ export interface MeetingReview {
   path?: string;
   candidates: Suggestion[];
 }
-interface Decision { day: string; path: string | null }
-const STORAGE = "cdh-deal-hub:meeting-links:v1";
 const MEETING_TITLE = /纪要|路演|交流|会议|访谈|拜访|复盘|meeting|minutes|interview|\bcall\b/i;
 
 export function pendingMeeting(event: CalendarEventItem): boolean {
@@ -61,33 +60,52 @@ export function suggestMinutes(event: CalendarEventItem, notes: readonly NoteRec
 }
 
 /** Decisions belong to one occurrence and one vault. Calendar itself is always read-only. */
-export class MeetingArchive {
-  private decisions: Record<string, Decision>;
-  constructor(private app: App) {
-    this.decisions = app.loadLocalStorage?.(STORAGE) ?? {};
+export class MeetingArchive extends MeetingLedger {
+  // Keep the source match distinct from the user's decisions. Re-applying an
+  // overlay must be reversible without another database read.
+  private readonly candidates = new WeakMap<CalendarEventItem, { key?: string; work?: boolean }>();
+
+  restoreSource(events: readonly CalendarEventItem[], engine: VaultIndexEngine): void {
+    for (const event of events) {
+      const source = this.candidates.get(event);
+      if (!source) continue;
+      event.matchedCompany = source.key ? engine.getCompany(source.key) ?? null : null;
+      event.isWorkMeeting = source.work;
+      this.candidates.delete(event);
+    }
   }
 
   apply(events: CalendarEventItem[], engine: VaultIndexEngine): void {
-    const claimed = new Set<string>();
-    for (const record of Object.values(this.decisions)) if (record.path) claimed.add(record.path);
-    const first = events.find(e => e.review);
-    if (!first) return;
-    const cutoff = nextDay(first.dateStr, -1);
-    const recent = engine.getAllNotes().filter(n => n.hasExplicitDate && n.date >= cutoff && availableMeetingNote(n));
+    if (!events.length) return;
+    this.updateTimes(events);
+    let recent: NoteRecord[] | undefined;
+    let claimed: Set<string> | undefined;
     for (const event of events) {
-      if (!event.review) continue;
-      const record = this.decisions[event.id];
-      if (record?.path === null) {
+      if (event.isHoliday || event.allDay || event.archived) continue;
+      const record = this.records[event.id];
+      const source = this.candidates.get(event) ?? { key: event.matchedCompany?.key, work: event.isWorkMeeting };
+      this.candidates.set(event, source);
+      const note = record?.path ? engine.getNote(record.path) : undefined;
+      const linked = note && availableMeetingNote(note) ? note : undefined;
+      const binding = this.binding(event);
+      const key = linked?.companyKey || binding?.key || (record?.path && record.key) || source.key;
+      event.matchedCompany = key ? engine.getCompany(key) ?? null : null;
+      event.isWorkMeeting = !!(source.work || binding || record?.path);
+      if (record?.path && (linked || (!note && this.app.vault.getFileByPath(record.path)))) {
+        event.review = { state: "linked", path: record.path, candidates: [] };
+      } else if (!event.isPast || !event.isWorkMeeting) {
+        event.review = null;
+      } else if (record?.path === null) {
         event.review = { state: "skipped", candidates: [] };
-        continue;
+      } else {
+        if (!recent) {
+          const cutoff = nextDay(event.dateStr, -1);
+          recent = engine.getAllNotes().filter(n => n.hasExplicitDate && n.date >= cutoff && availableMeetingNote(n));
+          claimed = new Set(this.paths.keys());
+        }
+        const candidates = suggestMinutes(event, recent, claimed!);
+        event.review = { state: candidates.length ? "candidate" : "pending", candidates };
       }
-      const linked = record?.path ? engine.getNote(record.path) : null;
-      if (linked && availableMeetingNote(linked)) {
-        event.review = { state: "linked", path: linked.path, candidates: [] };
-        continue;
-      }
-      const candidates = suggestMinutes(event, recent, claimed);
-      event.review = { state: candidates.length ? "candidate" : "pending", candidates };
     }
   }
 
@@ -98,8 +116,8 @@ export class MeetingArchive {
       const path = item.review?.state === "linked" && item.review.path;
       if (path) occurrences.set(path, item);
     }
-    const linked = new Map<string, Decision>();
-    for (const decision of Object.values(this.decisions)) {
+    const linked = new Map<string, { day: string; start?: number; end?: number }>();
+    for (const decision of Object.values(this.records)) {
       if (decision.path) linked.set(decision.path, decision);
     }
     const today = localDay(new Date(now));
@@ -110,11 +128,12 @@ export class MeetingArchive {
       if (!availableMeetingNote(note) || note.companyKey !== company.key || note.path === event.review?.path ||
           note.date > today || note.date > event.dateStr || event.review?.candidates.some(item => item.path === note.path)) continue;
       const prior = occurrences.get(note.path);
-      const day = prior?.dateStr ?? linked.get(note.path)?.day;
+      const record = linked.get(note.path);
+      const day = prior?.dateStr ?? record?.day;
       if (day) {
-        if (prior ? prior.id === event.id || prior.endMs > cutoff || prior.startMs >= event.startMs :
-            day >= event.dateStr || day >= today) continue;
-        const start = prior?.startMs ?? 0;
+        const start = prior?.startMs ?? record?.start ?? 0;
+        const end = prior?.endMs ?? record?.end ?? 0;
+        if (prior?.id === event.id || (start && end ? end > cutoff || start >= event.startMs : day >= event.dateStr || day >= today)) continue;
         if (!confirmed || day > confirmed.day || (day === confirmed.day && start > confirmed.start)) {
           confirmed = { note, day, start };
         }
@@ -127,42 +146,22 @@ export class MeetingArchive {
     return { confirmed, inferred };
   }
 
-  claimedElsewhere(id: string, path: string): boolean {
-    return Object.keys(this.decisions).some(k => k !== id && this.decisions[k].path === path);
-  }
-
   decide(event: CalendarEventItem, path: string | null | undefined, engine: VaultIndexEngine): void {
     if (!event.review) throw new Error("该日程不需要归档。");
+    const note = path ? engine.getNote(path) : undefined;
     if (path) {
-      const note = engine.getNote(path);
       if (!note || !availableMeetingNote(note)) throw new Error("纪要不存在或仍在 Inbox，请选择已归档的笔记。");
       if (this.claimedElsewhere(event.id, path)) throw new Error("该笔记已关联另一场会议，请先解除原关联。");
     }
-    const changes = { ...this.decisions };
-    if (path === undefined) delete changes[event.id];
-    else changes[event.id] = { day: event.dateStr, path };
-    const cutoff = nextDay(localDay(), -90);
-    for (const [id, entry] of Object.entries(changes)) if (entry.day < cutoff) delete changes[id];
-    this.app.saveLocalStorage(STORAGE, changes);
-    this.decisions = changes;
-  }
-
-  movePath(oldPath: string, path?: string): boolean {
-    for (const [id, record] of Object.entries(this.decisions)) {
-      if (record.path !== oldPath) continue;
-      if (path) record.path = path;
-      else delete this.decisions[id];
-      try { this.app.saveLocalStorage(STORAGE, this.decisions); }
-      catch { new Notice("未能保存会议关联路径，请重新核对。"); }
-      return true;
-    }
-    return false;
+    this.link(event, path, note?.companyKey);
   }
 }
 
 /** A sync can replace objects, and the meeting can end before the next calendar refresh. */
 export function currentMeeting(plugin: CdhDealHubPlugin, expected: CalendarEventItem): CalendarEventItem | undefined {
-  const item = plugin.calendarData.events.find(e => e.id === expected.id);
+  const item = expected.archived ? plugin.meetings.resolve(expected.id, plugin.calendarData.events, plugin.engine)
+    : plugin.calendarData.events.find(e => e.id === expected.id);
+  if (!!expected.archived !== !!item?.archived) return;
   if (!item || item.startMs !== expected.startMs || item.endMs !== expected.endMs ||
       item.dateStr !== expected.dateStr || item.summary !== expected.summary ||
       item.isWorkMeeting !== expected.isWorkMeeting || item.isHoliday !== expected.isHoliday ||
@@ -228,18 +227,18 @@ export class MeetingReviewModal extends Modal {
     this.setTitle(confirmed ? "已关联纪要" : "核对会议纪要");
     const { plugin } = this;
     const event = currentMeeting(plugin, this.event);
-    if (!event?.review || event.endMs > Date.now()) {
+    if (!event?.review || (event.endMs > Date.now() && event.review.state !== "linked")) {
       root.createDiv({ cls: "cdh-action-error", text: "日程已变化，请重新打开核对。" });
       return;
     }
     const review = event.review;
     root.createDiv({ cls: "cdh-fb-title", text: event.summary });
-    root.createDiv({ cls: "cdh-muted-text", text: `${event.dateStr} · ${event.startTime}–${event.endTime} · ${reviewLabel(review.state)}` });
+    root.createDiv({ cls: "cdh-muted-text", text: [event.dateStr, event.startTime && `${event.startTime}–${event.endTime}`, reviewLabel(review.state)].filter(Boolean).join(" · ") });
     const feedback = root.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });
     const latest = () => {
       const current = currentMeeting(plugin, event);
       if (!current?.review || current.review.state !== review.state || current.review.path !== review.path ||
-          current.endMs > Date.now()) {
+          (current.endMs > Date.now() && review.state !== "linked")) {
         feedback.setText("日程或关联已变化，请重新打开核对。");
         return;
       }
@@ -257,6 +256,7 @@ export class MeetingReviewModal extends Modal {
       catch (error) { feedback.setText(error instanceof Error ? error.message : "未能保存，请检查本机存储空间。"); return; }
       plugin.refreshMeetingLinks(true);
       if (note && this.onFollowUp) {
+        this.event = plugin.meetings.resolve(current.id, plugin.calendarData.events, plugin.engine) ?? current;
         this.render(true);
         return;
       }
@@ -285,7 +285,7 @@ export class MeetingReviewModal extends Modal {
       if (note) show(note, "已确认", true);
       else if (review.state === "linked") feedback.setText("关联笔记已失效，请解除关联后重新核对。");
       const followUp = this.onFollowUp;
-      if (note && followUp) {
+      if (note && followUp && event.endMs <= Date.now()) {
         const panel = root.createDiv({ cls: "cdh-meeting-project" });
         const render = (key?: string) => {
           panel.empty();

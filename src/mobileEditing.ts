@@ -49,7 +49,13 @@ async function pasteText(field: Editor, button: HTMLButtonElement) {
       field.selectionStart !== from || field.selectionEnd !== to) return;
   if (password) text = text.trim();
   if (!text) { new Notice("剪贴板里没有文字。"); return; }
-  if (password && !/^(board1|hub1)\./.test(text)) { new Notice("请先在电脑的「设备与同步」中复制配对码。"); return; }
+  if (password) {
+    const calendar = field.classList.contains("cdh-calendar-code");
+    if (!(calendar ? /^cal1\./ : /^(board1|hub1)\./).test(text)) {
+      new Notice(calendar ? "请从 Mac 的「日程来源与配对」复制日程码，不是看板配对码。" : "请先在电脑的「设备与同步」中复制配对码。");
+      return;
+    }
+  }
   if (field.maxLength >= 0 && value.length - (to - from) + text.length > field.maxLength) {
     new Notice(`内容超过 ${field.maxLength} 字，请缩短后再粘贴。`);
     return;

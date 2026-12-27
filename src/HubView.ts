@@ -11,6 +11,9 @@ import { focusMeeting, projectRadar, renderWeek, todayQueue, type ActionFilter, 
 import { actionStateLabels } from "./dayPlan";
 import { dailyEigenTopics, locateEigenTopic, renderEigenDesk, renderEigenDigest } from "./EigenDesk";
 import { openMeetingBrief } from "./meetingBrief";
+import { CalendarAccess, calendarSource } from "./calendarAccess";
+import { type AgendaScope, missingProject } from "./calendarDay";
+import { renderCalendarDay } from "./agenda";
 import { renderProjectTrail } from "./projectTrail";
 import { ProjectDesk } from "./projectDesk";
 import { ProjectSwitcher } from "./QuickModal";
@@ -290,7 +293,8 @@ export class DealHubView extends ItemView {
   private lastSheetTop = 0;
   private positionTimer?: number;
   private tabTops = new Map<TabId, number>();
-  private agendaScope: "all" | "upcoming" | "pending" | "actions" = "all";
+  private agendaScope: AgendaScope = "all";
+  private agendaFocus?: string;
   private inboxQuery = "";
   private archiveDays = 30;
   private filtersExpanded = false;
@@ -429,7 +433,8 @@ export class DealHubView extends ItemView {
     this.registerEvent(this.engine.on("recents-updated", () => {
       if (!this.desk && (!mobile || this.app.workspace.activeLeaf === this.leaf)) this.refreshRecents();
     }));
-    if (mobile) this.registerEvent(this.engine.on("calendar-clock", () => this.refreshClock()));
+    this.registerEvent(this.engine.on("calendar-clock", () => this.refreshClock()));
+    this.registerEvent(this.engine.on("calendar-status", () => this.refreshClock()));
     this.registerEvent(this.engine.on("day-changed", () => {
       if (this.activeTab === "board" || this.activeTab === "today" || this.activeTab === "agenda" || this.selectedCompanyKey) this.scheduleRender();
     }));
@@ -1754,7 +1759,7 @@ export class DealHubView extends ItemView {
     openFilePreview(this.plugin, path, (original, tab) => void this.openNoteFile(original, tab));
   }
 
-  private showBrief(event: CalendarEventItem, actionProject?: string): void {
+  public showBrief(event: CalendarEventItem, actionProject?: string): void {
     openMeetingBrief(this.plugin, event, {
       actionProject,
       open: (path, tab) => void this.openNoteFile(path, tab),
@@ -1796,8 +1801,9 @@ export class DealHubView extends ItemView {
       (key, item) => this.followMeeting(key, item)).open());
   }
 
-  private openAgenda(scope: "all" | "upcoming" | "pending" | "actions", date: string | null = null, filter: ActionFilter = "open"): void {
+  private openAgenda(scope: AgendaScope, date: string | null = null, filter: ActionFilter = "open"): void {
     this.agendaScope = scope;
+    this.agendaFocus = undefined;
     this.actions.filter = filter;
     this.agendaSelectedDate = date;
     this.switchTab("agenda");
@@ -1836,6 +1842,8 @@ export class DealHubView extends ItemView {
     if (brief && brief.dataset.focusMeeting !== (focusMeeting(data.events, Date.now())?.id ?? "")) this.scheduleRender();
     const stamp = this.bodyEl.querySelector<HTMLElement>(".cdh-sync-stamp");
     if (stamp) this.setCalendarTime(stamp, this.plugin.feed.describe(data.fetchedAt));
+    const source = this.bodyEl.querySelector<HTMLElement>(".cdh-calendar-source");
+    if (source) source.setText(calendarSource(this.plugin));
     this.bodyEl.querySelectorAll<HTMLElement>("[data-meeting-time]").forEach(el => {
       const event = data.events.find(item => item.id === el.dataset.meetingTime);
       if (!event) return;
@@ -1876,7 +1884,9 @@ export class DealHubView extends ItemView {
     if (!this.plugin.feed.available) {
       left.empty();
       left.createSpan({ text: `${Number(today.slice(5, 7))} 月 ${Number(today.slice(8))} 日  周${formatWeekdayShort(today)}`, cls: "cdh-sec-title" });
-      this.addCalendarTime(phone ? left : section);
+      const connect = head.createEl("button", { cls: "cdh-link-btn cdh-calendar-source", text: calendarSource(this.plugin),
+        attr: { "aria-label": "日程来源与配对", "aria-haspopup": "dialog" } });
+      connect.addEventListener("click", () => new CalendarAccess(this.plugin).open());
       return;
     }
     if (!phone && unarchivedCount > 0) {
@@ -2959,14 +2969,16 @@ export class DealHubView extends ItemView {
   // ==================== TAB 2: 日程与待办 ====================
 
   private renderAgendaTab(): void {
-    if (!this.plugin.feed.available) this.agendaScope = "actions";
+    const { feed } = this.plugin;
+    const scope = feed.available ? this.agendaScope : "actions";
+    const actionScope = scope === "actions";
     const toolbar = this.bodyEl.createDiv({ cls: "cdh-subtoolbar cdh-agenda-tools" });
     const left = toolbar.createDiv({ cls: "cdh-toolbar-left" });
-    left.createSpan({ text: "日程与待办", cls: "cdh-section-heading" });
+    left.createSpan({ text: "日程与行动", cls: "cdh-section-heading" });
     const events = this.getVisibleCalendarEvents();
     const needsArchive = events.filter(pendingMeeting).reverse();
-    const seg = left.createDiv({ cls: "cdh-seg-group" });
-    const entries = this.actions.entries(this.agendaScope === "actions");
+    const unbound = events.filter(missingProject);
+    const entries = this.actions.entries(actionScope);
     const actionDays = new Map<string, number>();
     let activeCount = 0;
     for (const { action } of entries) {
@@ -2974,13 +2986,16 @@ export class DealHubView extends ItemView {
       activeCount++;
       if (action.due) actionDays.set(action.due, (actionDays.get(action.due) ?? 0) + 1);
     }
-    const actionScope = this.agendaScope === "actions";
-    if (!this.plugin.feed.available) seg.remove();
-    for (const [value, label] of [["all", "全部"], ["upcoming", "接下来"], ["pending", needsArchive.length ? `待归档 ${needsArchive.length}` : "待归档"], ["actions", activeCount ? `行动 ${activeCount}` : "行动"]] as const) {
-      if (!this.plugin.feed.available) break;
-      const active = this.agendaScope === value && (!this.agendaSelectedDate || actionScope);
-      const btn = seg.createEl("button", { text: label, cls: `cdh-seg-btn ${active ? "is-active" : ""}`, attr: { "aria-pressed": String(active) } });
-      btn.addEventListener("click", () => this.openAgenda(value));
+    if (feed.available) {
+      const seg = left.createDiv({ cls: "cdh-seg-group", attr: { role: "group", "aria-label": "日程视图" } });
+      for (const [value, label, count] of [["all", "时间轴", 0], ["upcoming", "接下来", 0], ["unbound", "待关联", unbound.length],
+        ["pending", "待归档", needsArchive.length], ["actions", "行动", activeCount]] as const) {
+        const active = scope === value;
+        const btn = seg.createEl("button", { cls: `cdh-seg-btn${active ? " is-active" : ""}`, attr: { "data-scope": value, "aria-pressed": String(active) } });
+        btn.createSpan({ text: label });
+        if (count) btn.createSpan({ cls: "cdh-agenda-count", text: String(count) });
+        btn.addEventListener("click", () => this.openAgenda(value));
+      }
     }
     const right = toolbar.createDiv({ cls: "cdh-inline-filters" });
     if (this.plugin.feed.readsMac) {
@@ -2995,16 +3010,17 @@ export class DealHubView extends ItemView {
       });
     }
 
-    this.addCalendarTime(right);
-    const syncBtn = right.createEl("button", { cls: "cdh-cc-btn" });
+    const source = right.createEl("button", { cls: "cdh-link-btn cdh-calendar-source", text: calendarSource(this.plugin),
+      attr: { "aria-label": "日程来源与配对", "aria-haspopup": "dialog", title: "日程来源与配对" } });
+    source.addEventListener("click", () => new CalendarAccess(this.plugin).open());
+    const syncBtn = right.createEl("button", { cls: "cdh-cc-btn cdh-refresh-day", attr: { "aria-label": "刷新日程", title: "只刷新日程，不重建索引" } });
     addSvgIcon(syncBtn, "refresh-cw", "cdh-xs-svg");
-    syncBtn.createSpan({ text: macCalendar ? "刷新日历" : "刷新" });
+    syncBtn.createSpan({ text: "刷新" });
     syncBtn.addEventListener("click", async () => {
+      if (!feed.available) { new CalendarAccess(this.plugin).open(); return; }
       syncBtn.disabled = true;
-      try {
-        if (macCalendar) await this.plugin.refreshCalendar(true);
-        else await this.plugin.refreshHub();
-      } finally { syncBtn.disabled = false; }
+      try { await this.plugin.refreshCalendar(true); }
+      finally { syncBtn.disabled = false; }
     });
 
     if (this.plugin.feed.available && this.plugin.calendarData.error) {
@@ -3040,6 +3056,7 @@ export class DealHubView extends ItemView {
       cell.dataset.date = ds;
       cell.addEventListener("click", () => {
         if (!actionScope) this.agendaScope = "all";
+        this.agendaFocus = undefined;
         this.agendaSelectedDate = isSel ? null : ds;
         this.renderBody();
         this.bodyEl.querySelector<HTMLElement>(`[data-date="${ds}"]`)?.focus();
@@ -3060,92 +3077,72 @@ export class DealHubView extends ItemView {
       }
     }
 
+    let updatePane: (() => void) | undefined;
     const date = dateStrip.querySelector<HTMLElement>(".is-selected") ?? dateStrip.querySelector<HTMLElement>(".is-today");
     if (date) {
       this.railObserver = new ResizeObserver(() => {
+        updatePane?.();
         if (dateStrip.scrollWidth <= dateStrip.clientWidth) return;
         dateStrip.scrollLeft += date.getBoundingClientRect().left - dateStrip.getBoundingClientRect().left + (date.offsetWidth - dateStrip.clientWidth) / 2;
       });
       this.railObserver.observe(dateStrip);
     }
-    const filteredEvents = this.agendaSelectedDate ? eventsByDate.get(this.agendaSelectedDate) ?? [] : events;
-    const pending = this.agendaScope === "pending";
-    const upcoming = pending || actionScope ? [] : filteredEvents.filter((e) => !e.isPast);
-    const pastRecent = pending ? needsArchive : actionScope || this.agendaScope === "upcoming" ? [] : filteredEvents.filter((e) => e.isPast).reverse();
-
     const layout = this.bodyEl.createDiv({ cls: "cdh-agenda-layout" });
     const leftCol = layout.createDiv({ cls: "cdh-agenda-main" });
-
-    if (actionScope) this.actions.renderAgenda(leftCol, entries, this.agendaSelectedDate, true);
-    if (!actionScope && !this.plugin.calendarData.error && (pending || (this.agendaSelectedDate && !filteredEvents.length))) {
-      if (!pastRecent.length) {
-        const box = leftCol.createDiv({ cls: "cdh-empty" });
-        box.createDiv({ text: pending ? "近期没有待归档会议" : `${formatWeekdayLabel(this.agendaSelectedDate!)} 暂无日程` });
-        box.createEl("button", { cls: "cdh-link-btn", text: "查看全部日程" }).addEventListener("click", () => this.openAgenda("all"));
-      }
-    }
-    if (!actionScope && !pending && !this.plugin.calendarData.error && (upcoming.length > 0 || !this.agendaSelectedDate)) {
-      const upSec = leftCol.createDiv({ cls: "cdh-agenda-section" });
-      upSec.createDiv({
-        text: this.agendaSelectedDate
-          ? formatWeekdayLabel(this.agendaSelectedDate)
-          : `进行中与即将开始 · ${upcoming.length}`,
-        cls: "cdh-block-title",
-      });
-
-      if (upcoming.length === 0) {
-        upSec.createDiv({ text: "暂无即将开始的日程", cls: "cdh-empty-small" });
-      } else {
-        const grouped = new Map<string, CalendarEventItem[]>();
-        for (const ev of upcoming) {
-          const arr = grouped.get(ev.dateStr) || [];
-          arr.push(ev);
-          grouped.set(ev.dateStr, arr);
-        }
-        for (const [dateStr, dayEvents] of grouped.entries()) {
-          const dayBlock = upSec.createDiv({ cls: "cdh-day-group" });
-          if (!this.agendaSelectedDate) {
-            dayBlock.createDiv({ text: formatWeekdayLabel(dateStr), cls: "cdh-day-header" });
-          }
-          for (const ev of dayEvents) this.renderAgendaEventCard(dayBlock, ev);
-        }
-      }
-    }
-
-    if (pastRecent.length > 0) {
-      const pastSec = leftCol.createDiv({ cls: "cdh-agenda-section" });
-      const label = pending ? "待归档会议" : this.agendaSelectedDate ? `${formatWeekdayLabel(this.agendaSelectedDate)} 已结束` : "近期已结束";
-      pastSec.createDiv({ text: `${label} · ${pastRecent.length}`, cls: "cdh-block-title" });
-      renderBatch(pastSec, pastRecent, phone ? 5 : 18, ev => this.renderAgendaEventCard(pastSec, ev));
-    }
-
     const rightCol = layout.createDiv({ cls: "cdh-agenda-side" });
-    if (!actionScope && !pending) this.actions.renderAgenda(rightCol, entries, this.agendaSelectedDate, false);
-
-    if (this.plugin.feed.available && !pending && !this.plugin.calendarData.error) {
-      const box = rightCol.createDiv({ cls: "cdh-focus-box" });
-      const head = box.createDiv({ cls: "cdh-fb-head" });
-      head.createSpan({ text: needsArchive.length ? `近期待归档 · ${needsArchive.length}` : "近期归档", cls: "cdh-fb-title" });
-      const all = head.createEl("button", { text: needsArchive.length ? "查看全部" : "去归档页", cls: "cdh-link-btn" });
-      all.addEventListener("click", () => needsArchive.length ? this.openAgenda("pending") : this.switchTab("archive"));
-      if (!needsArchive.length) box.createDiv({ text: "近期没有待归档会议", cls: "cdh-empty-small" });
-      for (const ev of needsArchive.slice(0, 5)) {
-        const row = box.createDiv({ cls: "cdh-focus-row" });
-        const info = row.createDiv({ cls: "cdh-fr-info" });
-        info.createDiv({ text: ev.summary, cls: "cdh-fr-name", attr: { title: ev.summary } });
-        info.createDiv({ text: `${ev.dateStr.slice(5)} ${ev.startTime}`, cls: "cdh-muted-text" });
-        this.addReviewButton(row, ev);
+    const show = (section: HTMLElement, rows: CalendarEventItem[]) => {
+      renderBatch(section, rows, phone ? 6 : 12, ev => this.renderAgendaEventCard(section, ev));
+    };
+    if (actionScope) this.actions.renderAgenda(leftCol, entries, this.agendaSelectedDate, true);
+    else if (scope === "all") {
+      const day = this.agendaSelectedDate ?? localDay();
+      updatePane = renderCalendarDay(leftCol, rightCol, this.plugin, this.actions, events, entries, day, {
+        brief: event => this.showBrief(event),
+        project: key => this.openCompanyDrawer(key), action: (key, id) => this.openAction(key, id),
+        join: event => this.joinMeeting(event), review: (parent, event) => this.addReviewButton(parent, event),
+        note: path => canPreview(path) ? this.preview(path) : void this.openNoteFile(path, !mobile),
+        selected: this.agendaFocus, select: id => { this.agendaFocus = id; },
+      });
+      if (!this.agendaSelectedDate) {
+        const earlier = events.filter(e => e.isPast && e.dateStr < day).reverse();
+        if (earlier.length) {
+          const past = leftCol.createEl("details", { cls: "cdh-past-days" });
+          past.createEl("summary", { text: `过去 7 天 · ${earlier.length} 场` });
+          past.addEventListener("toggle", () => {
+            if (past.open && past.childElementCount === 1) show(past.createDiv({ cls: "cdh-agenda-section" }), earlier);
+          });
+        }
+      }
+    } else {
+      const pending = scope === "pending";
+      const items = pending ? needsArchive : scope === "unbound" ? unbound.slice().sort((a, b) =>
+        a.isPast === b.isPast ? (a.isPast ? b.startMs - a.startMs : a.startMs - b.startMs) : a.isPast ? 1 : -1) : events.filter(e => !e.isPast);
+      const heading = pending ? "待归档会议" : scope === "unbound" ? "待关联项目的会议" : "进行中与即将开始";
+      const section = leftCol.createDiv({ cls: "cdh-agenda-section" });
+      section.createDiv({ cls: "cdh-block-title", text: `${heading} · ${items.length}` });
+      if (items.length) show(section, items);
+      else {
+        const empty = section.createDiv({ cls: "cdh-empty" });
+        empty.createDiv({ cls: "cdh-empty-small", text: `暂无${heading}。` });
+        empty.createEl("button", { cls: "cdh-link-btn", text: "回到今日时间轴" }).addEventListener("click", () => this.openAgenda("all"));
       }
     }
+    if (scope !== "pending" && feed.available && needsArchive.length) {
+      const pending = rightCol.createEl("button", { cls: "cdh-agenda-queue" });
+      addSvgIcon(pending, "notebook-pen", "cdh-xs-svg");
+      pending.createSpan({ text: `核对会议纪要 · ${needsArchive.length} 场` });
+      addSvgIcon(pending, "chevron-right", "cdh-xs-svg");
+      pending.addEventListener("click", () => this.openAgenda("pending"));
+    }
+    this.agendaProjects(rightCol);
+  }
+
+  private agendaProjects(rightCol: HTMLElement): void {
     const companies = this.engine.getAllCompanies();
-    const pinnedOrMemo = companies.filter(
-      (c) => this.plugin.isCompanyPinned(c.key) || Boolean(this.plugin.getCompanyMemo(c.key))
-    );
-    const box2 = rightCol.createDiv({ cls: "cdh-focus-box" });
-    box2.createDiv({ text: pinnedOrMemo.length ? `置顶与备忘 · ${pinnedOrMemo.length}` : "置顶与备忘", cls: "cdh-fb-title" });
-    if (pinnedOrMemo.length === 0) {
-      box2.createDiv({ text: "在看板上置顶项目或写下备忘，这里会集中显示。", cls: "cdh-empty-small" });
-    } else {
+    const pinnedOrMemo = companies.filter(c => this.plugin.isCompanyPinned(c.key) || Boolean(this.plugin.getCompanyMemo(c.key)));
+    if (pinnedOrMemo.length) {
+      const box2 = rightCol.createDiv({ cls: "cdh-focus-box" });
+      box2.createDiv({ text: `置顶与备忘 · ${pinnedOrMemo.length}`, cls: "cdh-fb-title" });
       const mode = this.plugin.getVaultMode();
       renderBatch(box2, pinnedOrMemo, 8, c => {
         const eff = this.plugin.getEffectiveStage(c);
@@ -3167,27 +3164,18 @@ export class DealHubView extends ItemView {
     const vaultMode = this.plugin.getVaultMode();
     const quiet = quietProjects(this.plugin, now);
     const quietDeals = companies.filter(c => quiet(c, this.plugin.getEffectiveStage(c)));
+    if (!quietDeals.length) return;
     const box3 = rightCol.createDiv({ cls: "cdh-focus-box" });
     const quietHead = box3.createDiv({ cls: "cdh-fb-head" });
-    quietHead.createSpan({ text: quietDeals.length ? `需要跟进 · ${quietDeals.length}` : "跟进提醒", cls: "cdh-fb-title" });
-    if (quietDeals.length) {
-      const view = quietHead.createEl("button", { cls: "cdh-link-btn", text: "看板查看" });
-      view.addEventListener("click", () => {
-        this.boardFilters = { ...clearFilters(), scope: "quiet" };
-        this.focusLane(null);
-      });
-    }
-    if (quietDeals.length === 0) {
-      box3.createDiv({ text: "重点项目近期均有更新", cls: "cdh-empty-small" });
-    } else {
-      for (const c of quietDeals.slice(0, 8)) {
-        const row = box3.createDiv({ cls: "cdh-focus-row is-clickable" });
-        actionable(row);
-        row.addEventListener("click", () => this.openCompanyDrawer(c.key));
-        const info = row.createDiv({ cls: "cdh-fr-info" });
-        info.createDiv({ text: c.name, cls: "cdh-fr-name" });
-        info.createDiv({ text: `${getStageMeta(vaultMode, this.plugin.getEffectiveStage(c)).shortLabel} · ${followUpDays(vaultMode, this.plugin.getEffectiveStage(c))} 天周期 · ${c.latestDate}`, cls: "cdh-muted-text" });
-      }
+    quietHead.createSpan({ text: `需要跟进 · ${quietDeals.length}`, cls: "cdh-fb-title" });
+    quietHead.createEl("button", { cls: "cdh-link-btn", text: "看板查看" }).addEventListener("click", () => this.showBoardScope("quiet"));
+    for (const c of quietDeals.slice(0, 8)) {
+      const row = box3.createDiv({ cls: "cdh-focus-row is-clickable" });
+      actionable(row);
+      row.addEventListener("click", () => this.openCompanyDrawer(c.key));
+      const info = row.createDiv({ cls: "cdh-fr-info" });
+      info.createDiv({ text: c.name, cls: "cdh-fr-name" });
+      info.createDiv({ text: `${getStageMeta(vaultMode, this.plugin.getEffectiveStage(c)).shortLabel} · ${followUpDays(vaultMode, this.plugin.getEffectiveStage(c))} 天周期 · ${c.latestDate}`, cls: "cdh-muted-text" });
     }
   }
 
@@ -3201,7 +3189,7 @@ export class DealHubView extends ItemView {
     const dot = timeCol.createSpan({ cls: "cdh-stage-dot-sm" });
     dot.style.backgroundColor = pendingMeeting(ev) ? "#ff9f0a" : ev.calendarColor || "#0a84ff";
     const tStack = timeCol.createDiv();
-    tStack.createDiv({ text: ev.allDay ? "全天" : ev.startTime, cls: "cdh-ac-start" });
+    tStack.createDiv({ text: ev.dateOnly ? "往次" : ev.allDay ? "全天" : ev.startTime, cls: "cdh-ac-start" });
     if (!ev.allDay && ev.endTime) tStack.createDiv({ text: ev.endTime, cls: "cdh-ac-end" });
 
     const mainCol = card.createDiv({ cls: "cdh-ac-main" });
@@ -3212,10 +3200,12 @@ export class DealHubView extends ItemView {
     if (formatRelativeDay(ev) === "进行中") titleRow.createSpan({ text: "进行中", cls: "cdh-micro-badge is-live" });
 
     const metaRow = mainCol.createDiv({ cls: "cdh-ac-meta" });
-    if (inSheet) {
+    if (inSheet && !ev.archived) {
       const date = metaRow.createEl("button", { text: formatWeekdayLabel(ev.dateStr), cls: "cdh-link-btn" });
       date.addEventListener("click", () => this.openAgenda("all", ev.dateStr));
-    } else if (ev.isPast) metaRow.createSpan({ text: ev.dateStr.slice(5), cls: "cdh-date-text" });
+    } else metaRow.createSpan({ text: `${ev.archived ? "历史 · " : ""}${formatWeekdayLabel(ev.dateStr)}`, cls: "cdh-date-text" });
+    if (missingProject(ev)) metaRow.createEl("button", { cls: "cdh-link-btn cdh-pick-project", text: "关联项目" })
+      .addEventListener("click", () => this.showBrief(ev));
     if (ev.matchedCompany && !inSheet) {
       const compBtn = metaRow.createEl("button", {
         text: `${ev.matchedCompany.name} · ${ev.matchedCompany.sector} · ${ev.matchedCompany.noteCount}篇`,
@@ -3249,6 +3239,10 @@ export class DealHubView extends ItemView {
       prep.addEventListener("click", () => {
         void sendPromptToAssistant(this.app, buildMeetingPrepPrompt(ev), "claudian");
       });
+    }
+    if (ev.archived) {
+      actCol.createEl("button", { cls: "cdh-cc-btn", text: "查看记录" }).addEventListener("click", () => this.showBrief(ev));
+      return;
     }
     if (ev.review) this.addReviewButton(actCol, ev);
     if (ev.review?.state === "skipped") return;
@@ -4363,11 +4357,8 @@ export class DealHubView extends ItemView {
     const host = this.drawerEl.querySelector<HTMLElement>(".cdh-related-meetings");
     if (!host || !this.selectedCompanyKey) return;
     host.empty();
-    const meetings = this.getVisibleCalendarEvents().filter(ev => {
-      const path = ev.review?.state === "linked" && ev.review.path;
-      const key = path && this.engine.getNote(path)?.companyKey;
-      return (key || ev.matchedCompany?.key) === this.selectedCompanyKey;
-    });
+    if (!this.plugin.feed.available) return;
+    const meetings = this.plugin.meetings.forProject(this.selectedCompanyKey, this.getVisibleCalendarEvents(), this.engine);
     if (!meetings.length) return;
     meetings.sort((a, b) => a.isPast === b.isPast ? (a.isPast ? b.startMs - a.startMs : a.startMs - b.startMs) : a.isPast ? 1 : -1);
     const section = host.createEl("details", { cls: "cdh-project-calendar" });
@@ -4375,7 +4366,8 @@ export class DealHubView extends ItemView {
     const summary = section.createEl("summary");
     const first = meetings[0];
     summary.createSpan({ cls: "cdh-fb-title", text: `相关日程 · ${meetings.length}` });
-    summary.createSpan({ cls: "cdh-muted-text", text: `${first.dateStr.slice(5)} ${first.startTime} · ${first.summary}` });
+    const kind = first.archived ? "历史" : first.isPast ? "上次" : first.startMs <= Date.now() ? "进行中" : "下次";
+    summary.createSpan({ cls: "cdh-muted-text", text: `${kind} · ${first.dateStr.slice(5)} ${first.startTime} · ${first.summary}` });
     addSvgIcon(summary, "chevron-down", "cdh-xs-svg");
     const list = section.createDiv();
     const show = () => {
@@ -4856,7 +4848,8 @@ export class DealHubView extends ItemView {
         attr: { title: action.text } });
       const state = this.plugin.work.plan.state(comp.key, action.id);
       addSvgIcon(next, state === "waiting" ? "clock" : state === "decision" ? "scale" : "circle", "cdh-xxs-svg");
-      const timing = dueLabel(action.due, today);
+      const time = this.plugin.work.plan.time(comp.key, action);
+      const timing = dueLabel(action.due, today) + (time ? ` ${time}` : "");
       next.createSpan({ text: state === "doing" ? timing : `${actionStateLabels[state]} · ${timing}`, cls: "cdh-action-when" });
       next.createSpan({ text: action.text, cls: "cdh-action-what" });
       next.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key); });

@@ -88,11 +88,11 @@ function entries(plugin: CdhDealHubPlugin, company: CompanyEntity, tab: Tab, ter
     result.push(entry);
   };
 
-  for (const event of plugin.calendarData.events) {
+  const meetings = plugin.feed.available ? plugin.meetings.forProject(company.key, plugin.calendarData.events, plugin.engine) : [];
+  for (const event of meetings) {
     if (plugin.settings.hideHolidayCalendars && event.isHoliday) continue;
     const path = event.review?.state === "linked" ? event.review.path : undefined;
     const minutes = path ? plugin.engine.getNote(path) : undefined;
-    if ((minutes?.companyKey || event.matchedCompany?.key) !== company.key) continue;
     if (minutes) linked.set(minutes.path, minutes);
     if (tab === "timeline") add({ kind: "会议", event, minutes, at: timestamp(event.startMs) || dayTime(event.dateStr) });
   }
@@ -116,10 +116,12 @@ function entries(plugin: CdhDealHubPlugin, company: CompanyEntity, tab: Tab, ter
       if (from && to) add({ kind: "阶段", title: `从「${from}」调整为「${to}」`, received: change.received, at: timestamp(change.at) });
     }
     for (const action of plugin.settings.followUps[company.key] ?? []) {
-      const at = action.completedAt ? timestamp(action.completedAt) : dayTime(action.due);
+      const time = !action.completedAt && plugin.work.plan.time(company.key, action);
+      const at = action.completedAt ? timestamp(action.completedAt) : time ? new Date(`${action.due}T${time}:00`).getTime() : dayTime(action.due);
       if (at || (!action.completedAt && !action.due)) {
         const state = plugin.work.plan.state(company.key, action.id);
-        add({ kind: action.completedAt ? "已完成" : "待办", action, at, status: state === "doing" ? "" : actionStateLabels[state] });
+        const status = [time, state === "doing" ? "" : actionStateLabels[state]].filter(Boolean).join(" · ");
+        add({ kind: action.completedAt ? "已完成" : "待办", action, at, status });
       }
     }
   }
@@ -159,7 +161,7 @@ function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: s
     }
     case "会议": {
       const { event, minutes } = entry;
-      describe(event.allDay ? "全天会议" : "会议", event.allDay ? "" : event.startTime,
+      describe(event.archived ? "历史会议" : event.allDay ? "全天会议" : "会议", event.allDay ? "" : event.startTime,
         event.review?.state === "linked" && !minutes ? "关联纪要暂不可用" : event.review ? reviewLabel(event.review.state) : "");
       const meeting = title(event.summary || "未命名会议");
       meeting.addEventListener("click", () => actions.meeting(event));

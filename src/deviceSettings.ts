@@ -1,6 +1,7 @@
 import { Modal, Notice, Platform, Setting } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { macCalendar, mobile } from "./runtime";
+import { CalendarAccess, calendarSource } from "./calendarAccess";
 import { addPasteButton, watchMobileEditing } from "./mobileEditing";
 import { getStageMeta } from "./types";
 import type { BoardStage } from "./types";
@@ -60,7 +61,7 @@ export class DevicePanel extends Modal {
     });
 
     const updateSummary = () => {
-      const { profile, devices, feed, calendarData } = this.plugin;
+      const { profile, devices } = this.plugin;
       vault.setText(profile.name);
       const mode = devices.stageOnly ? "加密配对 · 仅看板阶段" : devices.personal ? "个人库 · 完整记录" : "加密配对 · 完整记录";
       const status = !profile.current ? "库名已更改，请重新加载插件" :
@@ -76,9 +77,7 @@ export class DevicePanel extends Modal {
       checked.hidden = !devices.enabled;
       checked.setText(last ? `本机上次成功检查库文件：${new Date(last).toLocaleString()}${stale ? "。记录较早，请刷新核对。" : ""}` :
         "启动后，本机尚未成功检查库文件。");
-      calendar.hidden = !feed.available;
-      calendar.setText(feed.available ? calendarData.error || feed.describe(calendarData.fetchedAt) ||
-        (feed.publishing ? "日程：本机读取，发布至个人库" : feed.readsMac ? "日程：仅本机读取" : "日程：等待 Mac 快照") : "");
+      calendar.setText(calendarSource(this.plugin));
     };
 
     let open = true;
@@ -100,6 +99,7 @@ export class DevicePanel extends Modal {
     const stopEditing = watchMobileEditing(this.modalEl, "dialog");
     engine.on("device-status", refresh);
     engine.on("calendar-updated", updateSummary);
+    engine.on("calendar-status", updateSummary);
     engine.on("index-updated", updateIndex);
     engine.on("fulltext-progress", updateIndex);
     engine.on("search-cache", updateIndex);
@@ -107,6 +107,7 @@ export class DevicePanel extends Modal {
       open = false;
       engine.off("device-status", refresh);
       engine.off("calendar-updated", updateSummary);
+      engine.off("calendar-status", updateSummary);
       engine.off("index-updated", updateIndex);
       engine.off("fulltext-progress", updateIndex);
       engine.off("search-cache", updateIndex);
@@ -136,6 +137,9 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
   };
   plugin.mobileHome?.settings(el);
   el.createEl("h3", { text: "跨设备" });
+  new Setting(el).setName("日程来源与配对")
+    .setDesc(sync.team ? "日程单独授权，不更改看板同步范围。" : "检查本机读取、个人库快照与日程更新时间。")
+    .addButton(button => button.setButtonText("管理日程").onClick(() => new CalendarAccess(plugin).open()));
   if (macCalendar) {
     new Setting(el).setName("读取本机日程")
       .setDesc("只读访问 macOS 日历。不会自动把会议写到共享库。")

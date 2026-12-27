@@ -4,6 +4,7 @@ import type { BoardFilters, BoardSort } from "./board";
 import type { BoardStage, SearchFilter, SpaceId, VaultMode } from "./types";
 import { WorkScenes } from "./workScenes";
 import { ActionLocations } from "./actionSource";
+import type { AgendaScope } from "./calendarDay";
 import { DayPlan } from "./dayPlan";
 
 export interface BoardPosition {
@@ -43,7 +44,7 @@ export interface MobilePlace {
   archive: "capture" | "queue" | "history";
   space: SpaceId | "CodingDaily";
   activity: boolean;
-  agenda: "all" | "upcoming" | "pending" | "actions";
+  agenda: AgendaScope;
   date: string | null;
   sheet?: { key: string; tab: DetailTab; top: number; desk: boolean; note?: string };
 }

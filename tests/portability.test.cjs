@@ -9,7 +9,7 @@ class MarkdownView {}
 
 const component = buildSync({
   stdin: {
-    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
+    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "calendarChannel", "calendarDay", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "dayPlan", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
       "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
@@ -911,7 +911,7 @@ function pairedVault(Platform, disk) {
   app.vault.create = async (path, data) => { disk.set(path, data); };
   app.vault.modify = async (file, data) => { disk.set(file.path, data); };
   const open = () => new DeviceSync(app, new VaultProfile(app));
-  return { sync: open(), open, data: {
+  return { app, sync: open(), open, data: {
     stageOverrides: {}, pinnedCompanies: [], companyMemos: {}, followUps: {},
   } };
 }
@@ -982,6 +982,309 @@ test("concurrent moves keep both choices; a selected stage supersedes both versi
   await b.sync.refresh(b.data, true);
   assert.equal(b.sync.conflicts.length, 0);
   assert.equal(b.data.stageOverrides.sample, "dd");
+});
+
+function calendarPeer(platform, disk, confirm = true) {
+  const api = load(component, platform), { app, sync, data } = pairedVault(platform, disk);
+  const profile = new api.VaultProfile(app);
+  if (confirm) profile.selectOwner(profile.owner);
+  const reopen = () => new api.CalendarFeed(app, new api.VaultProfile(app));
+  return { api, app, sync, data, reopen, feed: reopen() };
+}
+
+function workFeed(at, summary = "投前讨论", key = "Orchid") {
+  const one = { id: "example:1", summary, startMs: at + 3600000, endMs: at + 5400000, allDay: false,
+    isWorkMeeting: true, isHoliday: false, matchedCompany: key ? { key } : null,
+    notes: "private description", location: "private room", meetingUrl: "https://zoom.us/j/789" };
+  return { fetchedAt: at, error: null, events: [one, { ...one, id: "personal:2", summary: "private errand", isWorkMeeting: false },
+    { ...one, id: "holiday:3", isHoliday: true }, { ...one, id: "daily:4", allDay: true }] };
+}
+
+test("an unconfirmed folder, missing consent or a board code cannot authorize the calendar", async () => {
+  const disk = new Map(), at = Date.now();
+  const noOwner = calendarPeer(mac, disk, false), sender = calendarPeer(mac, disk), receiver = calendarPeer(ios, disk);
+  await assert.rejects(() => sender.feed.enableChannel(workFeed(at)), /本机日程/);
+  await noOwner.feed.setLocalSource(true, workFeed(at));
+  await assert.rejects(() => noOwner.feed.enableChannel(workFeed(at)), /成员目录/);
+  assert.equal(disk.size, 0);
+  await sender.sync.pair(sender.data);
+  await assert.rejects(() => receiver.feed.channel.connect(sender.sync.code), /日程配对码/);
+  assert.equal(receiver.feed.available, false);
+  await sender.feed.setLocalSource(true, workFeed(at));
+  assert.equal(sender.feed.readsMac, true);
+  assert.equal(sender.feed.publishing, false);
+  assert.equal(sender.sync.stageOnly, true);
+  const before = [...disk];
+  await sender.feed.publish(workFeed(at));
+  assert.deepEqual([...disk], before);
+  const personal = vault("Personal", []);
+  new sender.api.VaultProfile(personal).authorizePrivate();
+  assert.equal(new sender.api.CalendarFeed(personal, new sender.api.VaultProfile(personal)).channel.supported, false);
+});
+
+test("private work meetings reach three independently authorized platforms without writing plaintext or changing the stage pairing", async () => {
+  const disk = new Map(), m = calendarPeer(mac, disk), at = Date.now() - 60000;
+  const users = [ios, { ...ios, isTablet: true }, win].map(platform => calendarPeer(platform, disk));
+  const engine = { getCompany: key => ({ key }) };
+  await m.sync.pair(m.data);
+  const board = [...disk], before = m.sync.code, feed = m.feed, first = workFeed(at);
+  await feed.setLocalSource(true, first);
+  await feed.enableChannel(first);
+  assert.equal(feed.publishing, true);
+  const code = feed.channel.code;
+  assert.ok(code.startsWith("cal1.") && before !== code);
+  const files = () => [...disk].filter(([p]) => p.includes("/cal1-"));
+  const path = files()[0][0], encrypted = disk.get(path);
+  assert.equal(feed.channel.owns(path), true);
+  assert.equal(feed.channel.receipts.length, 0);
+  for (const reader of users) {
+    assert.equal(reader.feed.available, false);
+    await reader.feed.channel.connect(code);
+    const got = await reader.reopen().read(engine, false);
+    assert.equal(got.error, null);
+    assert.deepEqual(got.events.map(e => e.summary), ["投前讨论"]);
+    assert.equal(got.events[0].matchedCompany.key, "Orchid");
+    assert.equal(got.events[0].location + got.events[0].notes + got.events[0].calendarName, "");
+    assert.equal(got.events[0].meetingUrl, first.events[0].meetingUrl);
+    assert.equal(reader.feed.readsMac || reader.feed.publishing, false);
+  }
+  assert.equal(files().length, 4);
+  for (const [p, text] of files()) {
+    assert.equal(m.api.shouldIgnorePath(p), true);
+    assert.equal(text.startsWith("cal1."), true);
+    assert.equal(/Orchid|投前讨论|private|zoom\.us/.test(text) || text.includes(code), false);
+  }
+  await feed.channel.readReceipts();
+  assert.deepEqual(feed.channel.receipts.filter(r => r.received).map(r => r.platform).sort(), ["Windows", "iPad", "iPhone"]);
+  const synced = files();
+  await feed.publish(first);
+  for (const r of users) await r.feed.read(engine, false);
+  assert.deepEqual(files(), synced);
+  const changed = workFeed(at + 1000, "尽调讨论");
+  await feed.publish(changed);
+  assert.equal(feed.channel.receipts.filter(r => r.received).length, 0);
+  const second = disk.get(path);
+  assert.equal(second.length, encrypted.length);
+  assert.equal(users[0].feed.channel.listens(path), true);
+  const got = await users[0].feed.read(engine, false);
+  assert.equal(got.events[0].summary, "尽调讨论");
+  await feed.channel.readReceipts();
+  assert.deepEqual(feed.channel.receipts.filter(r => r.received).map(r => r.platform), ["iPhone"]);
+  disk.set(path, encrypted);
+  assert.equal((await users[0].feed.read(engine, true)).events[0].summary, "尽调讨论");
+  assert.match(users[0].feed.describe(got.fetchedAt), /快照/);
+  assert.equal((await users[0].reopen().read(engine, true)).events.length, 0);
+  disk.set(path, second);
+  await users[1].feed.channel.disconnect();
+  assert.equal(users[1].feed.available, false);
+  assert.equal(users[1].feed.relink(engine), null);
+  await users[1].feed.channel.connect(code);
+  assert.equal(files().length, 4);
+  await feed.setLocalSource(false, changed);
+  assert.equal(feed.publishing || feed.readsMac, false);
+  for (const r of users) {
+    assert.equal((await r.feed.read(engine, true)).events.length, 0);
+    assert.equal(r.feed.available, false);
+    assert.equal(r.feed.relink(engine), null);
+    await assert.rejects(() => r.reopen().channel.connect(code));
+  }
+  assert.ok(m.sync.code === before && m.sync.stageOnly);
+  for (const [key, value] of board) assert.ok(disk.get(key) === value);
+});
+
+test("invalid or moved snapshots fail closed, receipts retry, and a failed stop stays blocked after reload", async () => {
+  const disk = new Map(), m = calendarPeer(mac, disk), reader = calendarPeer(win, disk), data = workFeed(Date.now() - 8000);
+  const engine = { getCompany: () => undefined };
+  await m.feed.setLocalSource(true, data);
+  await m.feed.enableChannel(data);
+  const code = m.feed.channel.code, [path, wire] = [...disk][0];
+  const other = calendarPeer(mac, new Map());
+  await other.feed.setLocalSource(true, data);
+  await other.feed.enableChannel(data);
+  const mismatch = code.split(".").slice(0, 2).join(".") + "." + other.feed.channel.code.split(".")[2];
+  await assert.rejects(() => reader.feed.channel.connect(mismatch));
+  disk.set(path, JSON.stringify(data));
+  await assert.rejects(() => reader.feed.channel.connect(code));
+  disk.set(path, wire.slice(0, -16));
+  await assert.rejects(() => reader.feed.channel.connect(code));
+  disk.set(path, "x".repeat(2000001));
+  await assert.rejects(() => reader.feed.channel.connect(code));
+  assert.equal(reader.feed.available, false);
+  disk.set(path, wire);
+  const write = reader.app.vault.create;
+  reader.app.vault.create = async () => { throw new Error("offline"); };
+  await reader.feed.channel.connect(code);
+  assert.match(reader.feed.channel.error, /回执/);
+  reader.app.vault.create = write;
+  await reader.feed.read(engine, true);
+  await m.feed.channel.readReceipts();
+  assert.equal(m.feed.channel.receipts[0].received, true);
+  const modify = m.app.vault.modify;
+  m.app.vault.modify = async () => { throw new Error("offline"); };
+  await assert.rejects(() => m.feed.channel.disconnect());
+  const retry = m.reopen();
+  assert.equal(retry.publishing, false);
+  assert.equal(retry.channel.code, "");
+  await retry.publish(workFeed(data.fetchedAt + 1, "撤回中"));
+  assert.ok(disk.get(path) === wire);
+  m.app.vault.modify = modify;
+  await retry.channel.disconnect();
+  assert.equal((await reader.feed.read(engine, true)).events.length, 0);
+  await retry.enableChannel(data);
+  assert.ok(retry.channel.code !== code);
+  await assert.rejects(() => reader.reopen().channel.connect(code));
+  await reader.feed.channel.connect(retry.channel.code);
+  reader.app.vault.getName = () => "Different";
+  assert.equal(reader.feed.available, false);
+  assert.equal((await reader.feed.read(engine, true)).events.length, 0);
+});
+
+test("calendar identity follows a moved occurrence but never merges recurring slots or falls back to a title", async () => {
+  const api = load(component, mac), { macEventIdentity: identity } = api;
+  const row = { event_id: 10, calendar_id: 4, occurrence: 820000000, uuid: "private-source-uid", has_recurrences: 0 };
+  const a = await identity(row), moved = await identity({ ...row, occurrence: row.occurrence + 7200 });
+  assert.equal(a.id, moved.id);
+  assert.notEqual(a.legacyId, moved.legacyId);
+  assert.notEqual(a.id, (await identity({ ...row, calendar_id: 9 })).id);
+  const recurring = { ...row, has_recurrences: 1 }, slot = await identity(recurring);
+  const next = await identity({ ...recurring, occurrence: row.occurrence + 604800 });
+  const exception = await identity({ ...row, event_id: 11, occurrence: row.occurrence + 3600,
+    uuid: "replacement", parent_uuid: row.uuid, orig_item_id: row.event_id, orig_date: row.occurrence });
+  assert.ok(slot.seriesId && slot.seriesId === next.seriesId && slot.id !== next.id);
+  assert.equal(exception.id, slot.id);
+  assert.deepEqual(await identity({ event_id: 10, occurrence: 111 }), { id: "10:111" });
+  const at = Date.now(), event = workFeed(at).events[0];
+  const raw = api.encodeCalendar({ error: null, fetchedAt: at, events: [{ ...event, ...exception }, { ...event, ...next }, { ...event, archived: true }] });
+  assert.doesNotMatch(raw, /private-source-uid|replacement|seriesId|legacyId|archived/);
+  assert.ok(JSON.parse(raw).events.every(e => e.id.length <= 96 && /^[\w.:-]+$/.test(e.id)));
+  const decoded = api.decodeCalendar(raw, { getCompany: () => undefined }, at);
+  assert.deepEqual(decoded.events.map(e => [e.id, e.seriesId, e.legacyId]), [exception, next].map(e => [e.id, e.seriesId, e.legacyId]));
+  assert.throws(() => api.encodeCalendar({ error: null, fetchedAt: at, events: [{ ...event, ...slot }, { ...event, ...exception }] }));
+});
+
+test("aliases are normalized, ambiguous hits never choose by vault order, and receivers can match untagged meetings", () => {
+  const api = load(component, ios), match = api.matchCompanyFromTitle;
+  const a = { key: "a", name: "Orchid Micro", aliases: ["ＯＲＣ", "AI", "同名集团"] };
+  const b = { key: "b", name: "Orchid Devices", aliases: ["同名集团"] };
+  assert.equal(match("ORC 交流", [b, a]), a);
+  assert.equal(match("ORCHID—Micro 会议", [b, a]), a);
+  for (const term of ["同名集团 访谈", "TORCH 交流", "AI 访谈"]) assert.equal(match(term, [a, b]), null);
+  const at = Date.now(), e = workFeed(at, "同名集团 访谈", null).events[0];
+  const raw = api.encodeCalendar({ fetchedAt: at, error: null, events: [e] });
+  const engine = { getCompany: key => key === a.key ? a : undefined, getAllCompanies: () => [a] };
+  assert.equal(api.decodeCalendar(raw, engine, at).events[0].matchedCompany.key, "a");
+  assert.ok(api.relinkMacEvents([e], engine, new Set([b.key])));
+  assert.equal(e.matchedCompany, a);
+});
+
+test("series assignments respect individual overrides, reset to original evidence and retain only explicitly linked history", () => {
+  const { app, api } = notebook({ team: false });
+  const a = { key: "a", name: "Alpha" }, b = { key: "b", name: "Beta" };
+  const engine = { getCompany: key => ({ a, b })[key], getNote: () => undefined, getAllNotes: () => [] };
+  const startMs = new Date(2021, 1, 19, 9).getTime();
+  const event = id => ({ id, seriesId: "group", dateStr: "2021-02-19", summary: "confidential invite", startMs,
+    endMs: startMs + 1800000, isPast: true, matchedCompany: a, isWorkMeeting: true, location: "private room", meetingUrl: "https://example.org/private" });
+  const one = event("one"), two = event("two"), three = { ...event("three"), seriesId: undefined };
+  const list = [one, two, three], archive = new api.MeetingArchive(app);
+  archive.apply(list, engine);
+  archive.assign(one, "b", "series", engine);
+  archive.apply(list, engine);
+  assert.deepEqual(list.map(e => e.matchedCompany.key), ["b", "b", "a"]);
+  archive.assign(two, "a", "once", engine);
+  archive.apply(list, engine);
+  assert.deepEqual(list.map(e => e.matchedCompany.key), ["b", "a", "a"]);
+  archive.assign(two, undefined, "once", engine);
+  archive.apply(list, engine);
+  assert.equal(two.matchedCompany.key, "b");
+  archive.assign(one, undefined, "series", engine);
+  archive.apply(list, engine);
+  assert.equal(two.matchedCompany.key, "a");
+  assert.throws(() => archive.assign(three, "b", "series", engine), /系列/);
+  archive.remember(three, "a");
+  const moved = { ...three, startMs: startMs + 3600000, endMs: startMs + 5400000 };
+  archive.apply([moved], engine);
+  const restored = new api.MeetingArchive(app);
+  const event3 = restored.resolve(three.id, [], engine);
+  assert.ok(event3.archived && event3.startMs === moved.startMs);
+  assert.equal(event3.meetingUrl + event3.notes + event3.location, "");
+  assert.doesNotMatch(JSON.stringify(event3), /confidential invite|private room|example.org/);
+  assert.equal(restored.forProject("a", [moved], engine).filter(e => e.id === three.id).length, 1);
+  assert.equal(restored.forProject("a", [], engine).find(e => e.id === three.id).archived, true);
+});
+
+test("notes bind before indexing; later project correction, duplicate claims, deletion and legacy paths stay safe", () => {
+  const { api, app, entries, add } = notebook({ team: false });
+  const path = "项目/纪要.md", prior = "项目/既有纪要.md";
+  const docs = new Map([[prior, { path: prior, companyKey: "a", title: "旧资料" }]]);
+  add(prior); add(path);
+  const engine = { getCompany: key => ({ key, name: key }), getNote: path => docs.get(path), getAllNotes: () => [...docs.values()] };
+  app.saveLocalStorage("cdh-deal-hub:meeting-links:v1", { "10:123": { day: "2021-04-01", path: prior } });
+  const archive = new api.MeetingArchive(app);
+  const event = { id: "one", legacyId: "10:123", startMs: 1617253200000, endMs: 1617256800000, dateStr: "2021-04-01", isPast: true, isWorkMeeting: true, matchedCompany: { key: "b" } };
+  const other = { ...event, id: "two", legacyId: undefined, isPast: false };
+  archive.apply([event, other], engine);
+  assert.equal(event.review.path, prior);
+  assert.equal(event.matchedCompany.key, "a");
+  assert.equal(archive.resolve("10:123", [event], engine), event);
+  assert.throws(() => archive.assign(event, "b", "once", engine), /解除/);
+  assert.throws(() => archive.attachCreated(other, "b", prior), /变化/);
+  archive.attachCreated(other, "b", path);
+  archive.apply([other], engine);
+  assert.equal(other.review.state, "linked");
+  assert.equal(archive.idForPath(path), "two");
+  assert.throws(() => archive.attachCreated(other, "b", prior), /变化/);
+  const renamed = "项目/复盘.md";
+  archive.movePath(path, renamed);
+  docs.set(renamed, { path: renamed, title: "复盘", companyKey: "b" });
+  archive.apply([other], engine);
+  assert.equal(other.review.path, renamed);
+  archive.movePath(renamed);
+  archive.apply([other], engine);
+  assert.equal(other.review, null);
+  assert.equal(archive.idForPath(renamed), undefined);
+  assert.ok(entries.has(path));
+  assert.equal(archive.idForPath(prior), "one");
+});
+
+test("a timed action occupies only its chosen date and never enters the shared action, calendar or another mode", () => {
+  const { api, app } = notebook({ team: false });
+  const plan = new api.DayPlan(app, "general"), day = "2026-12-29";
+  const at = time => new Date(`${day}T${time}:00`).getTime();
+  const a = { key: "p", action: { id: "t", project: "p", text: "next", due: day, completedAt: 0 } };
+  const b = { key: "p", action: { ...a.action, id: "date-only" } };
+  plan.setState("p", "t", "decision", "event1");
+  plan.setTime("p", "t", day, "09:45");
+  plan.setState("p", "t", "waiting");
+  assert.equal(plan.meeting("p", "t"), "event1");
+  assert.equal(plan.time("p", a.action), "09:45");
+  assert.equal(new api.DayPlan(app, "cdh").time("p", a.action), "");
+  assert.equal(plan.time("p", { ...a.action, due: "2026-12-30" }), "");
+  assert.throws(() => plan.setTime("p", "t", day, "24:10"));
+  const slots = [{ startMs: at("10:00"), endMs: at("11:00") }, { startMs: at("11:00"), endMs: at("11:30") },
+    { startMs: at("00:00") - 30 * 60000, endMs: at("00:00") }];
+  const q = api.daySchedule(day, slots, [a, b], plan, at("09:01"));
+  assert.deepEqual(q.lines.map(e => [e.start, e.conflict]), [[at("09:45"), true], [at("10:00"), true], [at("11:00"), false]]);
+  assert.deepEqual(q.free, [{ start: "09:15", end: "09:45" }, { start: "11:30", end: "18:00" }]);
+  assert.equal(q.untimed[0], b);
+  assert.equal(api.daySchedule(day, [{ allDay: true, startMs: at("00:00"), endMs: at("23:59") }], [], plan, at("08:00")).free.length, 0);
+  assert.equal(api.daySchedule(day, slots, [], plan, at("18:00")).free.length, 0);
+  assert.equal(a.action.time, undefined);
+  plan.reconcile(day, { p: [{ ...a.action, due: "" }] });
+  assert.equal(plan.time("p", a.action), "");
+  assert.equal(plan.state("p", "t"), "waiting");
+});
+
+test("pre-upgrade minute links stay navigable after the calendar window without inventing a clock time", () => {
+  const { api, app } = notebook({ team: false });
+  const path = "纪要/周会.md";
+  app.saveLocalStorage("cdh-deal-hub:meeting-links:v1", { "past:1": { day: "2020-02-29", path } });
+  const archive = new api.MeetingArchive(app);
+  const engine = { getCompany: key => ({ key }), getNote: () => ({ path, companyKey: "p", title: "周会纪要" }) };
+  const historic = archive.resolve(archive.idForPath(path), [], engine);
+  assert.deepEqual([historic.dateStr, historic.startTime, historic.endTime, historic.meetingUrl], ["2020-02-29", "", "", ""]);
+  assert.equal(archive.forProject("p", [], engine)[0].review.path, path);
+  archive.movePath(path);
+  assert.equal(archive.resolve("past:1", [], engine), undefined);
 });
 
 test("priorities keep their own order, expire at midnight and carry only by choice across a year boundary", () => {

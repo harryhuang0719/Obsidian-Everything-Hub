@@ -1,5 +1,6 @@
 import type { CalendarEventItem, CalendarFetchResult } from "./calendarService";
 import type { VaultIndexEngine } from "./indexEngine";
+import type { CompanyEntity } from "./types";
 
 const DAY = 86_400_000;
 const MAX_EVENTS = 160;
@@ -69,8 +70,91 @@ function plainTitle(value: string): string {
   return title.slice(0, MAX_TITLE).replace(/[\ud800-\udbff]$/, "").trimEnd() || "日程";
 }
 
+// The index replaces an entity when its metadata changes. Normalize each name
+// once per entity, not for every meeting on every calendar refresh.
+interface ProjectName { text: string; size: number }
+const projectNames = new WeakMap<CompanyEntity, ProjectName[]>();
+const HAN = /\p{Script=Han}/u;
+const WORD = /[\p{L}\p{N}\p{M}]/u;
+
+function normalized(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/[\s_.·•–—-]+/g, " ").trim();
+}
+
+function namesOf(company: CompanyEntity): ProjectName[] {
+  const cached = projectNames.get(company);
+  if (cached) return cached;
+  const names: ProjectName[] = [];
+  for (const raw of [company.name, ...company.aliases]) {
+    const text = normalized(raw);
+    const letters = text.replace(/[^\p{L}\p{N}]/gu, "");
+    const size = [...letters].length;
+    if (!/\p{L}/u.test(letters) || (size < 3 && !/^\p{Script=Han}{2}$/u.test(letters))) continue;
+    names.push({ text, size });
+  }
+  projectNames.set(company, names);
+  return names;
+}
+
+function insideWord(edge: string, neighbor: string, size: number): boolean {
+  // Short Chinese aliases need delimiters. Longer names can be adjacent to
+  // Chinese prose, but ABC must never match the middle of a Latin word.
+  return !!neighbor && WORD.test(neighbor) && (size === 2 || (!HAN.test(edge) && !HAN.test(neighbor)));
+}
+
+/** Title evidence is only an inference. Equal best matches never pick a project by index order. */
+export function matchCompanyFromTitle(summary: string, companies: readonly CompanyEntity[]): CompanyEntity | null {
+  if (!summary || !companies.length) return null;
+  const title = normalized(plainTitle(summary));
+  let best: CompanyEntity | null = null;
+  let score = 0;
+  for (const company of companies) {
+    for (const { text, size } of namesOf(company)) {
+      if (size < score) continue;
+      for (let i = title.indexOf(text); i >= 0; i = title.indexOf(text, i + 1)) {
+        if (insideWord(text[0], title[i - 1], size) ||
+            insideWord(text[text.length - 1], title[i + text.length], size)) continue;
+        if (size > score) {
+          best = company;
+          score = size;
+        } else if (best?.key !== company.key) best = null;
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 function validId(id: unknown): id is string {
   return typeof id === "string" && /^[\w:-][\w.:-]{0,95}$/.test(id) && !(id in Object.prototype);
+}
+
+// Keep v1's strict field list and ID alphabet. Mac IDs contain one 128-bit
+// digest, or the series and slot digests. Only a numeric v1 alias may follow.
+const MAC_ID = /^(m1:[\w-]{22}|r1:([\w-]{22}):[\w-]{22})(?:\.([1-9]\d{0,15}:-?\d{1,12}(?:\.\d{1,9})?))?$/;
+
+function claimId(seen: Set<string>, id: string, legacyId?: string): void {
+  check(!seen.has(id));
+  seen.add(id);
+  if (legacyId) {
+    check(!seen.has(legacyId));
+    seen.add(legacyId);
+  }
+}
+
+function wireId(event: CalendarEventItem, seen: Set<string>): string {
+  const { id, legacyId } = event;
+  check(validId(id));
+  const mac = MAC_ID.exec(id);
+  if (!mac) {
+    claimId(seen, id);
+    return id;
+  }
+  check(!mac[3]);
+  const packed = legacyId === undefined ? id : `${id}.${legacyId}`;
+  check(validId(packed) && MAC_ID.test(packed));
+  claimId(seen, id, legacyId);
+  return packed;
 }
 
 function validKey(key: unknown): key is string {
@@ -87,7 +171,7 @@ function day(date: Date): string {
   return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
 }
 
-function local(date: Date): string {
+export function calendarLocal(date: Date): string {
   return `${day(date)} ${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
 }
 
@@ -110,13 +194,13 @@ export function encodeCalendar(data: CalendarFetchResult): string {
   const seen = new Set<string>();
   for (const event of data.events) {
     if (events.length === MAX_EVENTS) break;
+    if (event.archived) continue;
     check(instant(event.startMs) && instant(event.endMs) && event.endMs >= event.startMs);
     check(typeof event.allDay === "boolean" && typeof event.isHoliday === "boolean");
     const start = event.allDay ? event.dateStr : event.startMs;
     if (event.allDay) midnight(event.dateStr);
     if (!inWindow(start, data.fetchedAt) || event.endMs - event.startMs > 31 * DAY) continue;
-    check(validId(event.id) && !seen.has(event.id) && typeof event.summary === "string");
-    seen.add(event.id);
+    check(typeof event.summary === "string");
     let end: string | number = event.endMs;
     if (event.allDay) {
       const until = midnight(event.endLocal.slice(0, 10));
@@ -127,7 +211,7 @@ export function encodeCalendar(data: CalendarFetchResult): string {
     const work = event.isWorkMeeting;
     check(work === undefined || typeof work === "boolean");
     const entry: Occurrence = {
-      id: event.id, summary: plainTitle(event.summary), start, end,
+      id: wireId(event, seen), summary: plainTitle(event.summary), start, end,
       isHoliday: event.isHoliday,
       isWorkMeeting: !event.isHoliday && !event.allDay && (work ?? Boolean(event.review)),
     };
@@ -143,7 +227,7 @@ export function encodeCalendar(data: CalendarFetchResult): string {
 }
 
 export function decodeCalendar(
-  raw: string, engine: Pick<VaultIndexEngine, "getCompany">, now = Date.now()
+  raw: string, engine: Pick<VaultIndexEngine, "getCompany"> & Partial<Pick<VaultIndexEngine, "getAllCompanies">>, now = Date.now()
 ): CalendarFetchResult {
   check(typeof raw === "string" && raw.length <= MAX_JSON && instant(now));
   let snapshot: { version: number; fetchedAt: number; events: Occurrence[] };
@@ -155,11 +239,14 @@ export function decodeCalendar(
   const today = day(new Date(now));
   const events: CalendarEventItem[] = [];
   const seen = new Set<string>();
+  let companies: readonly CompanyEntity[] | undefined;
   for (const row of rows) {
     check(row && Object.keys(row).every(key => FIELDS.includes(key)));
-    const { id, summary, start, end, isHoliday, isWorkMeeting, projectKey, meetingUrl } = row;
-    check(validId(id) && !seen.has(id) && typeof summary === "string" && summary.length > 0 && summary.length <= MAX_TITLE);
-    seen.add(id);
+    const { id: packed, summary, start, end, isHoliday, isWorkMeeting, projectKey, meetingUrl } = row;
+    check(validId(packed) && typeof summary === "string" && summary.length > 0 && summary.length <= MAX_TITLE);
+    const mac = MAC_ID.exec(packed);
+    const id = mac?.[1] ?? packed;
+    claimId(seen, id, mac?.[3]);
     const allDay = typeof start === "string";
     check(typeof isHoliday === "boolean" && typeof isWorkMeeting === "boolean" && !(isWorkMeeting && (isHoliday || allDay)));
     check(projectKey === undefined || (!isHoliday && validKey(projectKey)));
@@ -179,18 +266,25 @@ export function decodeCalendar(
     }
     if (!inWindow(start, now)) continue;
     const startMs = from.getTime(), endMs = until.getTime();
-    const startLocal = local(from), endLocal = local(until);
+    const startLocal = calendarLocal(from), endLocal = calendarLocal(until);
     const dateStr = startLocal.slice(0, 10);
     const isPast = endMs <= now;
+    const title = plainTitle(summary);
+    let matchedCompany = projectKey ? engine.getCompany(projectKey) ?? null : null;
+    if (!projectKey && !isHoliday && engine.getAllCompanies) {
+      matchedCompany = matchCompanyFromTitle(summary, companies ??= engine.getAllCompanies());
+    }
     const event: CalendarEventItem = {
-      id, summary: plainTitle(summary), startLocal, endLocal, dateStr,
+      id, summary: title, startLocal, endLocal, dateStr,
       startTime: startLocal.slice(11, 16), endTime: endLocal.slice(11, 16),
       startMs, endMs, allDay, isPast, isToday: dateStr === today, isHoliday, isWorkMeeting,
       calendarName: "", calendarColor: "", notes: "", location: "",
       meetingUrl: isPast ? "" : meetingUrl ?? "",
-      matchedCompany: projectKey ? engine.getCompany(projectKey) ?? null : null,
+      matchedCompany,
       review: isPast && isWorkMeeting ? { state: "pending", candidates: [] } : null,
     };
+    if (mac?.[2]) event.seriesId = `s1:${mac[2]}`;
+    if (mac?.[3]) event.legacyId = mac[3];
     events.push(event);
   }
   events.sort((a, b) => a.startMs - b.startMs);

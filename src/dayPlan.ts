@@ -6,7 +6,7 @@ export type ActionState = "doing" | "waiting" | "decision";
 export const actionStateLabels: Record<ActionState, string> = { doing: "推进中", waiting: "等回复", decision: "待决策" };
 export type FocusRef = { key: string; id?: string };
 
-interface Mark { state: ActionState; meeting?: string }
+interface Mark { state: ActionState; meeting?: string; due?: string; time?: string }
 type Marks = Record<string, Record<string, Mark>>;
 type Days = Record<string, readonly FocusRef[]>;
 interface Plan { days: Days; marks: Marks }
@@ -31,13 +31,21 @@ function reference({ key, id }: FocusRef): FocusRef {
   return Object.freeze(id === undefined ? { key } : { key, id });
 }
 
-function mark(state: ActionState, meeting?: string): Mark {
-  check(typeof state === "string" && Object.hasOwn(actionStateLabels, state) && (meeting === undefined || identifier(meeting)));
-  return { state, meeting };
+export function validPlanDay(day: string): boolean {
+  return typeof day === "string" && /^\d{4}-\d\d-\d\d$/.test(day) && nextDay(day, 0) === day;
 }
 
-function checkDay(day: string): void {
-  check(/^\d{4}-\d\d-\d\d$/.test(day) && nextDay(day, 0) === day);
+export function validActionTime(time: string): boolean {
+  return typeof time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+}
+
+function mark(state: ActionState, meeting?: string, due?: string, time?: string): Mark | undefined {
+  check(typeof state === "string" && Object.hasOwn(actionStateLabels, state) && (meeting === undefined || identifier(meeting)));
+  if (due !== undefined || time !== undefined) {
+    check(due && time && validPlanDay(due) && validActionTime(time));
+    return { state, meeting, due, time };
+  }
+  return state === "doing" && !meeting ? undefined : { state, meeting };
 }
 
 // Keys and ids are opaque, including names inherited by ordinary objects.
@@ -50,7 +58,7 @@ function readPlan(saved: Plan): Plan {
   const days: Days = dictionary(), marks: Marks = dictionary();
   check(saved.days && typeof saved.days === "object" && !Array.isArray(saved.days) && Object.keys(saved.days).length <= 2);
   for (const [day, refs] of Object.entries(saved.days)) {
-    checkDay(day);
+    check(validPlanDay(day));
     check(Array.isArray(refs) && refs.length <= FOCUS_LIMIT);
     const pins: FocusRef[] = [];
     for (const ref of refs) {
@@ -65,7 +73,8 @@ function readPlan(saved: Plan): Plan {
     marks[key] = dictionary();
     for (const [id, item] of Object.entries(group)) {
       check(identifier(id));
-      marks[key][id] = mark(item.state, item.meeting);
+      const value = mark(item.state, item.meeting, item.due, item.time);
+      if (value) marks[key][id] = value;
     }
   }
   return { days, marks };
@@ -105,7 +114,7 @@ export class DayPlan {
 
   // An older open view must not erase a plan already made after midnight.
   private latest(day: string): string {
-    checkDay(day);
+    check(validPlanDay(day));
     for (const date in this.plan.days) {
       if (date <= day) continue;
       if (date !== nextDay(day)) throw new Error("计划日期已过，请刷新后再试。");
@@ -143,10 +152,16 @@ export class DayPlan {
   state(key: string, id: string): ActionState { return this.plan.marks[key]?.[id]?.state ?? "doing"; }
   meeting(key: string, id: string): string | undefined { return this.plan.marks[key]?.[id]?.meeting; }
 
+  time(key: string, action: FollowUp): string {
+    const value = this.plan.marks[key]?.[action.id];
+    return action.due && value?.due === action.due ? value.time ?? "" : "";
+  }
+
   private update(key: string, id: string, value: Mark | undefined, days = this.plan.days): void {
     check(identifier(key) && identifier(id));
     const old = this.plan.marks[key]?.[id];
-    if (old?.state === value?.state && old?.meeting === value?.meeting) return this.commit(days);
+    if (old?.state === value?.state && old?.meeting === value?.meeting &&
+        old?.due === value?.due && old?.time === value?.time) return this.commit(days);
     const marks = dictionary(this.plan.marks), group = dictionary(marks[key]);
     if (value) group[id] = value;
     else delete group[id];
@@ -156,7 +171,14 @@ export class DayPlan {
   }
 
   setState(key: string, id: string, value: ActionState, meeting = this.meeting(key, id)): void {
-    this.update(key, id, value === "doing" && !meeting ? undefined : mark(value, meeting));
+    const old = this.plan.marks[key]?.[id];
+    this.update(key, id, mark(value, meeting, old?.due, old?.time));
+  }
+
+  setTime(key: string, id: string, due: string, time: string,
+    state = this.state(key, id), meeting = this.meeting(key, id)): void {
+    if (!time) check(time === "" && (!due || validPlanDay(due)));
+    this.update(key, id, time ? mark(state, meeting, due, time) : mark(state, meeting));
   }
 
   private filterDays(keep: (ref: FocusRef, day: string) => boolean): Days {
@@ -190,13 +212,17 @@ export class DayPlan {
         delete marks[key];
         continue;
       }
-      const present = new Set<string>();
-      for (const item of items[key]) present.add(item.id);
+      // A changed shared date invalidates only the local clock, even if the date is later restored.
+      const present = new Map<string, string>();
+      for (const item of items[key]) present.set(item.id, item.due);
       let kept: Record<string, Mark> | undefined;
       for (const id in group) {
-        if (present.has(id)) continue;
+        const due = present.get(id), old = group[id];
+        if (due !== undefined && (!old.time || old.due === due)) continue;
         kept ??= dictionary(group);
-        delete kept[id];
+        const remaining = due === undefined ? undefined : mark(old.state, old.meeting);
+        if (remaining) kept[id] = remaining;
+        else delete kept[id];
       }
       if (!kept) continue;
       marks ??= dictionary(this.plan.marks);

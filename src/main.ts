@@ -5,6 +5,7 @@ import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
+import { CalendarAccess } from "./calendarAccess";
 import { watchMobileEditing } from "./mobileEditing";
 import { MobileHome } from "./mobileHome";
 import { ProjectNoteModal } from "./ProjectNoteModal";
@@ -73,6 +74,8 @@ export default class CdhDealHubPlugin extends Plugin {
   private pendingProject?: string;
   private recentlyCreated = new WeakMap<TFile, { path: string; key: string }>();
   private incomingTimer: number | null = null;
+  private calendarDirty = false;
+  private replicasDirty = false;
   private calendarRequest = 0;
   private saveQueue: Promise<void> = Promise.resolve();
   private hubStatusLabel?: HTMLElement;
@@ -107,9 +110,12 @@ export default class CdhDealHubPlugin extends Plugin {
       // The first snapshot can arrive before indexing finishes. Resolve links
       // against the final entities in the same render batch, without disk I/O.
       if (this.feed.readsMac && this.calendarData.events.length) {
-        const rematched = relinkMacEvents(this.calendarData.events, this.engine, changed);
-        this.meetings.apply(this.calendarData.events, this.engine);
-        if (rematched && this.feed.publishing && this.getVaultMode() === "general") void this.feed.publish(this.calendarData);
+        const live = this.calendarData.events;
+        const previous = this.feed.publishing ? live.map(e => e.matchedCompany?.key) : undefined;
+        this.meetings.restoreSource(live, this.engine);
+        relinkMacEvents(live, this.engine, changed);
+        this.meetings.apply(live, this.engine);
+        if (previous?.some((key, i) => live[i].matchedCompany?.key !== key)) void this.publishCalendar();
       } else if (!macCalendar && this.calendarData.fetchedAt) {
         const linked = this.feed.relink(this.engine);
         if (linked) {
@@ -217,6 +223,7 @@ export default class CdhDealHubPlugin extends Plugin {
     });
 
     this.addCommand({ id: "hub-device-status", name: "设备与同步", callback: () => this.openDevicePanel() });
+    this.addCommand({ id: "hub-calendar-access", name: "日程来源与配对", icon: "calendar-days", callback: () => new CalendarAccess(this).open() });
     this.addSettingTab(new CdhDealHubSettingTab(this.app, this));
 
     // Boot after Obsidian layout & metadataCache are ready
@@ -244,6 +251,7 @@ export default class CdhDealHubPlugin extends Plugin {
         checkDay();
         this.scheduleChanges();
         if (!this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
+        if (this.calendarDirty || this.replicasDirty) this.scheduleIncoming(this.calendarDirty);
         if (Date.now() - this.lastRefresh > (mobile ? 5000 : 60_000)) void this.refreshSources();
         else if (this.devices.stageOnly) this.scheduleIncoming();
       };
@@ -261,7 +269,10 @@ export default class CdhDealHubPlugin extends Plugin {
         if (document.hidden && !this.feed.publishing) return;
         checkDay();
         if (mobile || Date.now() - this.lastRefresh >= 295_000) void this.refreshSources();
-        else void this.pullDevices(this.devices.stageOnly);
+        else {
+          void this.pullDevices(this.devices.stageOnly);
+          if (this.feed.available && !document.hidden) this.updateMeetingClock();
+        }
       }, 60_000));
 
       if (this.settings.openOnStartup) {
@@ -301,7 +312,7 @@ export default class CdhDealHubPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("delete", (file: TAbstractFile) => {
         this.mobileHome?.fileChanged(file, true);
-        if (this.isSyncFile(file.path)) return;
+        if (this.isSyncFile(file.path)) { this.syncFileChanged(file.path); return; }
         this.activity.movePath(file.path);
         this.work.movePath(file.path);
         this.meetings.movePath(file.path);
@@ -357,6 +368,25 @@ export default class CdhDealHubPlugin extends Plugin {
   public refreshMeetingLinks(immediate = false): void {
     this.meetings.apply(this.calendarData.events, this.engine);
     this.engine.trigger("calendar-updated", immediate);
+    if (immediate && this.feed.publishing) void this.publishCalendar();
+  }
+
+  private async publishCalendar(): Promise<void> {
+    if (!this.feed.publishing || this.closed) return;
+    await this.feed.publish(this.calendarData);
+    if (!this.closed) this.engine.trigger("calendar-status");
+  }
+
+  private updateMeetingClock(): void {
+    const now = Date.now();
+    let changed = false;
+    for (const event of this.calendarData.events) {
+      if (event.startMs > this.calendarClock && event.startMs <= now) changed = true;
+      if (event.isPast !== (event.endMs <= now)) { event.isPast = event.endMs <= now; changed = true; }
+    }
+    this.calendarClock = now;
+    if (changed) this.refreshMeetingLinks();
+    else this.engine.trigger("calendar-clock");
   }
 
   public updateHubLabel(): void {
@@ -387,13 +417,13 @@ export default class CdhDealHubPlugin extends Plugin {
     await Promise.all([this.pullDevices(manual || this.devices.stageOnly), this.refreshCalendar(manual)]);
   }
 
-  public async refreshCalendar(showNotice = false): Promise<void> {
+  public async refreshCalendar(showNotice = false, force = showNotice): Promise<void> {
     const request = ++this.calendarRequest;
-    const data = this.feed.readsMac ? await fetchMacCalendarEvents(this.engine, 7, 14) : await this.feed.read(this.engine, showNotice);
+    const data = this.feed.readsMac ? await fetchMacCalendarEvents(this.engine, 7, 14) : await this.feed.read(this.engine, force);
     if (request !== this.calendarRequest || this.closed) return;
     const now = Date.now();
     const previous = this.calendarData;
-    const same = !macCalendar && !showNotice && previous.error === data.error &&
+    const same = !macCalendar && !showNotice && !force && previous.error === data.error &&
       new Date(this.calendarClock).toDateString() === new Date(now).toDateString() &&
       previous.events.length === data.events.length && previous.events.every((event, i) => {
         const next = data.events[i];
@@ -412,11 +442,11 @@ export default class CdhDealHubPlugin extends Plugin {
     }
     this.calendarData = data;
     this.refreshMeetingLinks();
-    if (this.feed.publishing && this.getVaultMode() === "general") await this.feed.publish(data);
+    await this.publishCalendar();
     if (showNotice && !this.closed && request === this.calendarRequest) {
       const count = data.events.filter(e => !this.settings.hideHolidayCalendars || !e.isHoliday).length;
       const description = this.feed.describe(data.fetchedAt);
-      new Notice(!this.feed.available ? "已刷新本库的索引与行动" : data.error ||
+      new Notice(!this.feed.available ? this.feed.describe(0) : data.error ||
         (macCalendar ? description || `已读取 Mac 日历：${count} 条近期日程` : `${description} · ${count} 场工作会议`));
     }
   }
@@ -530,19 +560,23 @@ export default class CdhDealHubPlugin extends Plugin {
   }
 
   public async updateFollowUp(key: string, edit: FollowUpEdit, passage?: Passage,
-    flags?: { state?: ActionState; occurrence?: string }): Promise<void> {
+    flags?: { state?: ActionState; occurrence?: string; time?: string }): Promise<void> {
     const create = edit.kind === "save" && !edit.previous;
     const source = create ? edit.source : undefined;
     const newId = create ? uniqueId() : undefined;
     const unchanged = edit.kind === "save" && edit.previous && edit.text.trim() === edit.previous.text && edit.due === edit.previous.due;
     const work = this.work;
+    const saveLocal = (id: string, due: string, time: string) => {
+      work.plan.setTime(key, id, due, time, flags?.state ?? work.plan.state(key, id),
+        create ? flags?.occurrence : work.plan.meeting(key, id));
+    };
     await this.updateShared(current => {
       if (this.work !== work) throw new Error("工作台已切换，请重新选择行动。");
       const name = this.engine.getCompany(key)?.name ?? edit.previous?.project ?? key;
       const list = current.followUps[key] ?? [];
       if (unchanged && edit.previous) {
         if (!list.includes(edit.previous)) throw new Error("行动已在其他窗口修改，请重新打开后再试。");
-        if (flags?.state) work.plan.setState(key, edit.previous.id, flags.state);
+        saveLocal(edit.previous.id, edit.due, flags?.time ?? work.plan.time(key, edit.previous));
         return {}; // Changing only a local label must not publish a new shared revision.
       }
       const actions = editActions(list, name, edit, new Date(), newId);
@@ -556,9 +590,17 @@ export default class CdhDealHubPlugin extends Plugin {
     if (unchanged) return;
     // Never report an accepted action as failed if only its local context failed.
     try {
-      if (edit.kind === "save" && (flags?.state || flags?.occurrence)) {
+      if (edit.kind === "save") {
         const id = newId ?? edit.previous!.id;
-        work.plan.setState(key, id, flags.state ?? "doing", create ? flags.occurrence : undefined);
+        saveLocal(id, edit.due, edit.due ? flags?.time ?? "" : "");
+        if (create && flags?.occurrence) {
+          const event = this.meetings.resolve(flags.occurrence, this.calendarData.events, this.engine);
+          if (event) this.meetings.remember(event, key);
+        }
+      } else if (edit.kind === "later") {
+        const time = work.plan.time(key, edit.previous);
+        const current = this.settings.followUps[key]?.find(a => a.id === edit.previous.id);
+        if (time && current) work.plan.setTime(key, current.id, current.due, time);
       } else if (edit.kind === "remove") work.plan.remove(key, edit.previous.id);
       else if (edit.kind === "toggle") work.plan.reconcile(localDay(), this.settings.followUps);
     } catch (e) { new Notice(`行动已更新，但本机标记未保存：${(e as Error).message}`); }
@@ -622,22 +664,36 @@ export default class CdhDealHubPlugin extends Plugin {
     return path.startsWith(`${PERSONAL_DIR}/`) || TEAM_SYNC_PATH.test(path);
   }
 
-  private scheduleIncoming(): void {
+  private scheduleIncoming(calendar = false): void {
+    if (calendar) this.calendarDirty = true;
+    else this.replicasDirty = true;
     if (this.incomingTimer !== null || this.closed) return;
     this.incomingTimer = window.setTimeout(() => {
       this.incomingTimer = null;
       if (this.closed || document.hidden) return;
-      // Synced edits can have the same size and rounded mtime. A vault event
-      // is stronger evidence than the stat cache, so always read the packet.
-      void this.pullDevices(true);
-      if (!macCalendar && this.feed.available) void this.refreshCalendar();
+      const meetings = this.calendarDirty, replicas = this.replicasDirty;
+      this.calendarDirty = this.replicasDirty = false;
+      if (replicas) void this.pullDevices(true);
+      if (meetings && !macCalendar) void this.refreshCalendar(false, true);
+      if (meetings && this.feed.channel.sending) {
+        const status = () => { if (!this.closed) this.engine.trigger("calendar-status"); };
+        void this.feed.channel.readReceipts().then(status, status);
+      }
     }, this.devices.stageOnly ? 180 : 700);
+  }
+
+  private syncFileChanged(path: string): void {
+    const channel = this.feed.channel;
+    if (channel.owns(path)) return;
+    if (path === `${PERSONAL_DIR}/calendar.json` || channel.listens(path)) {
+      if (!macCalendar || channel.sending) this.scheduleIncoming(true);
+    } else if (!path.includes("/cal1-") && !this.devices.owns(path)) this.scheduleIncoming();
   }
 
   private queueUpsert(file: TFile): void {
     if (!this.engine.isMetadataReady && !this.rebuilding) return;
     if (this.isSyncFile(file.path)) {
-      if (!this.devices.owns(file.path)) this.scheduleIncoming();
+      this.syncFileChanged(file.path);
       return;
     }
     this.pendingFiles.add(file);
@@ -807,10 +863,27 @@ export default class CdhDealHubPlugin extends Plugin {
     const view = await this.activateHubView();
     view?.openCompanyDrawer(key);
   }
+  public async openMeetingNote(file: TFile): Promise<void> {
+    const view = await this.activateHubView();
+    const id = this.meetings.idForPath(file.path);
+    const event = id && this.feed.available && this.meetings.resolve(id, this.calendarData.events, this.engine);
+    if (!view || !event || event.review?.path !== file.path || this.app.vault.getFileByPath(file.path) !== file) {
+      new Notice("无法定位关联会议，请检查日程来源或重新核对纪要。");
+      return;
+    }
+    view.showBrief(event);
+  }
+
 
   private registerProjectActions(): void {
     const workspace = this.app.workspace;
     const activeNote = () => workspace.activeLeaf?.view.getViewType() === "markdown" ? workspace.getActiveFile() : null;
+    this.addCommand({ id: "hub-meeting-from-note", name: "从纪要返回会议", icon: "calendar-days", checkCallback: checking => {
+      const note = activeNote();
+      if (!note || !this.feed.available || !this.meetings.idForPath(note.path)) return false;
+      if (!checking) void this.openMeetingNote(note);
+      return true;
+    } });
     this.addCommand({ id: "hub-navigator", name: "Hub 导航与工作现场", icon: "compass", callback: () => {
       const view = workspace.activeLeaf?.view;
       if (view instanceof DealHubView) view.navigate();

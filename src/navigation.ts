@@ -102,6 +102,9 @@ function actionsFor(plugin: CdhDealHubPlugin, ctx: NavContext, doc: Document): C
       add(subject ? "预览来源笔记" : "预览笔记", "file-search", () => plugin.readNote(file, undefined, ctx.leave));
       add("双篇对照", "columns-2", () => plugin.readNote(file, true, ctx.leave));
     }
+    if (plugin.feed.available && plugin.meetings.idForPath(file.path)) {
+      add("从纪要返回会议", "calendar-days", () => void plugin.openMeetingNote(file), true, true);
+    }
     add("转为行动", "list-plus", () => new ActionComposer(plugin, { file, suggestion: subject && `跟进：${subject}` }).open(), true);
     add("复制内部链接", "link", () => copy(doc, app.fileManager.generateMarkdownLink(file, ""), "笔记链接已复制"));
     add("在新标签页打开", "square-arrow-out-up-right", () => void plugin.openOriginal(file.path), false, true);

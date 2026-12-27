@@ -1,4 +1,5 @@
 import { TFolder, type App, type TFile } from "obsidian";
+import type { CalendarEventItem } from "./calendarService";
 import { detectBucket, detectSpace, extractCompany, shouldIgnorePath } from "./normalizer";
 import { assertTemplateCurrent, fillTemplate, isNoteTemplate, readNoteTemplate, type NoteTemplate } from "./noteTemplates";
 import { portableName } from "./runtime";
@@ -13,7 +14,7 @@ export const NOTE_TYPES = {
   research: { label: "研究记录", type: "research-note", sections: ["研究问题", "依据与验证", "结论与下一步"] },
 } as const;
 export type ProjectNoteKind = keyof typeof NOTE_TYPES;
-export interface ProjectNoteSeed { kind?: ProjectNoteKind; date?: string; source?: string }
+export interface ProjectNoteSeed { kind?: ProjectNoteKind; date?: string; source?: string; meeting?: CalendarEventItem }
 export interface NoteRequest {
   kind: ProjectNoteKind;
   title: string;
@@ -21,6 +22,12 @@ export interface NoteRequest {
   folder: string;
   source?: string;
   template?: NoteTemplate;
+  // Only the reviewed additions cross into the renderer, never an invitation or action record.
+  minutes?: {
+    time?: string;
+    previous?: { path: string; file: TFile; mtime: number; link: string };
+    topics?: readonly string[];
+  };
 }
 export interface CreatedProjectNote { file: TFile; cursor: number }
 interface Destination { folder: string; existing: boolean }
@@ -107,6 +114,30 @@ function validateNote(request: NoteRequest) {
       request.date < "2018-01-01" || request.date > "2035-12-31") throw new Error("请选择有效的笔记日期（2018 至 2035 年）。");
 }
 
+/** Recheck the same project and physical permissions after asynchronous work,
+ * including the wait for vault.create before an occurrence can be linked. */
+export function assertNoteProject(app: App, original: VaultProfile, project: CompanyEntity,
+  live: CompanyEntity | undefined, request: NoteRequest): asserts live is CompanyEntity {
+  const profile = new VaultProfile(app);
+  if (!live || live.key !== project.key || live.name !== project.name || !original.current ||
+      original.owner !== profile.owner || original.ownerRoot !== profile.ownerRoot || original.team !== profile.team ||
+      original.preferredOwner !== profile.preferredOwner || original.directRoot !== profile.directRoot) {
+    throw new Error("项目、仓库或成员目录已变化。请重新打开档案。");
+  }
+  if (request.minutes?.topics && (!original.personal || !profile.personal || profile.team)) {
+    throw new Error("只有个人库可以写入未完成事项。请取消勾选后再试。");
+  }
+}
+
+function checkPrevious(app: App, previous: NonNullable<NoteRequest["minutes"]>["previous"], path: string): void {
+  if (!previous) return;
+  const { file } = previous;
+  if (file.path !== previous.path || app.vault.getFileByPath(previous.path) !== file || file.stat.mtime !== previous.mtime ||
+      isNoteTemplate(app, file.path) || app.fileManager.generateMarkdownLink(file, path) !== previous.link) {
+    throw new Error("上次纪要或链接已变化，请取消勾选或重新打开简报。");
+  }
+}
+
 /** The picker and creator share one Markdown renderer. */
 export function renderProjectNote(app: App, project: CompanyEntity, request: NoteRequest, path: string) {
   validateNote(request);
@@ -124,6 +155,19 @@ export function renderProjectNote(app: App, project: CompanyEntity, request: Not
     const source = app.vault.getFileByPath(request.source);
     if (!source || isNoteTemplate(app, request.source)) throw new Error("关联的笔记不可用，请重新选择。");
     lines.push(`相关笔记：${app.fileManager.generateMarkdownLink(source, path)}`, "");
+  }
+  if (request.kind === "meeting" && request.minutes) {
+    const { time, previous, topics } = request.minutes;
+    if (time) lines.push(`会议时间：${time}`, "");
+    if (previous) {
+      checkPrevious(app, previous, path);
+      lines.push(`上次纪要：${previous.link}`, "");
+    }
+    if (topics?.length) {
+      lines.push("未完成事项：");
+      for (const topic of topics) lines.push(`- ${topic}`);
+      lines.push("");
+    }
   }
   if (custom) {
     const body = custom.body.endsWith("\n") ? custom.body : `${custom.body}\n`;
@@ -149,21 +193,27 @@ export async function createProjectNote(app: App, original: VaultProfile, projec
   const vault = app.vault;
   validateNote(request);
   const validate = () => {
-    const profile = new VaultProfile(app);
     const live = current();
-    if (!live || live.key !== project.key || live.name !== project.name || !original.current ||
-        original.owner !== profile.owner || original.ownerRoot !== profile.ownerRoot || original.team !== profile.team ||
-        original.preferredOwner !== profile.preferredOwner || original.directRoot !== profile.directRoot) {
-      throw new Error("项目、仓库或成员目录已变化。请重新打开档案。");
-    }
+    assertNoteProject(app, original, project, live, request);
     if (request.source && (!vault.getFileByPath(request.source) || !live.notes.some(n => n.path === request.source && n.companyKey === live.key))) {
       throw new Error("关联的笔记已移动或不再属于这个项目，请重新选择。");
     }
+    const previous = request.minutes?.previous;
+    if (previous) {
+      // Historical minutes can be linked even when their archive is not a write destination.
+      const { path } = previous;
+      if (shouldIgnorePath(path) || /(?:^|\/)(?:CDH Team|Hub Mobile|00-System|1\. Inbox|Recording|DealHub-Intake)\//i.test(path) ||
+          (original.team ? !path.startsWith(`${original.ownerRoot}/`) : /^[1-9]0-/.test(path)) ||
+          !live.notes.some(note => note.path === path && note.companyKey === live.key &&
+            !note.isIndexOrUtility && note.stageNote !== "intake-pending")) {
+        throw new Error("上次纪要不在可用的项目目录，请取消勾选或重新打开简报。");
+      }
+    }
     if (request.template) {
-      assertTemplateCurrent(app, profile, request.template);
+      assertTemplateCurrent(app, original, request.template);
       if (`${request.folder}/`.startsWith(`${request.template.folder}/`)) throw new Error("请勿将项目笔记保存到模板目录。");
     }
-    const choice = projectDestinations(app, profile, live, request.source).find(d => d.folder === request.folder);
+    const choice = projectDestinations(app, original, live, request.source).find(d => d.folder === request.folder);
     if (!choice) throw new Error("保存位置不可用。请重新打开项目并确认目录。");
     return choice;
   };
@@ -192,6 +242,7 @@ export async function createProjectNote(app: App, original: VaultProfile, projec
       await vault.createFolder(parent);
       validate();
     }
+    checkPrevious(app, request.minutes?.previous, path);
   }
   const file = await vault.create(path, content);
   return { file, cursor };

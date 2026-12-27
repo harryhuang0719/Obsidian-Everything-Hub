@@ -7,6 +7,11 @@ import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
 import { watchMobileEditing } from "./mobileEditing";
 import { ProjectNoteModal } from "./ProjectNoteModal";
+import { AssignNoteModal } from "./AssignNoteModal";
+import { canAssignNote } from "./noteAssignment";
+import { RelationshipModal } from "./RelationshipModal";
+import { focusProjectEditor } from "./projectDesk";
+import { openFilePreview } from "./filePreview";
 import type { ProjectNoteSeed } from "./projectNotes";
 import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
@@ -632,6 +637,57 @@ export default class CdhDealHubPlugin extends Plugin {
     new ProjectNoteModal(this, project, seed).open();
   }
 
+  public async openProjectEditor(file: TFile, key: string, cursor: number): Promise<void> {
+    if (this.closed || !this.profile.current) throw new Error("工作台已关闭。");
+    const desk = this.workspaceFor(key)?.projectDesk;
+    if (desk) return desk.open(file, cursor);
+    const leaf = this.app.workspace.getLeaf("tab");
+    try {
+      await leaf.openFile(file, { active: true, state: { mode: "source" } });
+    } catch (error) {
+      if (leaf.getViewState().type === "empty") leaf.detach();
+      throw error;
+    }
+    focusProjectEditor(leaf, file, cursor);
+  }
+
+  private workspaceFor(key: string): DealHubView | undefined {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB)) {
+      if (leaf.view instanceof DealHubView && leaf.view.projectDesk?.key === key) return leaf.view;
+    }
+  }
+
+  public async openProjectWorkspace(key: string, path?: string): Promise<void> {
+    if (!this.engine.isMetadataReady || !this.engine.getCompany(key)) { new Notice("项目不可用，请稍后再试。"); return; }
+    const current = this.workspaceFor(key);
+    if (current) {
+      await this.app.workspace.revealLeaf(current.leaf);
+      const file = path && this.app.vault.getFileByPath(path);
+      if (file) current.projectDesk?.follow(file);
+      return;
+    }
+    const view = await this.activateHubView();
+    view?.enterWorkspace(key, path);
+  }
+
+  public assignNote(preset: { key: string } | { file: TFile }): void {
+    if (!this.engine.isMetadataReady) { new Notice("请等待索引更新后再试。"); return; }
+    new AssignNoteModal(this, preset).open();
+  }
+
+  public showRelationships(key: string): void {
+    const open = async (path: string) => {
+      const file = this.app.vault.getFileByPath(path);
+      if (!file) { new Notice("找不到原件，请检查本机同步状态。"); return; }
+      try { await this.app.workspace.getLeaf("tab").openFile(file); }
+      catch { new Notice("未能打开原件，请检查文件是否已下载。"); }
+    };
+    new RelationshipModal(this, key, {
+      project: next => void this.openProject(next), open: path => void open(path),
+      preview: path => openFilePreview(this, path, original => void open(original)),
+    }).open();
+  }
+
   // A newly created file can become active before Obsidian emits its metadata.
   // Keep no editor contents and never follow this hint across a rename.
   public rememberCreatedNote(file: TFile, key: string): void {
@@ -661,17 +717,44 @@ export default class CdhDealHubPlugin extends Plugin {
 
   private registerProjectActions(): void {
     const workspace = this.app.workspace;
-    const noteProject = () => {
-      if (workspace.activeLeaf?.view.getViewType() !== "markdown") return;
-      const file = workspace.getActiveFile();
-      const project = file && this.projectForNote(file);
-      return project?.key;
+    const activeNote = () => workspace.activeLeaf?.view.getViewType() === "markdown" ? workspace.getActiveFile() : null;
+    const currentProject = () => {
+      const view = workspace.activeLeaf?.view;
+      if (view instanceof DealHubView) return view.activeProjectKey;
+      const file = activeNote();
+      return file && this.projectForNote(file)?.key;
     };
+    this.addCommand({
+      id: "assign-note-project", name: "将当前笔记归入项目", icon: "folder-input",
+      checkCallback: checking => {
+        const file = activeNote();
+        if (!file || !canAssignNote(this, file)) return false;
+        if (!checking) this.assignNote({ file });
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "open-project-workspace", name: "打开项目工作区", icon: "columns-2",
+      checkCallback: checking => {
+        const key = currentProject();
+        if (!key || !this.engine.isMetadataReady) return false;
+        if (!checking) void this.openProjectWorkspace(key, activeNote()?.path);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "project-relationships", name: "查看项目关系图", icon: "network",
+      checkCallback: checking => {
+        const key = currentProject();
+        if (!key || !this.engine.isMetadataReady) return false;
+        if (!checking) this.showRelationships(key);
+        return true;
+      },
+    });
     this.addCommand({
       id: "new-project-note", name: "在当前项目新建笔记", icon: "file-plus-2",
       checkCallback: checking => {
-        const view = workspace.activeLeaf?.view;
-        const key = view instanceof DealHubView ? view.activeProjectKey : noteProject();
+        const key = currentProject();
         if (!key || !this.engine.isMetadataReady) return false;
         if (!checking) this.newProjectNote(key);
         return true;
@@ -680,7 +763,8 @@ export default class CdhDealHubPlugin extends Plugin {
     this.addCommand({
       id: "open-note-project", name: "打开所属项目档案", icon: "folder-open",
       checkCallback: checking => {
-        const key = noteProject();
+        const file = activeNote();
+        const key = file && this.projectForNote(file)?.key;
         if (!key) return false;
         if (!checking) void this.openProject(key);
         return true;
@@ -688,10 +772,14 @@ export default class CdhDealHubPlugin extends Plugin {
     });
     this.registerEvent(workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile)) return;
+      if (file.extension === "md" && canAssignNote(this, file)) menu.addItem(item => item.setIcon("folder-input").setTitle("归入项目…")
+        .onClick(() => this.assignNote({ file })));
       const project = this.projectForNote(file);
       if (!project) return;
       const path = file.path;
       menu.addItem(item => item.setIcon("folder-open").setTitle("打开所属项目档案").onClick(() => this.openProject(project.key)));
+      menu.addItem(item => item.setIcon("columns-2").setTitle(this.workspaceFor(project.key) ? "回到项目工作区" : "打开项目工作区")
+        .onClick(() => this.openProjectWorkspace(project.key, path)));
       menu.addItem(item => item.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => this.newProjectNote(project.key, { source: path })));
     }));
   }

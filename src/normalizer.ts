@@ -275,6 +275,13 @@ export function extractCompany(
   tags: string[],
   profile: VaultProfile
 ): { company: string; companyKey: string } {
+  // An explicit Hub assignment overrides even a folder-led workstream. Space,
+  // bucket and physical ownership still come from the original path.
+  if (typeof fm?.hub_project === "string" && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(fm.hub_project)) {
+    const company = profile.canonicalCompany(cleanCompanyDisplay(fm.hub_project));
+    const companyKey = makeCompanyKey(company);
+    if (companyKey) return { company, companyKey };
+  }
   if (profile.isDirect(path)) {
     return { company: profile.directProject, companyKey: makeCompanyKey(profile.directProject) };
   }

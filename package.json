@@ -1,6 +1,6 @@
 {
   "name": "cdh-deal-hub",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "private": true,
   "license": "MIT",
   "description": "A personal and team workspace for Obsidian with project boards, follow-ups, calendar snapshots and mobile capture.",
@@ -14,6 +14,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "esbuild": "^0.24.2",
+    "js-yaml": "^4.3.3",
     "obsidian": "latest",
     "typescript": "^5.7.2"
   },

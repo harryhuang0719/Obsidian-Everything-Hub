@@ -1,10 +1,20 @@
-import { Modal, TFile, loadPdfJs } from "obsidian";
+import { type App, Modal, TFile, loadPdfJs } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { mobile, PROJECT_IMAGES } from "./runtime";
 import { formatFileSize } from "./ui";
 
 const maxImagePixels = mobile ? 13_000_000 : 26_000_000;
 const maxCanvasPixels = mobile ? 2_000_000 : 4_000_000;
+
+const textLimit = mobile ? 512 * 1024 : 2 * 1024 * 1024;
+
+export async function readTextPreview(app: App, file: TFile): Promise<string> {
+  if (!file.stat.size) throw new Error("文件为空或还没有下载到本机。");
+  if (file.stat.size > textLimit) throw new Error(`笔记超过预览上限（${formatFileSize(textLimit)}），请打开原件。`);
+  const text = await app.vault.read(file);
+  if (text.length > textLimit) throw new Error("文件已变大，请打开原件。");
+  return text;
+}
 
 export function canPreview(path: string): boolean {
   const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
@@ -92,7 +102,7 @@ class FilePreview extends Modal {
       status.setText("文件为空或尚未下载，请检查本机同步状态。");
       return;
     }
-    const limit = 1024 * 1024 * (ext === "md" ? (mobile ? 0.5 : 2) : ext === "pdf" ? (mobile ? 16 : 40) : (mobile ? 8 : 16));
+    const limit = ext === "md" ? textLimit : 1024 * 1024 * (ext === "pdf" ? (mobile ? 16 : 40) : (mobile ? 8 : 16));
     if (size > limit) {
       status.setText(`文件超过本机预览上限（${formatFileSize(limit)}），请打开原件。`);
       return;
@@ -109,12 +119,8 @@ class FilePreview extends Modal {
 
   private async load(file: TFile, ext: string, limit: number, status: HTMLElement, body: HTMLElement): Promise<void> {
     if (ext === "md") {
-      const text = await this.app.vault.read(file);
+      const text = await readTextPreview(this.app, file);
       if (this.closed) return;
-      if (text.length > limit) {
-        status.setText("文件已变大，请打开原件。");
-        return;
-      }
       // Never invoke the Markdown renderer, HTML parser, embeds or plugin postprocessors on untrusted text.
       body.createEl("pre", { cls: "cdh-preview-markdown", text });
       status.setText("纯文本预览，不加载嵌入内容。");

@@ -1,5 +1,6 @@
 import { TFolder, type App, type TFile } from "obsidian";
 import { detectBucket, detectSpace, extractCompany, shouldIgnorePath } from "./normalizer";
+import { assertTemplateCurrent, fillTemplate, isNoteTemplate, readNoteTemplate, type NoteTemplate } from "./noteTemplates";
 import { portableName } from "./runtime";
 import type { BucketId, CompanyEntity } from "./types";
 import { localDay } from "./ui";
@@ -19,6 +20,7 @@ export interface NoteRequest {
   date: string;
   folder: string;
   source?: string;
+  template?: NoteTemplate;
 }
 export interface CreatedProjectNote { file: TFile; cursor: number }
 interface Destination { folder: string; existing: boolean }
@@ -32,12 +34,13 @@ const BUCKETS: Record<BucketId, [string, string]> = {
 };
 const ARCHIVE = /^(?:\d+[. _-]*)?(?:归档|已归档|历史交接|废弃|archives?|archived|templates?|模板)(?:$|[. _-])/i;
 
-function writableFolder(folder: string, profile: VaultProfile): boolean {
+function writableFolder(app: App, folder: string, profile: VaultProfile): boolean {
   const parts = folder.split("/");
   if (parts.some(p => !p || p.startsWith(".") || p !== p.trim() || /[\\\x00-\x1f]/.test(p) || ARCHIVE.test(p))) return false;
-  if (shouldIgnorePath(`${folder}/`) || parts.includes("Hub Mobile")) return false;
+  if (shouldIgnorePath(`${folder}/`) || parts.some(p => /^(?:Hub Mobile|00-System|CDH Team)$/i.test(p)) ||
+      isNoteTemplate(app, `${folder}/`)) return false;
   if (profile.team) return !!profile.ownerRoot && parts[0] === profile.ownerRoot && /^0[1-7]-/.test(parts[1] ?? "");
-  return !/^(?:CDH Team|1\. Inbox|Recording|06-团队工作首页|00-System)$/i.test(parts[0]) && !/^[1-9]0-/.test(parts[0]);
+  return !/^(?:1\. Inbox|Recording|06-团队工作首页)$/i.test(parts[0]) && !/^[1-9]0-/.test(parts[0]);
 }
 
 function belongsTo(project: CompanyEntity, path: string, profile: VaultProfile): boolean {
@@ -62,8 +65,12 @@ export function projectDestinations(app: App, profile: VaultProfile, project: Co
     if (archive >= 0) parts.length = archive;
     const folder = parts.join("/");
     if (source === note.path) preferred = folder;
-    if (choices.has(folder) || !writableFolder(folder, profile) || !belongsTo(project, `${folder}/note.md`, profile)) continue;
-    if (!(vault.getAbstractFileByPath(folder) instanceof TFolder) || !vault.getFileByPath(note.path)) continue;
+    if (choices.has(folder) || !writableFolder(app, folder, profile) || !belongsTo(project, `${folder}/note.md`, profile)) continue;
+    if (!(vault.getAbstractFileByPath(folder) instanceof TFolder)) continue;
+    const file = vault.getFileByPath(note.path);
+    // A reassigned note may still live in another project's directory.
+    // Changing Hub membership never makes that old folder a write target.
+    if (!file || app.metadataCache.getFileCache(file)?.frontmatter?.hub_project) continue;
     choices.set(folder, { folder, existing: true });
   }
   if (choices.size) {
@@ -79,7 +86,7 @@ export function projectDestinations(app: App, profile: VaultProfile, project: Co
     if (project.subsector) base += `/${portableName(project.subsector)}`;
   }
   const folder = `${base}/【${portableName(project.name)}】`;
-  if (!writableFolder(folder, profile) || !belongsTo(project, `${folder}/note.md`, profile)) return [];
+  if (!writableFolder(app, folder, profile) || !belongsTo(project, `${folder}/note.md`, profile)) return [];
   const entry = vault.getAbstractFileByPath(folder);
   return !entry || entry instanceof TFolder ? [{ folder, existing: !!entry }] : [];
 }
@@ -94,14 +101,53 @@ export function projectNoteName(project: CompanyEntity, request: NoteRequest): s
   return `${request.date} ${base}${/(索引|协作入口)$/.test(base) ? " · 笔记" : ""}`;
 }
 
+function validateNote(request: NoteRequest) {
+  if (!Object.hasOwn(NOTE_TYPES, request.kind) || !/^\d{4}-\d\d-\d\d$/.test(request.date) ||
+      localDay(new Date(`${request.date}T12:00:00`)) !== request.date ||
+      request.date < "2018-01-01" || request.date > "2035-12-31") throw new Error("请选择有效的笔记日期（2018 至 2035 年）。");
+}
+
+/** The picker and creator share one Markdown renderer. */
+export function renderProjectNote(app: App, project: CompanyEntity, request: NoteRequest, path: string) {
+  validateNote(request);
+  const item = NOTE_TYPES[request.kind];
+  const fields: Record<string, string> = { project: project.name, title: noteTitle(project, request), date: request.date, type: item.type };
+  if (project.primarySpace === "Deals" && project.sector && project.sector !== "Others") {
+    fields.sector = project.sector;
+    if (project.subsector) fields.subsector = project.subsector;
+  }
+  const custom = request.template && fillTemplate(app, request.template, fields.title, fields.project, fields.date);
+  const lines = ["---", ...Object.entries(fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`)];
+  if (custom) lines.push(...custom.fields);
+  lines.push("---", "");
+  if (request.source) {
+    const source = app.vault.getFileByPath(request.source);
+    if (!source || isNoteTemplate(app, request.source)) throw new Error("关联的笔记不可用，请重新选择。");
+    lines.push(`相关笔记：${app.fileManager.generateMarkdownLink(source, path)}`, "");
+  }
+  if (custom) {
+    const body = custom.body.endsWith("\n") ? custom.body : `${custom.body}\n`;
+    // Prefer a blank line following a heading. Never land in the YAML,
+    // overwrite existing text, or count the optional backlink as body.
+    const heading = /^#{1,6}[ \t]+.*\n(?=\n|$)/m.exec(body);
+    const end = heading ? heading.index + heading[0].length : body.length;
+    let cursor = lines.length;
+    for (let i = 0; i < end; i++) if (body[i] === "\n") cursor++;
+    return { content: `${lines.join("\n")}\n${body}`, cursor };
+  }
+  if (item.sections.length) lines.push(`## ${item.sections[0]}`, "");
+  const cursor = lines.length;
+  lines.push("");
+  for (const section of item.sections.slice(1)) lines.push("", `## ${section}`, "", "");
+  return { content: lines.join("\n") + "\n", cursor };
+}
+
 /** Atomic Markdown creation: metadata, template and optional backlink are all
  * present in the first version. No modify/append, including on name conflicts. */
 export async function createProjectNote(app: App, original: VaultProfile, project: CompanyEntity,
   request: NoteRequest, current: () => CompanyEntity | undefined): Promise<CreatedProjectNote> {
   const vault = app.vault;
-  const item = NOTE_TYPES[request.kind];
-  if (!item || !/^\d{4}-\d\d-\d\d$/.test(request.date) || localDay(new Date(`${request.date}T12:00:00`)) !== request.date ||
-      request.date < "2018-01-01" || request.date > "2035-12-31") throw new Error("请选择有效的笔记日期（2018 至 2035 年）。");
+  validateNote(request);
   const validate = () => {
     const profile = new VaultProfile(app);
     const live = current();
@@ -112,6 +158,10 @@ export async function createProjectNote(app: App, original: VaultProfile, projec
     }
     if (request.source && (!vault.getFileByPath(request.source) || !live.notes.some(n => n.path === request.source && n.companyKey === live.key))) {
       throw new Error("关联的笔记已移动或不再属于这个项目，请重新选择。");
+    }
+    if (request.template) {
+      assertTemplateCurrent(app, profile, request.template);
+      if (`${request.folder}/`.startsWith(`${request.template.folder}/`)) throw new Error("请勿将项目笔记保存到模板目录。");
     }
     const choice = projectDestinations(app, profile, live, request.source).find(d => d.folder === request.folder);
     if (!choice) throw new Error("保存位置不可用。请重新打开项目并确认目录。");
@@ -125,7 +175,13 @@ export async function createProjectNote(app: App, original: VaultProfile, projec
     path = `${request.folder}/${stem} (${n}).md`;
   }
   validate();
+  if (request.template) {
+    const { folder, path: source } = request.template;
+    request = { ...request, template: await readNoteTemplate(app, original, folder, source, request.template) };
+    validate();
+  }
   if (!belongsTo(project, path, original)) throw new Error("当前目录无法正确关联这个项目，请改选其他目录。");
+  const { content, cursor } = renderProjectNote(app, project, request, path);
   if (!choice.existing) {
     let parent = "";
     for (const part of choice.folder.split("/")) {
@@ -137,20 +193,6 @@ export async function createProjectNote(app: App, original: VaultProfile, projec
       validate();
     }
   }
-  const fields: Record<string, string> = { project: project.name, title: noteTitle(project, request), date: request.date, type: item.type };
-  if (project.primarySpace === "Deals" && project.sector && project.sector !== "Others") {
-    fields.sector = project.sector;
-    if (project.subsector) fields.subsector = project.subsector;
-  }
-  const lines = ["---", ...Object.entries(fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`), "---", ""];
-  if (request.source) {
-    const source = vault.getFileByPath(request.source)!;
-    lines.push(`相关笔记：${app.fileManager.generateMarkdownLink(source, path)}`, "");
-  }
-  if (item.sections.length) lines.push(`## ${item.sections[0]}`, "");
-  const cursor = lines.length;
-  lines.push("");
-  for (const section of item.sections.slice(1)) lines.push("", `## ${section}`, "", "");
-  const file = await vault.create(path, lines.join("\n") + "\n");
+  const file = await vault.create(path, content);
   return { file, cursor };
 }

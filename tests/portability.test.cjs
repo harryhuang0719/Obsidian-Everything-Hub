@@ -3,12 +3,15 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { compileFunction } = require("node:vm");
 const { buildSync } = require("esbuild");
+const { load: parseYaml } = require("js-yaml");
+const moment = require("moment");
+class MarkdownView {}
 
 const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "folderMover", "projectNotes"]
+      "filePreview", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "projectDesk"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -26,7 +29,7 @@ const ios = { isIosApp: true, isMobile: true, isMobileApp: true, isMacOS: true }
 const mac = { isDesktopApp: true, isMacOS: true };
 function load(code, Platform) {
   const mod = { exports: {} };
-  const host = { Platform, TFolder: Folder, TFile: FileEntry, Notice: class {} };
+  const host = { Platform, TFolder: Folder, TFile: FileEntry, Notice: class {}, MarkdownView, moment, parseYaml };
   for (const name of ["Plugin", "ItemView", "Events", "SuggestModal", "Modal", "PluginSettingTab"]) host[name] = class {};
   compileFunction(code, ["module", "exports", "require"])(mod, mod.exports, id => {
     if (id !== "obsidian") throw new Error(`Unexpected native import on startup: ${id}`);
@@ -45,24 +48,37 @@ function vault(name, roots) {
 function notebook({ team = true, roots = team ? ["20-Mei", "30-Lin"] : [], platform = ios } = {}) {
   const api = load(component, platform);
   const app = vault(team ? "Shared" : "Personal", team ? [...roots, "06-团队工作首页"] : roots);
-  const entries = new Map(app.vault.getRoot().children.map(d => [d.name, d]));
+  const entries = new Map(app.vault.getRoot().children.map(d => [d.name, Object.assign(d, { path: d.name })]));
   const saved = new Map();
   const folder = name => {
-    let path = "";
+    let parent = app.vault.getRoot(), path = "";
+    if (!name) return parent;
     for (const part of name.split("/")) {
       path = path ? `${path}/${part}` : part;
-      if (!entries.has(path)) entries.set(path, Object.assign(new Folder(part), { path }));
+      if (!entries.has(path)) {
+        const next = Object.assign(new Folder(part), { path });
+        parent.children.push(next);
+        entries.set(path, next);
+      }
+      parent = entries.get(path);
     }
-    return entries.get(path);
+    return parent;
   };
-  const add = path => {
-    folder(path.slice(0, path.lastIndexOf("/")));
-    const f = Object.assign(new FileEntry(path), { basename: path.split("/").pop().slice(0, -3), stat: { mtime: 42 } });
+  const add = (path, text = "") => {
+    const parent = folder(path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+    const name = path.split("/").pop();
+    const f = Object.assign(new FileEntry(path), { name, basename: name.slice(0, -3), extension: "md", stat: { mtime: 42, size: text.length } });
+    parent.children.push(f);
     entries.set(path, f);
+    if (text) saved.set(path, text);
     return f;
   };
   app.fileManager = { generateMarkdownLink: f => `[[${f.path.slice(0, -3)}]]` };
+  app.workspace = { getLeavesOfType: () => [] };
+  app.metadataCache = { resolvedLinks: {}, getFileCache: f => ({ frontmatter: f.meta }) };
   Object.assign(app.vault, {
+    read: async f => saved.get(f.path),
+    process: async (f, update) => saved.set(f.path, update(saved.get(f.path))),
     getAbstractFileByPath: path => entries.get(path),
     getFileByPath: path => entries.get(path) instanceof FileEntry ? entries.get(path) : null,
     adapter: { exists: async path => saved.has(path) },
@@ -84,14 +100,18 @@ function notebook({ team = true, roots = team ? ["20-Mei", "30-Lin"] : [], platf
   const create = (c, opt = {}, current = () => c) => api.createProjectNote(app, profile, c,
     { date: "2026-12-27", title: "业务跟进", kind: "note", folder: destinations(c)[0], ...opt }, current);
   const reindex = file => {
-    const lines = saved.get(file.path).split("\n---\n")[0].split("\n").slice(1);
-    const frontmatter = Object.fromEntries(lines.map(line => {
-      const colon = line.indexOf(": ");
-      return [line.slice(0, colon), JSON.parse(line.slice(colon + 2))];
-    }));
-    return api.parseNoteRecord(file, { frontmatter }, profile);
+    const head = /^\uFEFF?---\r?\n([\s\S]*?)^---\r?$/m.exec(saved.get(file.path) || "");
+    file.meta = head ? parseYaml(head[1]) : {};
+    return api.parseNoteRecord(file, { frontmatter: file.meta }, profile);
   };
-  return { app, entries, saved, project, create, destinations, reindex, profile };
+  const library = (...all) => {
+    const notes = new Map(all.flatMap(c => c.notes).map(n => [n.path, n]));
+    return { app, profile, engine: {
+      isMetadataReady: true, getAllCompanies: () => all, getNote: p => notes.get(p),
+      getCompany: k => all.find(c => c.key === k), getCompanyForFile: p => all.find(c => c.key === notes.get(p)?.companyKey),
+    }, work: { state: { edited: [] } } };
+  };
+  return { api, app, entries, saved, project, create, destinations, reindex, profile, add, library };
 }
 
 test("the note editor round-trips project identity, date, meeting template and a source link without copying private text", async () => {
@@ -175,6 +195,210 @@ test("only an approved member folder is proposed for a teammate's project; colli
   await assert.rejects(create(c), /no space/);
   assert.equal(saved.size, 3);
   assert.equal(saved.get(file.path), original);
+});
+
+test("assigning a standalone note preserves the BOM, CRLF, body, YAML comments and exact undo", async () => {
+  const { api, add, project, reindex, library, saved } = notebook({ team: false });
+  const target = project("南辰", ["Active Deals/南辰/初访.md"]);
+  for (const [i, before] of ["开头\n\n正文\n", "\uFEFF---\r\n# 保留\r\nother:\r\n  note: '1' # comment\r\n---\r\n[[资料]]\r\n"].entries()) {
+    const f = add(`临时/${i}.md`, before), note = reindex(f);
+    const p = library(target, { notes: [note] });
+    const plan = await api.previewAssignment(p, f, note, target);
+    assert.equal(saved.get(f.path), before);
+    assert.equal(plan.property, "project");
+    const undo = await plan.save(false, () => true);
+    assert.equal(reindex(f).companyKey, target.key);
+    const prefix = i ? '\uFEFF---\r\nproject: "南辰"\r\n' : '---\nproject: "南辰"\n---\n';
+    assert.equal(saved.get(f.path), prefix + (i ? before.slice(6) : before));
+    await undo();
+    assert.equal(saved.get(f.path), before);
+  }
+});
+
+test("reassignment preserves company and folder, refuses late edits, and never seeds a wrong save folder", async () => {
+  const { api, add, project, reindex, library, saved, destinations } = notebook({ team: false, platform: win });
+  const target = project("白帆", ["Active Deals/白帆/投研.md"]);
+  const text = "---\ncompany: 旧名\nhub_project: '蓝山'  # 旧记录\ntags: [保留]\n---\n正文";
+  const f = add("Active Deals/蓝山/原稿.md", text), note = reindex(f);
+  const plugin = library(target, { key: note.companyKey, name: note.company, notes: [note] });
+  const plan = await api.previewAssignment(plugin, f, note, target);
+  assert.equal(plan.property, "hub_project");
+  const undo = await plan.save(false, () => true);
+  const assigned = reindex(f);
+  assert.equal(assigned.companyKey, target.key);
+  assert.equal(saved.get(f.path), text.replace("'蓝山'", '"白帆"'));
+  assert.deepEqual(destinations({ ...target, notes: [assigned, ...target.notes] }), ["Active Deals/白帆"]);
+  const edited = saved.get(f.path) + "\n另一个设备的修改";
+  saved.set(f.path, edited);
+  await assert.rejects(undo());
+  assert.equal(saved.get(f.path), edited);
+  const arc = add("0. Eigen Partner/1. Strategy/复核.md", "正文");
+  const pinned = reindex(arc);
+  const move = await api.previewAssignment(library(target, { notes: [pinned] }), arc, pinned, target);
+  await move.save(false, () => true);
+  assert.equal(reindex(arc).companyKey, target.key);
+  assert.equal(reindex(arc).space, "Eigen");
+});
+
+test("assignment blocks stale editor buffers, corrupt YAML, team boundaries, declined confirmation and concurrent saves", async () => {
+  const { api, app, project, add, saved, reindex, library, profile } = notebook();
+  const target = project("天幕", ["20-Mei/01-在手项目/天幕/汇报.md"]);
+  const file = add("20-Mei/临时/会议.md", "未整理"), note = reindex(file);
+  const plugin = library(target, { notes: [note] });
+  for (const path of ["30-Lin/原稿.md", "20-Mei/Hub Mobile/文件.md", "20-Mei/模板/示例.md", "1. Inbox/DealHub-Intake/暂存.md"]) {
+    const other = add(path, "原文"), rec = reindex(other);
+    assert.equal(api.canAssignNote(library(target, { notes: [rec] }), other), false);
+  }
+  const preview = () => api.previewAssignment(plugin, file, note, target);
+  const md = Object.assign(new MarkdownView(), { file, getMode: () => "source", editor: { getValue: () => "正在写" } });
+  app.workspace.getLeavesOfType = () => [{ view: md }];
+  await assert.rejects(preview, /编辑器/);
+  app.workspace.getLeavesOfType = () => [];
+  saved.set(file.path, "---\nbroken: [oops\n---\n正文");
+  await assert.rejects(preview, /YAML/);
+  saved.set(file.path, "未整理");
+  const plan = await preview();
+  await assert.rejects(plan.save(false, () => true), /成员目录/);
+  await assert.rejects(plan.save(true, () => false));
+  saved.set(file.path, "同步中");
+  await assert.rejects(plan.save(true, () => true));
+  assert.equal(saved.get(file.path), "同步中");
+  saved.set(file.path, "未整理");
+  profile.selectOwner("Lin");
+  await assert.rejects(plan.save(true, () => true));
+  assert.equal(saved.get(file.path), "未整理");
+});
+
+test("personal templates expand only literal tokens and sanitize project routing without changing the template", async () => {
+  const { api, app, profile, add, saved, create, project, reindex } = notebook({ team: false, platform: mac });
+  const raw = `---
+title: <% tp.date.now("YYYYMMDD") %> 讨论记录
+date: <% tp.date.now("YYYY-MM-DD") %>
+company: 另一家公司
+owner: 其他人
+hub_project: 不相关
+status: SET-ME
+tags: [项目/错误, 重点]
+review: "{{title}}"
+---
+## {{project}} · {{date:YYYY/MM/DD}}
+
+<% tp.file.title %> | <% tp.date.now("YYYY/MM/DD HH:mm") %>
+`;
+  const file = add("Templates/沟通/访谈.md", raw);
+  add("CDH Team/00-System/模板/团队.md", "只读镜像");
+  const roots = api.templateFolders(app, profile);
+  assert.deepEqual(roots.paths, ["Templates"]);
+  assert.deepEqual(api.templateFiles(app, profile, "Templates").paths, [file.path]);
+  const template = await api.readNoteTemplate(app, profile, "Templates", file.path);
+  const target = project("青舟", ["Active Deals/青舟/记录.md"]);
+  const title = '尽调: 回访 #2 "关键"';
+  const doc = await create(target, { title, kind: "meeting", template });
+  const body = saved.get(doc.file.path);
+  assert.equal(reindex(doc.file).companyKey, target.key);
+  assert.equal(doc.file.meta.review, title);
+  assert.equal(doc.file.meta.status, "SET-ME");
+  assert.deepEqual(doc.file.meta.tags, ["重点"]);
+  assert.doesNotMatch(body, /<%|\{\{|其他人|不相关|另一家公司/);
+  assert.match(body, /## 青舟 · 2026\/12\/27/);
+  assert.match(body, /2026\/12\/27 \d\d:\d\d/);
+  assert.equal(body.split("\n")[doc.cursor], "");
+  assert.equal(saved.get(file.path), raw);
+  saved.set(file.path, "已由其他设备更新");
+  await assert.rejects(create(target, { template }), /模板已移动或更改/);
+  assert.equal(saved.size, 3);
+});
+
+test("a stale core template path falls back to the team's designated read-only library; reject code, oversized and out-of-scope files", async () => {
+  const { api, app, profile, add, saved, create, project } = notebook();
+  app.internalPlugins = { getPluginById: () => ({ instance: { options: { folder: "已删除" } } }) };
+  const folder = "00-System/模板";
+  const file = add(`${folder}/项目.md`, "## {{project}}\n\nSET-ME");
+  const target = project("天幕", ["20-Mei/01-在手项目/天幕/汇报.md"]);
+  assert.ok(api.templateFolders(app, profile).paths.includes(folder));
+  const template = await api.readNoteTemplate(app, profile, folder, file.path);
+  const { file: generated } = await create(target, { template });
+  assert.match(generated.path, /^20-Mei\//);
+  assert.match(saved.get(generated.path), /## 天幕/);
+  assert.equal(saved.get(file.path), "## {{project}}\n\nSET-ME");
+  for (const [i, text] of ["<%* doWork() %>", "{{unsupported}}", '```dataviewjs\nconsole.log(1)\n```', "---\nbad: [\n---", "x".repeat(65537)].entries()) {
+    const bad = add(`${folder}/${i}.md`, text);
+    await assert.rejects(api.readNoteTemplate(app, profile, folder, bad.path));
+  }
+  for (const place of ["30-Lin/模板", "20-Mei/Hub Mobile", "00-System/私密", "CDH Team/模板"]) {
+    const other = add(`${place}/来源.md`, "内容");
+    await assert.rejects(api.readNoteTemplate(app, profile, place, other.path));
+  }
+});
+
+test("relationship nodes retain real inbound/outbound evidence, separating sector peers from explicit supply claims", () => {
+  const { api, app, entries, profile, project, library } = notebook({ team: false });
+  const a = project("青舟", ["Active Deals/青舟/项目.md"]), b = project("北辰", ["Active Deals/北辰/项目.md"]);
+  const c = project("近岸", ["Active Deals/近岸/项目.md"]);
+  for (const p of [a, b, c]) p.notes[0].sector = p.sector = "Robotics";
+  const [src, dst] = [a.notes[0].path, b.notes[0].path];
+  const fm = entries.get(src).meta = { participants: ["林工", "林工", "SET-ME"], 联系人: "苏经理", suppliers: ["北辰"], 客户: "待定" };
+  app.metadataCache.resolvedLinks = { [src]: { [dst]: 2 }, [dst]: { [src]: 1 } };
+  app.vault.read = () => { throw new Error("must not read bodies"); };
+  const { engine } = library(a, b, c);
+  const collect = () => {
+    const build = api.buildRelationships(app, engine, profile, a);
+    let step = build.next();
+    while (!step.done) step = build.next();
+    return step.value;
+  };
+  const graph = collect();
+  assert.deepEqual(graph.people.map(n => n.name), ["林工", "苏经理"]);
+  assert.deepEqual(graph.chain.map(n => n.projectKey), [b.key]);
+  assert.equal(graph.chain[0].evidence[0].source.path, src);
+  assert.equal(graph.links[0].label, "双向链接");
+  assert.deepEqual(graph.links[0].evidence.map(e => [e.source.path, e.target.path]), [[src, dst], [dst, src]]);
+  const combined = api.overviewNodes(graph).filter(n => n.projectKey === b.key);
+  assert.equal(combined.length, 1);
+  assert.deepEqual(combined[0].evidence.map(e => e.reason), ["suppliers：北辰", "本项目链出", "链入本项目"]);
+  assert.equal(graph.chain[0].evidence.length, 1);
+  assert.ok(graph.peers.some(n => n.projectKey === c.key));
+  delete fm.suppliers;
+  assert.deepEqual(collect().chain, []);
+  fm.participants = Array.from({ length: 900 }, (_, i) => `参与人${i}`);
+  const limited = collect();
+  assert.ok(limited.limited && limited.people.length < fm.participants.length);
+});
+
+test("the project workspace reuses only its own unchanged editor and leaves pinned and repurposed tabs intact", async () => {
+  const { api, app, project, entries, library } = notebook({ team: false, platform: win });
+  const paths = ["A", "B", "C", "D"].map(k => `Active Deals/千树/${k}.md`);
+  const c = project("千树", paths), p = library(c);
+  const root = {}, hub = { getRoot: () => root, view: { containerEl: { clientWidth: 950 } } };
+  const leaves = [];
+  const w = app.workspace;
+  w.getLeavesOfType = () => leaves;
+  w.revealLeaf = async l => { w.activeLeaf = l; };
+  w.createLeafBySplit = () => {
+    const leaf = { parent: {}, getRoot: () => root, getViewState: () => ({ state: { file: leaf.view.file.path }, pinned: leaf.pinned }),
+      async openFile(file) {
+        this.view = Object.assign(new MarkdownView(), { app, file, getMode: () => "source", editor: { focus() {} } });
+        w.activeLeaf = this;
+      } };
+    leaves.push(leaf);
+    return leaf;
+  };
+  p.work.state.edited = [paths[1]];
+  const session = new api.ProjectDesk(p, hub, c.key, {});
+  assert.equal(session.path, paths[1]);
+  const [a, b, third, fourth] = paths.map(path => entries.get(path));
+  await session.open(b);
+  await session.open(a);
+  assert.deepEqual(leaves.map(l => l.view.file), [a]);
+  leaves[0].pinned = true;
+  await session.open(b);
+  assert.deepEqual(leaves.map(l => l.view.file), [a, b]);
+  await leaves[1].openFile(third);
+  await session.open(fourth);
+  assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth]);
+  session.dispose();
+  await assert.rejects(session.open(a));
+  assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth]);
 });
 
 test("same-day newly written project notes outrank earlier undated files without promoting backfilled minutes", () => {

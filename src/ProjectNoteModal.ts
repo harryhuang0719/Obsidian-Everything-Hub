@@ -1,8 +1,9 @@
-import { MarkdownView, Modal, Notice, setIcon } from "obsidian";
+import { Modal, Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { watchMobileEditing } from "./mobileEditing";
 import { mobile } from "./runtime";
-import { createProjectNote, NOTE_TYPES, projectDestinations, projectNoteName } from "./projectNotes";
+import { readNoteTemplate, templateFiles, templateFolders, type NoteTemplate } from "./noteTemplates";
+import { createProjectNote, NOTE_TYPES, projectDestinations, projectNoteName, renderProjectNote } from "./projectNotes";
 import type { CreatedProjectNote, NoteRequest, ProjectNoteKind, ProjectNoteSeed } from "./projectNotes";
 import type { CompanyEntity } from "./types";
 import { localDay } from "./ui";
@@ -11,6 +12,141 @@ import type { VaultProfile } from "./vaultProfile";
 // A device's inferred membership is not a write preference. Remember a
 // successful confirmation only for this loaded profile, never for other vaults.
 const confirmed = new WeakSet<VaultProfile>();
+
+function field(parent: HTMLElement, label: string) {
+  const row = parent.createEl("label", { cls: "cdh-field" });
+  row.createSpan({ text: label, cls: "cdh-field-label" });
+  return row;
+}
+
+function templatePicker(form: HTMLElement, plugin: CdhDealHubPlugin, live: () => boolean, update: () => void) {
+  const { app, profile } = plugin;
+  const bar = form.createDiv({ cls: "cdh-template-bar" });
+  const sections = bar.createSpan({ cls: "cdh-note-template" });
+  const toggle = bar.createEl("button", { cls: "cdh-link-btn cdh-use-template", text: "使用库内模板", attr: { "aria-expanded": "false" } });
+  const library = form.createDiv({ cls: "cdh-template-library" });
+  library.hidden = true;
+  const folder = field(library, "模板目录").createEl("select", { cls: "cdh-select cdh-template-folder" });
+  const manual = library.createDiv({ cls: "cdh-template-manual" });
+  const custom = manual.createEl("input", { cls: "cdh-text-input cdh-template-custom", type: "text",
+    placeholder: "本库相对路径，如 资料/模板", attr: { "aria-label": "模板目录相对路径", autocomplete: "off", enterkeyhint: "go" } });
+  const list = manual.createEl("button", { cls: "cdh-btn-secondary cdh-template-list", text: "列出模板" });
+  const fileRow = field(library, "模板文件");
+  const file = fileRow.createEl("select", { cls: "cdh-select cdh-template-file" });
+  const hint = library.createDiv({ cls: "cdh-template-hint" });
+  const source = library.createDiv({ cls: "cdh-template-path" });
+  const status = library.createDiv({ cls: "cdh-template-status", attr: { role: "status" } });
+  const preview = library.createEl("pre", { cls: "cdh-template-preview", attr: { tabindex: "0", "aria-label": "新笔记预览" } });
+  const properties = library.createEl("details", { cls: "cdh-template-properties" });
+  properties.hidden = true;
+  properties.createEl("summary", { text: "查看将写入的属性" });
+  const yaml = properties.createEl("pre", { cls: "cdh-template-preview", attr: { tabindex: "0", "aria-label": "新笔记属性" } });
+  let template: NoteTemplate | undefined;
+  let revision = 0;
+  let listedFolder = "";
+  const reset = () => {
+    revision++;
+    template = undefined;
+    preview.empty();
+    yaml.empty();
+    properties.hidden = true;
+    properties.open = false;
+    source.empty();
+    status.empty();
+    update();
+  };
+  const fail = (error: unknown) => {
+    status.setText(error instanceof Error ? error.message : "无法加载模板，请重新选择。");
+  };
+  const showFiles = () => {
+    reset();
+    file.empty();
+    fileRow.hidden = true;
+    listedFolder = folder.value || custom.value.trim().replace(/\/+$/, "");
+    try {
+      const { paths, limited } = templateFiles(app, profile, listedFolder);
+      hint.setText(limited ? "仅列出部分模板。可指定更深一级的目录。" : "");
+      if (!paths.length) { status.setText("此目录没有可用的 Markdown 模板，请改选其他目录。"); return; }
+      file.createEl("option", { text: "选择文件并预览…" }).value = "";
+      for (const path of paths) file.createEl("option", { value: path, text: path.slice(listedFolder.length + 1) });
+      fileRow.hidden = false;
+    } catch (error) { fail(error); }
+  };
+  const chooseFolder = () => {
+    manual.hidden = !!folder.value;
+    if (folder.value) showFiles();
+    else {
+      reset();
+      fileRow.hidden = true;
+      hint.setText("请填写本库中的目录路径，仅本次使用。");
+    }
+  };
+  toggle.addEventListener("click", () => {
+    library.hidden = !library.hidden;
+    toggle.setAttribute("aria-expanded", String(!library.hidden));
+    toggle.setText(library.hidden ? "使用库内模板" : "改用内置模板");
+    reset();
+    if (library.hidden) return;
+    folder.empty();
+    try {
+      const { paths, limited } = templateFolders(app, profile);
+      for (const path of paths) folder.createEl("option", { value: path, text: path });
+      folder.createEl("option", { text: "指定其他目录…" }).value = "";
+      chooseFolder();
+      if (!paths.length) hint.setText("未找到模板。请指定目录，或将 Markdown 模板放入 Templates 或「模板」文件夹。");
+      else if (limited) hint.setText("仅列出部分目录。找不到时请选择「指定其他目录」。");
+    } catch (error) { fail(error); }
+  });
+  folder.addEventListener("change", chooseFolder);
+  custom.addEventListener("input", () => { reset(); fileRow.hidden = true; });
+  list.addEventListener("click", showFiles);
+  custom.addEventListener("keydown", e => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    custom.blur();
+    showFiles();
+  });
+  file.addEventListener("change", async () => {
+    reset();
+    if (!file.value) return;
+    const pending = revision;
+    source.setText(`模板 · ${file.value}`);
+    status.setText("正在读取模板…");
+    try {
+      const next = await readNoteTemplate(app, profile, listedFolder, file.value);
+      if (pending !== revision || !live()) return;
+      template = next;
+      update();
+    } catch (error) {
+      if (pending === revision && live()) fail(error);
+    }
+  });
+  return {
+    library,
+    get selected() { return template; },
+    review(project: CompanyEntity, request: NoteRequest, path: string): boolean {
+      const type = NOTE_TYPES[request.kind];
+      sections.setText(library.hidden ? type.sections.join(" · ") || "内置空白笔记" : "库内模板");
+      if (library.hidden) return true;
+      if (!template) return false;
+      try {
+        const note = renderProjectNote(app, project, request, path);
+        const boundary = note.content.indexOf("\n---\n", 4);
+        preview.setText(note.content.slice(boundary + 5).trimStart() || "模板正文为空。");
+        yaml.setText(note.content.slice(4, boundary));
+        properties.hidden = false;
+        status.setText(profile.team ? "正文预览 · 请确认内容及属性可以与团队共享" : "正文预览");
+        return true;
+      } catch (error) {
+        preview.empty();
+        properties.hidden = true;
+        yaml.empty();
+        fail(error);
+        return false;
+      }
+    },
+  };
+}
 
 /** Pick a destination before creating a real file. Body editing belongs to Obsidian. */
 export class ProjectNoteModal extends Modal {
@@ -41,21 +177,16 @@ export class ProjectNoteModal extends Modal {
       form.createEl("button", { cls: "cdh-btn-secondary", text: "关闭" }).addEventListener("click", () => this.close());
       return;
     }
-    const field = (parent: HTMLElement, label: string) => {
-      const row = parent.createEl("label", { cls: "cdh-field" });
-      row.createSpan({ text: label, cls: "cdh-field-label" });
-      return row;
-    };
     const title = field(form, "标题").createEl("input", { cls: "cdh-text-input cdh-new-title", type: "text",
       attr: { maxlength: "180", enterkeyhint: "done", autocomplete: "off" } });
     const fields = form.createDiv({ cls: "cdh-note-fields" });
-    const kind = field(fields, "模板").createEl("select", { cls: "cdh-select cdh-note-kind" });
+    const kind = field(fields, "笔记类型").createEl("select", { cls: "cdh-select cdh-note-kind" });
     for (const [value, type] of Object.entries(NOTE_TYPES)) kind.createEl("option", { value, text: type.label });
     kind.value = seed.kind ?? "note";
     const date = field(fields, "日期").createEl("input", { cls: "cdh-text-input cdh-new-date", type: "date",
       attr: { min: "2018-01-01", max: "2035-12-31" } });
     date.value = seed.date ?? localDay();
-    const template = form.createDiv({ cls: "cdh-note-template" });
+    const picker = templatePicker(form, plugin, () => !this.dismissed && plugin.profile === profile, () => preview());
     let link: HTMLInputElement | undefined;
     if (seed.source) {
       const row = form.createEl("label", { cls: "cdh-note-check" });
@@ -92,22 +223,23 @@ export class ProjectNoteModal extends Modal {
     const cancel = footer.createEl("button", { cls: "cdh-btn-secondary cdh-note-cancel", text: "取消" });
     const create = footer.createEl("button", { cls: "cdh-btn-primary cdh-note-create", text: "创建并编辑" });
     const request = (): NoteRequest => ({ kind: kind.value as ProjectNoteKind, title: title.value, date: date.value,
-      source: link?.checked ? seed.source : undefined, folder: folders?.value ?? choices[0].folder });
+      source: link?.checked ? seed.source : undefined, folder: folders?.value ?? choices[0].folder, template: picker.selected });
     let saved: CreatedProjectNote | undefined;
     let busy = false;
     const preview = () => {
       if (busy || saved) return;
       const values = request(), type = NOTE_TYPES[values.kind];
       title.placeholder = `${project.name} · ${type.label}`;
-      template.setText(type.sections.length ? type.sections.join(" · ") : "");
+      feedback.empty();
       const isNew = !choices[folders?.selectedIndex ?? 0].existing;
       where.setText(`${isNew ? "新建目录" : "保存到"} · ${values.folder}/`);
       const name = `${projectNoteName(project, values)}.md`;
-      const exists = this.app.vault.getAbstractFileByPath(`${values.folder}/${name}`);
+      const path = `${values.folder}/${name}`;
+      const exists = this.app.vault.getAbstractFileByPath(path);
       filename.setText(values.date ? name + (exists ? "（重名，将加序号）" : "") : "请选择日期");
-      create.disabled = !!confirm && !confirm.checked;
+      create.disabled = !picker.review(project, values, path) || (!!confirm && !confirm.checked);
     };
-    form.addEventListener("input", preview);
+    form.addEventListener("input", e => { if (!picker.library.contains(e.target as Node)) preview(); });
     preview();
     cancel.addEventListener("click", () => this.close());
     title.addEventListener("keydown", e => {
@@ -118,7 +250,7 @@ export class ProjectNoteModal extends Modal {
     });
     const current = () => !this.dismissed && plugin.engine.isMetadataReady && plugin.profile === profile ?
       plugin.engine.getCompany(project.key) : undefined;
-    const inputs = form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select");
+    const inputs = form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input,select,.cdh-use-template,.cdh-template-list");
     const submit = async () => {
       if (busy || create.disabled) return;
       const values = request();
@@ -136,14 +268,8 @@ export class ProjectNoteModal extends Modal {
         const { file, cursor } = saved;
         if (this.dismissed) { new Notice(`笔记已创建：${file.path}`); return; }
         if (this.app.vault.getFileByPath(file.path) !== file) throw new Error("文件已移动或移除。");
-        const leaf = this.app.workspace.getLeaf("tab");
-        await leaf.openFile(file, { active: true, state: { mode: "source" } });
+        await plugin.openProjectEditor(file, project.key, cursor);
         this.close();
-        const view = leaf.view;
-        if (view instanceof MarkdownView && view.file === file && view.getMode() === "source" && this.app.workspace.activeLeaf === leaf) {
-          view.editor.setCursor({ line: cursor, ch: 0 });
-          view.editor.focus();
-        }
       } catch (error) {
         if (this.dismissed) return;
         busy = false;

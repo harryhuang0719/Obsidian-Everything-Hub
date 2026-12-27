@@ -3,6 +3,7 @@ import { VaultIndexEngine } from "./indexEngine";
 import type CdhDealHubPlugin from "./main";
 import { DOC_TYPE_LABELS, getStageMeta } from "./types";
 import { actionable, renderBatch } from "./ui";
+import { canAssignNote } from "./noteAssignment";
 
 export const VIEW_TYPE_RADAR = "cdh-deal-radar-view";
 
@@ -85,6 +86,11 @@ export class ContextRadarView extends ItemView {
     if (!comp) {
       const box = this.contentRoot.createDiv({ cls: "cdh-radar-empty" });
       box.createDiv({ text: general ? "当前笔记没有关联项目。" : "当前笔记没有关联公司。" });
+      const file = this.app.vault.getFileByPath(this.currentFilePath);
+      if (file && canAssignNote(this.plugin, file)) {
+        box.createEl("button", { text: "归入项目…", cls: "cdh-cc-btn" })
+          .addEventListener("click", () => this.plugin.assignNote({ file }));
+      }
       if (note && note.sector !== "Others") {
         box.createDiv({ text: `所属赛道：${note.sector}`, cls: "cdh-muted-text" });
         const secBtn = box.createEl("button", {
@@ -116,6 +122,10 @@ export class ContextRadarView extends ItemView {
     noteButton.createSpan({ text: "新建关联笔记" });
     const source = this.currentFilePath;
     noteButton.addEventListener("click", () => this.plugin.newProjectNote(comp.key, { source }));
+    actions.createEl("button", { text: "工作区", cls: "cdh-link-btn" })
+      .addEventListener("click", () => void this.plugin.openProjectWorkspace(comp.key, source));
+    actions.createEl("button", { text: "关系图", cls: "cdh-link-btn" })
+      .addEventListener("click", () => this.plugin.showRelationships(comp.key));
 
     const badges = cHead.createDiv({ cls: "cdh-drawer-badges" });
     badges.createSpan({ text: stMeta.label, cls: "cdh-stage-chip" });

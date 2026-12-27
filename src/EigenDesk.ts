@@ -3,9 +3,13 @@ import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { EIGEN_GROUPS, eigenTime, eigenTopics, type EigenGroup, type EigenTopic } from "./eigen";
 import { mobile } from "./runtime";
+import type { WorkScene } from "./workScenes";
 import { localDay, renderBatch } from "./ui";
+import { noteActions } from "./navigation";
 
 interface DeskOptions {
+  resume?: Extract<WorkScene, { kind: "eigen" }>;
+  scene(scene: WorkScene): void;
   filters: { direction: number; status: number; query: string; page: number };
   open(path: string, newTab: boolean): void;
   project(key: string): void;
@@ -80,7 +84,7 @@ function select(host: HTMLElement, label: string, values: readonly string[]): HT
   return el;
 }
 
-function sourceRow(host: HTMLElement, company: CompanyEntity, note: NoteRecord, options: DeskOptions): void {
+function sourceRow(plugin: CdhDealHubPlugin, host: HTMLElement, company: CompanyEntity, note: NoteRecord, options: DeskOptions): void {
   const row = host.createDiv({ cls: "cdh-eigen-source" });
   const open = row.createEl("button", { cls: "cdh-update-title", attr: { title: note.path } });
   open.createSpan({ text: note.title });
@@ -88,8 +92,22 @@ function sourceRow(host: HTMLElement, company: CompanyEntity, note: NoteRecord, 
   open.addEventListener("click", e => options.open(note.path, e.metaKey || e.ctrlKey));
   row.createEl("button", { cls: "cdh-link-btn", text: "转行动", attr: { "aria-label": `转行动：${note.title}` } })
     .addEventListener("click", () => options.followUp(company, note));
+  noteActions(plugin, row, note.path, note.title);
 }
 
+/** A topic can move to a different page when newer material arrives. Resolve
+ * its stable workstream ID instead of replaying an old result index. */
+export function locateEigenTopic(plugin: CdhDealHubPlugin, id: string) {
+  const topics = snapshot(plugin);
+  const target = topics.find(item => item.id === id);
+  if (!target) return;
+  let index = 0;
+  for (const item of topics) {
+    if (item === target) break;
+    if (item.group === target.group) index++;
+  }
+  return { direction: GROUPS.indexOf(target.group) + 1, status: 0, query: "", page: Math.floor(index / (mobile ? 5 : 10)) + 1 };
+}
 export function renderEigenDesk(host: HTMLElement, plugin: CdhDealHubPlugin, options: DeskOptions): void {
   const topics = snapshot(plugin);
   const desk = host.createDiv({ cls: "cdh-team-block cdh-eigen-desk" });
@@ -108,6 +126,7 @@ export function renderEigenDesk(host: HTMLElement, plugin: CdhDealHubPlugin, opt
     attr: { "aria-label": "搜索主题、标题或路径" } });
   const results = desk.createDiv({ cls: "cdh-eigen-results" });
   let states = readStates(plugin);
+  let resume = options.resume;
   const state = options.filters;
   group.selectedIndex = state.direction;
   status.selectedIndex = state.status;
@@ -153,20 +172,35 @@ export function renderEigenDesk(host: HTMLElement, plugin: CdhDealHubPlugin, opt
       .addEventListener("click", () => options.project(company.key));
     actions.createEl("button", { cls: "cdh-link-btn", text: "转行动", attr: { "aria-label": `转行动：${note.title}` } })
       .addEventListener("click", () => options.followUp(company, note));
+    noteActions(plugin, actions, note.path, note.title);
+    const restoring = resume?.topic === topic.id;
+    let sourcePage = restoring ? resume!.sourcePage : 1;
     let expanded: HTMLElement | undefined;
-    toggle.addEventListener("click", () => {
+    const showSources = () => {
       if (expanded) {
         expanded.remove();
         expanded = undefined;
       } else {
         const panel = row.createDiv({ cls: "cdh-eigen-source-list" });
         expanded = panel;
-        // Only the derived list is sorted, never company.notes.
+        const tools = panel.createDiv({ cls: "cdh-eigen-place-bar" });
+        tools.createSpan({ text: `${sources.length} 篇来源`, cls: "cdh-muted-text" });
+        tools.createEl("button", { cls: "cdh-link-btn cdh-eigen-place", text: "主题现场", attr: { "aria-haspopup": "dialog" } })
+          .addEventListener("click", () => options.scene({ kind: "eigen", key: company.key, topic: topic.id, label: name, sourcePage }));
         sources.sort((a, b) => eigenTime(b) - eigenTime(a));
-        renderBatch(panel, sources, mobile ? 4 : 8, source => sourceRow(panel, company, source, options));
+        const size = mobile ? 4 : 8;
+        sourcePage = Math.min(sourcePage, Math.ceil(sources.length / size));
+        renderBatch(panel, sources, size, source => sourceRow(plugin, panel, company, source, options),
+          page => { sourcePage = page; }, sourcePage);
       }
       toggle.setAttribute("aria-expanded", String(!!expanded));
-    });
+    };
+    toggle.addEventListener("click", showSources);
+    if (restoring) {
+      resume = undefined;
+      row.addClass("is-restored-topic");
+      showSources();
+    }
   }
 
   function draw(): void {

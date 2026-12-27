@@ -3,6 +3,7 @@ import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity, NoteRecord } from "./types";
 import type { ChangeStatus, ProjectChange } from "./workflow";
 import { localDay, renderBatch } from "./ui";
+import { noteActions } from "./navigation";
 
 type FeedItem = { company: CompanyEntity; item: ProjectChange };
 const labels: Record<ChangeStatus, string> = { unread: "未读", later: "稍后", read: "已读" };
@@ -108,6 +109,7 @@ export class ActivityFeed {
     action("转行动", "list-plus", () => this.startAction(company.key, item));
     if (status !== "later") action("稍后", "clock", () => this.mark(entry, "later"));
     if (status === "read" || status === "later") action("标为未读", "mail", () => this.mark(entry, "unread"));
+    if (!item.attachment) noteActions(this.plugin, actions, item.path, item.label);
     if (status && status !== "read") action("标为已读", "check", () => this.mark(entry, "read"));
   }
 

@@ -115,28 +115,69 @@ function linkControl(pre: HTMLElement, library: Library, file: TFile, sourcePath
   return el;
 }
 
+/** Map visible selections back to this exact paint. Inline aliases point at
+ * their link token; we don't retain the Markdown string or rebuild innerHTML. */
+const sourceRuns = new WeakMap<Node, { from: number; linkEnd?: number }>();
+const paints = new WeakMap<HTMLElement, { file: TFile; mtime: number; path: string }>();
+
+export function selectionArticle(root: HTMLElement): HTMLElement | undefined {
+  const selected = root.ownerDocument.getSelection();
+  if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return;
+  const first = selected.anchorNode;
+  const parent = first?.nodeType === Node.ELEMENT_NODE ? first as Element : first?.parentElement;
+  const article = parent?.closest<HTMLElement>(".cdh-preview-markdown,.cdh-desk-body");
+  if (article && root.contains(article) && article.contains(selected.focusNode) && paints.has(article)) return article;
+}
+
+export function selectedSource(root: HTMLElement) {
+  const article = selectionArticle(root);
+  if (!article) return;
+  const range = article.ownerDocument.getSelection()!.getRangeAt(0);
+  const paint = paints.get(article)!;
+  const walker = article.ownerDocument.createTreeWalker(article, NodeFilter.SHOW_TEXT);
+  let node: Node | null, from: number | undefined, to = 0;
+  while ((node = walker.nextNode())) {
+    if (!range.intersectsNode(node)) continue;
+    const start = range.startContainer === node ? range.startOffset : 0;
+    const stop = range.endContainer === node ? range.endOffset : (node as Text).length;
+    if (start === stop) continue;
+    const part = sourceRuns.get(node);
+    if (!part) return;
+    from ??= part.linkEnd === undefined ? part.from + start : part.from;
+    to = part.linkEnd ?? part.from + stop;
+  }
+  if (from === undefined || from >= to) return;
+  const text = range.toString().trim();
+  if (text) return { ...paint, from, to, text };
+}
 /** Append inert text and native keyboard-accessible link controls only.
  * Offsets remain relative to the original file even for a cropped desk sample. */
 export function paintPreview(library: Library, pre: HTMLElement, file: TFile, raw: string,
   follow: Follow, start = 0, end = raw.length, anchor?: number): HTMLElement | undefined {
   const { app } = library;
   const sourcePath = file.path, modified = file.stat.mtime;
+  paints.set(pre, { file, mtime: modified, path: sourcePath });
   const fragment = pre.ownerDocument.createDocumentFragment();
   const links = previewLinks(library, file, raw, start, end);
   let next = links.next();
   let marker: HTMLElement | undefined, cursor = start;
   const inSpan = (stop: number) => anchor !== undefined && !marker && anchor >= cursor && anchor < stop;
   const append = (parent: HTMLElement | DocumentFragment, stop: number) => {
+    const copy = (to: number) => {
+      if (to <= cursor) return;
+      const node = pre.ownerDocument.createTextNode(raw.slice(cursor, to));
+      sourceRuns.set(node, { from: cursor });
+      parent.append(node);
+      cursor = to;
+    };
     const textUntil = (to: number) => {
       if (anchor !== undefined && inSpan(to)) {
-        parent.append(raw.slice(cursor, anchor));
+        copy(anchor);
         marker = pre.ownerDocument.createElement("span");
         marker.className = "cdh-preview-anchor";
         parent.append(marker);
-        cursor = anchor;
       }
-      if (to > cursor) parent.append(raw.slice(cursor, to));
-      cursor = to;
+      copy(to);
     };
     while (!next.done && next.value.from < stop) {
       const link = next.value;
@@ -144,6 +185,7 @@ export function paintPreview(library: Library, pre: HTMLElement, file: TFile, ra
       if (link.from < cursor || link.to > stop) continue;
       textUntil(link.from);
       const el = linkControl(pre, library, file, sourcePath, modified, link, follow);
+      if (el.firstChild) sourceRuns.set(el.firstChild, { from: link.from, linkEnd: link.to });
       if (inSpan(link.to)) marker = el;
       parent.append(el);
       cursor = link.to;

@@ -4,6 +4,7 @@ import type CdhDealHubPlugin from "./main";
 import { DOC_TYPE_LABELS, getStageMeta } from "./types";
 import { actionable, renderBatch } from "./ui";
 import { canAssignNote } from "./noteAssignment";
+import { noteActions } from "./navigation";
 
 export const VIEW_TYPE_RADAR = "cdh-deal-radar-view";
 
@@ -221,6 +222,7 @@ export class ContextRadarView extends ItemView {
     top.createSpan({ text: n.date || "无日期", cls: "cdh-note-date" });
     top.createSpan({ text: n.member, cls: `cdh-member-pill is-m-${this.plugin.profile.tone(n.member)}` });
     top.createSpan({ text: DOC_TYPE_LABELS[n.docType], cls: "cdh-type-chip" });
+    noteActions(this.plugin, top, n.path, n.title);
     item.createDiv({ text: n.title, cls: "cdh-tn-title" });
   }
 

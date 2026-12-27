@@ -1,8 +1,14 @@
-import { Notice, setIcon } from "obsidian";
+import { Modal, Notice, setIcon, type TFile } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity } from "./types";
-import { localDay, renderBatch } from "./ui";
+import { localDay, navigateChoices, renderBatch } from "./ui";
 import { ActionSource, FollowUp, FollowUpEdit, compareActions, dueLabel, nextDay } from "./workflow";
+
+import { openActionSource, previewAction, type CapturedAction } from "./actionSource";
+import { linkedFile, selectedSource, selectionArticle } from "./previewLinks";
+import { watchMobileEditing } from "./mobileEditing";
+import { projectChoices } from "./QuickModal";
+import { mobile } from "./runtime";
 
 interface Draft {
   previous?: FollowUp;
@@ -15,6 +21,203 @@ interface Draft {
 interface Entry {
   key: string;
   action: FollowUp;
+}
+
+function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
+  commit: (edit: FollowUpEdit, editor: HTMLElement) => void, multiline = false): void {
+  const editor = host.createDiv({ cls: "cdh-action-editor" });
+  const attr = { "aria-label": "行动内容", maxlength: "300" };
+  const placeholder = "例如：确认样品交付时间";
+  const input = multiline ? editor.createEl("textarea", { cls: "cdh-intake-textarea cdh-action-text", placeholder,
+    attr: { ...attr, rows: "3" } }) : editor.createEl("input", { cls: "cdh-text-input cdh-action-text", type: "text", placeholder, attr });
+  input.value = draft.text;
+  if (draft.source) editor.createSpan({ cls: "cdh-action-origin", text: `来源：${draft.source.label}` });
+  const timing = editor.createDiv({ cls: "cdh-action-timing" });
+  const date = timing.createEl("input", { cls: "cdh-text-input cdh-action-date", type: "date", value: draft.due,
+    attr: { "aria-label": "跟进日期" } });
+  const today = localDay();
+  for (const [label, day] of [["今天", today], ["明天", nextDay(today)], ["一周后", nextDay(today, 7)], ["不排期", ""]]) {
+    timing.createEl("button", { cls: "cdh-link-btn", text: label }).addEventListener("click", () => {
+      date.value = draft.due = day;
+    });
+  }
+  const error = editor.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });
+  input.addEventListener("input", () => { draft.text = input.value; error.empty(); });
+  date.addEventListener("input", () => { draft.due = date.value; error.empty(); });
+  const buttons = editor.createDiv({ cls: "cdh-inline-edit-actions" });
+  const previous = draft.previous;
+  if (previous) {
+    const remove = buttons.createEl("button", { cls: "cdh-ghost-btn cdh-action-remove", text: "删除" });
+    let armed = false;
+    remove.addEventListener("blur", () => { armed = false; remove.setText("删除"); });
+    remove.addEventListener("click", () => {
+      if (armed) commit({ kind: "remove", previous }, editor);
+      else { armed = true; remove.setText("确认删除"); }
+    });
+  }
+  buttons.createEl("button", { cls: "cdh-ghost-btn", text: "取消" }).addEventListener("click", cancel);
+  const save = buttons.createEl("button", { cls: "cdh-cc-btn is-primary cdh-action-save", text: "保存行动" });
+  save.addEventListener("click", () => {
+    if (!input.value.trim()) { error.setText("请填写下一步行动。"); input.focus(); return; }
+    if (!date.validity.valid) { error.setText("请补全日期，或选择不排期。"); date.focus(); return; }
+    commit({ kind: "save", text: input.value, due: date.value, previous, source: draft.source }, editor);
+  });
+  editor.addEventListener("keydown", e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" || (e.key === "Enter" && ((!multiline && e.target === input) || e.ctrlKey || e.metaKey))) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") cancel();
+      else save.click();
+    }
+  });
+}
+
+interface ActionContext { key?: string; file?: TFile; clip?: CapturedAction; suggestion?: string }
+
+/** A separate draft above the reader or native editor. It never replaces the
+ * Hub's existing inline draft, and only an explicit save creates an action. */
+export class ActionComposer extends Modal {
+  private stopEditing?: () => void;
+  private saving = false;
+  private draft: Draft;
+  private owner: string | undefined;
+  private work: CdhDealHubPlugin["work"];
+
+  constructor(private plugin: CdhDealHubPlugin, private context: ActionContext) {
+    super(plugin.app);
+    this.work = plugin.work;
+    const { file, clip } = context;
+    const note = file && plugin.engine.getNote(file.path);
+    this.owner = note?.companyKey;
+    const source = clip?.source ?? (file ? { path: file.path, label: note?.title ?? file.basename, mtime: file.stat.mtime } : undefined);
+    this.draft = { source, text: (clip?.text ?? context.suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300), due: localDay() };
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("cdh-note-sheet", "cdh-compose-modal");
+    this.contentEl.addClass("cdh-intake-modal", "cdh-compose");
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    const key = this.context.key || this.owner;
+    if (key && this.plugin.engine.getCompany(key)) this.form(key);
+    else this.pick();
+  }
+
+  private pick(): void {
+    const host = this.contentEl;
+    host.empty();
+    this.setTitle("选择行动所属项目");
+    const input = host.createEl("input", { type: "search", cls: "cdh-text-input cdh-compose-query",
+      placeholder: "搜索项目名、别名或行业", attr: { "aria-label": "查找项目", maxlength: "160", autocapitalize: "off" } });
+    host.createDiv({ cls: "cdh-note-path", text: "只关联行动，不修改笔记归属。" });
+    const list = host.createDiv({ cls: "cdh-compose-results" });
+    const draw = () => {
+      list.empty();
+      const choices = projectChoices(this.plugin, null, input.value);
+      for (const { company } of choices) {
+        const row = list.createEl("button", { cls: "cdh-compose-project", text: company.name });
+        row.addEventListener("click", () => this.form(company.key));
+      }
+      if (!choices.length) list.createDiv({ cls: "cdh-note-path", text: "没有匹配的项目，请换个关键词。" });
+    };
+    input.addEventListener("input", e => { if (!(e as InputEvent).isComposing) draw(); });
+    input.addEventListener("compositionend", draw);
+    navigateChoices(input, list);
+    host.createEl("button", { cls: "cdh-ghost-btn cdh-compose-cancel", text: "取消" }).addEventListener("click", () => this.close());
+    draw();
+    if (!mobile) input.focus();
+  }
+
+  private form(key: string): void {
+    const { plugin, context, draft, contentEl: host } = this;
+    const project = plugin.engine.getCompany(key);
+    if (!project) { new Notice("项目已变化，请重新选择。"); return; }
+    host.empty();
+    this.setTitle(context.clip ? "选段转行动" : "添加行动");
+    const head = host.createDiv({ cls: "cdh-compose-head" });
+    head.createEl("strong", { text: project.name });
+    if (!this.owner && !context.key) head.createEl("button", { cls: "cdh-link-btn", text: "换项目" }).addEventListener("click", () => this.pick());
+    if (context.clip) {
+      const where = context.clip.passage ? "原段落可在本机定位" : "选段重复或过长，只关联来源文件";
+      const sync = plugin.devices.enabled && !plugin.devices.stageOnly ? "行动按当前库设置同步" : "行动仅本机保存";
+      host.createDiv({ cls: "cdh-compose-guidance", text: `${where} · ${sync}${context.clip.truncated ? " · 仅预填前 300 字" : ""}` });
+    }
+    renderActionEditor(host, draft, () => this.close(), (edit, editor) => {
+      if (edit.kind !== "save" || this.saving) return;
+      const file = context.file;
+      const error = editor.querySelector<HTMLElement>(".cdh-action-error")!;
+      if (this.work !== plugin.work || !plugin.engine.isMetadataReady || plugin.engine.getCompany(key)?.name !== project.name ||
+          (file && (file.path !== draft.source?.path || linkedFile(plugin, file, "") !== file ||
+          plugin.engine.getNote(file.path)?.companyKey !== this.owner))) {
+        error.setText("来源或项目已变化，请重新选择。未写入行动。");
+        return;
+      }
+      this.saving = true;
+      host.inert = true;
+      void plugin.updateFollowUp(key, edit, context.clip?.passage).then(() => {
+        if (host.isConnected) this.close();
+        plugin.engine.trigger("actions-updated", key, false, true);
+        new Notice(`已添加行动 · ${project.name}`);
+      }, e => {
+        this.saving = false;
+        host.inert = false;
+        const message = `行动未保存：${e instanceof Error ? e.message : String(e)}`;
+        if (error.isConnected) error.setText(message);
+        else new Notice(message);
+      });
+    }, true);
+    if (!mobile) {
+      const input = host.querySelector<HTMLTextAreaElement>(".cdh-action-text")!;
+      input.focus(); input.select();
+    }
+  }
+
+  onClose(): void { this.stopEditing?.(); this.contentEl.empty(); }
+}
+
+/** Selection can collapse on iOS between pointerdown and click. Keep only
+ * that button press, not a persistent clipboard or a previous selection. */
+export function selectionButton(plugin: CdhDealHubPlugin, root: HTMLElement, button: HTMLButtonElement,
+  otherwise: () => void): () => void {
+  const doc = root.ownerDocument;
+  let pressed: ReturnType<typeof selectedSource>;
+  const update = () => {
+    const selected = !!selectionArticle(root);
+    if (selected === button.classList.contains("has-selection")) return;
+    button.classList.toggle("has-selection", selected);
+    button.setAttribute("aria-label", selected ? "选段转行动" : button.title);
+  };
+  const down = () => { pressed = selectedSource(root); };
+  const reset = (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") pressed = undefined; };
+  const cancel = () => { pressed = undefined; };
+  const prevent = (event: MouseEvent) => { if (pressed) event.preventDefault(); };
+  const click = () => {
+    const range = pressed ?? selectedSource(root);
+    pressed = undefined;
+    if (!range) { otherwise(); return; }
+    button.disabled = true;
+    void previewAction(plugin, range).then(clip => {
+      if (!button.isConnected || !root.isConnected) return;
+      if (!clip) { new Notice("原文已变化或未索引，请重新选择段落。"); return; }
+      new ActionComposer(plugin, { file: clip.file, clip }).open();
+    }, () => new Notice("读取来源失败，请检查笔记是否已下载。")).finally(() => { button.disabled = false; });
+  };
+  doc.addEventListener("selectionchange", update);
+  button.addEventListener("pointerdown", down);
+  button.addEventListener("keydown", reset);
+  button.addEventListener("pointercancel", cancel);
+  button.addEventListener("mousedown", prevent);
+  button.addEventListener("click", click);
+  update();
+  return () => {
+    pressed = undefined;
+    doc.removeEventListener("selectionchange", update);
+    button.removeEventListener("pointerdown", down);
+    button.removeEventListener("keydown", reset);
+    button.removeEventListener("pointercancel", cancel);
+    button.removeEventListener("mousedown", prevent);
+    button.removeEventListener("click", click);
+  };
 }
 
 export class FollowUpView {
@@ -48,14 +251,12 @@ export class FollowUpView {
       new Notice("已保留这个项目的行动草稿，请先保存或取消。");
       return false;
     }
-    const existing = source && this.plugin.settings.followUps[key]?.find(a =>
-      !a.completedAt && a.source?.path === source.path && a.source.mtime === source.mtime);
+    // A file version can carry several independent commitments. Only the
+    // explicit edit path reuses an action ID.
     this.drafts.set(key, {
-      previous: existing, source, fromUpdate: !!source && !suggestion,
-      text: existing?.text ?? (suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300),
-      due: existing?.due ?? localDay(),
+      source, fromUpdate: !!source && !suggestion,
+      text: (suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300), due: localDay(),
     });
-    if (existing) new Notice("该版本已有待办，已打开原行动。");
     return true;
   }
 
@@ -109,11 +310,11 @@ export class FollowUpView {
       if (this.edit(key, action.id)) this.renderProject(host, company);
       host.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
     };
-    if (draft) this.renderEditor(host, key, draft, () => {
+    if (draft) renderActionEditor(host, draft, () => {
       this.drafts.delete(key);
       this.renderProject(host, company);
       host.querySelector<HTMLElement>(".cdh-action-add")?.focus();
-    });
+    }, (edit, editor) => void this.commit(key, edit, editor));
     if (active.length) {
       const list = host.createDiv({ cls: "cdh-action-list" });
       renderBatch(list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), true));
@@ -133,52 +334,6 @@ export class FollowUpView {
         renderBatch(list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), true));
       }
     }
-  }
-
-  private renderEditor(host: HTMLElement, key: string, draft: Draft, cancel: () => void): void {
-    const editor = host.createDiv({ cls: "cdh-action-editor" });
-    const input = editor.createEl("input", { cls: "cdh-text-input cdh-action-text", type: "text", value: draft.text,
-      placeholder: "例如：确认样品交付时间", attr: { "aria-label": "行动内容", maxlength: "300" } });
-    if (draft.source) editor.createSpan({ cls: "cdh-action-origin", text: `来源：${draft.source.label}` });
-    const timing = editor.createDiv({ cls: "cdh-action-timing" });
-    const date = timing.createEl("input", { cls: "cdh-text-input cdh-action-date", type: "date", value: draft.due,
-      attr: { "aria-label": "跟进日期" } });
-    const today = localDay();
-    for (const [label, day] of [["今天", today], ["明天", nextDay(today)], ["一周后", nextDay(today, 7)], ["不排期", ""]]) {
-      timing.createEl("button", { cls: "cdh-link-btn", text: label }).addEventListener("click", () => {
-        date.value = draft.due = day;
-      });
-    }
-    const error = editor.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });
-    input.addEventListener("input", () => { draft.text = input.value; error.empty(); });
-    date.addEventListener("input", () => { draft.due = date.value; error.empty(); });
-    const buttons = editor.createDiv({ cls: "cdh-inline-edit-actions" });
-    const previous = draft.previous;
-    if (previous) {
-      const remove = buttons.createEl("button", { cls: "cdh-ghost-btn cdh-action-remove", text: "删除" });
-      let armed = false;
-      remove.addEventListener("blur", () => { armed = false; remove.setText("删除"); });
-      remove.addEventListener("click", () => {
-        if (armed) void this.commit(key, { kind: "remove", previous }, editor);
-        else { armed = true; remove.setText("确认删除"); }
-      });
-    }
-    buttons.createEl("button", { cls: "cdh-ghost-btn", text: "取消" }).addEventListener("click", cancel);
-    const save = buttons.createEl("button", { cls: "cdh-cc-btn is-primary cdh-action-save", text: "保存行动" });
-    save.addEventListener("click", () => {
-      if (!input.value.trim()) { error.setText("请填写下一步行动。"); input.focus(); return; }
-      if (!date.validity.valid) { error.setText("请补全日期，或选择不排期。"); date.focus(); return; }
-      void this.commit(key, { kind: "save", text: input.value, due: date.value, previous, source: draft.source }, editor);
-    });
-    editor.addEventListener("keydown", e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape" || (e.key === "Enter" && (e.target === input || e.ctrlKey || e.metaKey))) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === "Escape") cancel();
-        else save.click();
-      }
-    });
   }
 
   private renderRow(host: HTMLElement, entry: Entry, open: () => void, inSheet = false): void {
@@ -201,8 +356,9 @@ export class FollowUpView {
       text: done ? `已完成 · ${localDay(new Date(action.completedAt))}` : dueLabel(action.due, today) });
     if (action.source) {
       const source = action.source;
-      const link = meta.createEl("button", { cls: "cdh-link-btn cdh-open-source", text: "来源", attr: { title: source.label } });
-      link.addEventListener("click", () => this.openSource(source.path));
+      const precise = !!this.plugin.work.locations.get(key, action)?.passage;
+      const link = meta.createEl("button", { cls: "cdh-link-btn cdh-open-source", text: precise ? "原段落" : "来源", attr: { title: source.label } });
+      link.addEventListener("click", () => void openActionSource(this.plugin, key, action, this.openSource));
     }
     if (!done) {
       const delay = row.createEl("button", { cls: "cdh-link-btn cdh-task-later", text: action.due && action.due >= today ? "延期 1 天" : "移到明天",

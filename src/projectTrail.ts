@@ -12,10 +12,14 @@ const timeline = ["笔记", "附件", "会议", "阶段", "待办", "已完成"]
 type Material = typeof materials[number];
 type Tab = "timeline" | "materials";
 interface Actions {
+  page: number;
+  facet?: string;
+  position(facet: string, page: number): void;
   open(path: string, newTab: boolean): void;
   preview(path: string): void;
   meeting(event: CalendarEventItem): void;
   followUp(id: string): void;
+  source(action: FollowUp): void;
 }
 
 type Entry = { at: number } & (
@@ -112,7 +116,7 @@ function entries(plugin: CdhDealHubPlugin, company: CompanyEntity, tab: Tab, ter
     }
     for (const action of plugin.settings.followUps[company.key] ?? []) {
       const at = action.completedAt ? timestamp(action.completedAt) : dayTime(action.due);
-      if (at) add({ kind: action.completedAt ? "已完成" : "待办", action, at });
+      if (at || (!action.completedAt && !action.due)) add({ kind: action.completedAt ? "已完成" : "待办", action, at });
     }
   }
   return result.sort((a, b) => b.at - a.at);
@@ -121,7 +125,7 @@ function entries(plugin: CdhDealHubPlugin, company: CompanyEntity, tab: Tab, ter
 function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: string): void {
   const row = host.createDiv({ cls: "cdh-trail-row", attr: { "data-kind": entry.kind } });
   const meta = row.createDiv({ cls: "cdh-trail-meta" });
-  const day = entry.at ? localDay(new Date(entry.at)) : "日期未知";
+  const day = entry.at ? localDay(new Date(entry.at)) : entry.kind === "待办" ? "未排期" : "日期未知";
   const date = meta.createSpan({ text: day, cls: "cdh-note-date" });
   const describe = (...labels: string[]) => meta.createSpan({ text: labels.filter(Boolean).join(" · ") });
   const title = (label: string) => row.createEl("button", { cls: "cdh-trail-title", text: label });
@@ -164,16 +168,18 @@ function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: s
       break;
     case "待办":
     case "已完成": {
-      const late = entry.kind === "待办" && day < today;
-      describe(entry.kind === "已完成" ? "行动已完成" : late ? "待办到期 · 已逾期" : "待办到期");
+      const late = entry.kind === "待办" && !!entry.at && day < today;
+      describe(entry.kind === "已完成" ? "行动已完成" : !entry.at ? "待办" : late ? "待办到期 · 已逾期" : "待办到期");
       if (late) date.addClass("is-overdue");
       title(entry.action.text).addEventListener("click", () => actions.followUp(entry.action.id));
+      if (entry.action.source) row.createEl("button", { cls: "cdh-link-btn cdh-trail-origin", text: "来源",
+        attr: { title: entry.action.source.label } }).addEventListener("click", () => actions.source(entry.action));
       break;
     }
   }
 }
 
-/** The drawer owns the shared text input. Keep the selected facet across query redraws on this host only. */
+/** The drawer owns the tab, query and position, including named scenes. */
 export function renderProjectTrail(host: HTMLElement, plugin: CdhDealHubPlugin, company: CompanyEntity,
   tab: Tab, query: string, actions: Actions): void {
   const term = query.trim().toLowerCase();
@@ -189,10 +195,12 @@ export function renderProjectTrail(host: HTMLElement, plugin: CdhDealHubPlugin, 
   const group = root.createDiv({ cls: "cdh-trail-filters", attr: { role: "group", "aria-label": tab === "timeline" ? "按记录类型筛选" : "按材料类别筛选" } });
   const status = root.createDiv({ cls: "cdh-trail-status cdh-muted-text", attr: { role: "status" } });
   const list = root.createDiv({ cls: "cdh-trail-list" });
-  const select = (label: string) => {
-    host.dataset.trailFilter = label;
+  const select = (label: string, page = 1) => {
     group.querySelectorAll("button").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.filter === label)));
     const shown = label === "全部" ? items : items.filter(item => facet(item) === label);
+    const size = phone ? 6 : mobile ? 10 : 16;
+    const current = Math.min(page, Math.max(1, Math.ceil(shown.length / size)));
+    actions.position(label, current);
     list.empty();
     if (!shown.length) {
       status.setText(term ? "没有匹配内容，请换个关键词或类别。" : label !== "全部" ? "本类暂无记录，可切换到全部。" :
@@ -201,13 +209,14 @@ export function renderProjectTrail(host: HTMLElement, plugin: CdhDealHubPlugin, 
     }
     status.setText(`${label} · ${shown.length} 条，按日期从新到旧`);
     const today = localDay();
-    renderBatch(list, shown, phone ? 6 : mobile ? 10 : 16, item => renderEntry(list, item, actions, today));
+    renderBatch(list, shown, size, item => renderEntry(list, item, actions, today),
+      next => actions.position(label, next), current);
   };
   for (const label of ["全部", ...labels]) {
     const count = label === "全部" ? items.length : counts.get(label) ?? 0;
     const button = group.createEl("button", { cls: "cdh-trail-filter", text: `${label} ${count}`, attr: { "data-filter": label } });
     button.addEventListener("click", () => select(label));
   }
-  const previous = labels.find(label => label === host.dataset.trailFilter);
-  select(previous ?? "全部");
+  const previous = labels.find(label => label === actions.facet);
+  select(previous ?? "全部", actions.page);
 }

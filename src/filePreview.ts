@@ -7,6 +7,9 @@ import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
 import { watchMobileEditing } from "./mobileEditing";
 import { comparisonChoices, currentFile, textLimit } from "./reading";
 import { iconButton, showContents, showFind } from "./readerTools";
+import { selectionButton } from "./FollowUpView";
+import { HubNavigator, rememberScene, watchScene } from "./navigation";
+import type { ReadingPlace, WorkScene } from "./workScenes";
 
 const maxImagePixels = mobile ? 13_000_000 : 26_000_000;
 const maxCanvasPixels = mobile ? 2_000_000 : 4_000_000;
@@ -68,6 +71,8 @@ interface PreviewOptions {
   subpath?: string;
   compare?: TFile | true;
   compareSubpath?: string;
+  resume?: Extract<WorkScene, { kind: "reader" }>;
+  closeParent?: () => void;
   locate?: (key: string | undefined, path: string) => void;
 }
 
@@ -122,6 +127,50 @@ class Reader {
       properties: !!body.querySelector(".cdh-reader-fields[open]") };
   }
 
+  place(): ReadingPlace | undefined {
+    const at = this.position();
+    if (!at || !this.body || !this.article || !this.comparable()) return;
+    const result: ReadingPlace = { ...at, path: this.path, mtime: this.modified };
+    if (at.top <= 0 || this.article.hasAttribute("data-outline-limited")) return result;
+    const heads = Array.from(this.article.querySelectorAll<HTMLElement>(".cdh-note-heading-line"));
+    const top = this.body.getBoundingClientRect().top;
+    let lo = 0, hi = heads.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (heads[mid].getBoundingClientRect().top <= top + 20) lo = mid + 1;
+      else hi = mid;
+    }
+    const anchor = heads[lo - 1];
+    const name = anchor?.textContent?.trim();
+    if (name && name.length <= 160 && !/[\x00-\x1f]/.test(name) &&
+        !heads.some(other => other !== anchor && other.textContent?.trim() === name)) {
+      result.section = name;
+      result.offset = top - anchor.getBoundingClientRect().top;
+    }
+    return result;
+  }
+
+  private resume(place: ReadingPlace): void {
+    const body = this.body!;
+    if (place.mtime === this.modified) {
+      body.scrollTop = place.height && place.width !== body.clientWidth ? place.top * body.scrollHeight / place.height : place.top;
+      return;
+    }
+    // Don't replay an old pixel offset into a revised document. A unique
+    // surviving section is stronger evidence; repeated labels are ambiguous.
+    if (place.section && this.article && !this.article.hasAttribute("data-outline-limited")) {
+      const matches = Array.from(this.article.querySelectorAll<HTMLElement>(".cdh-note-heading-line"))
+        .filter(head => head.textContent?.trim() === place.section);
+      if (matches.length === 1) {
+        const head = matches[0];
+        head.classList.add("is-section-target");
+        body.scrollTop += head.getBoundingClientRect().top - body.getBoundingClientRect().top + (place.offset ?? -10);
+        return;
+      }
+    }
+    body.scrollTop = 0;
+    if (place.top > 0) new Notice("笔记已有变化，未能唯一定位原章节，已回到篇首。");
+  }
   here(): PreviewPlace {
     return { path: this.path, label: this.file.basename, file: new WeakRef(this.file),
       ...(this.position() ?? { top: 0, width: 0, height: 0 }) };
@@ -134,6 +183,7 @@ class Reader {
     at = this.pending?.at ?? at;
     this.pending = undefined;
     if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - body.getBoundingClientRect().top - 10;
+    else if (at && "mtime" in at) this.resume(at as ReadingPlace);
     else if (at) body.scrollTop = at.height && at.width !== body.clientWidth ? at.top * body.scrollHeight / at.height : at.top;
   }
 
@@ -288,11 +338,14 @@ class FilePreview extends Modal {
   private picker?: HTMLElement;
   private stopEditing?: () => void;
   private commands?: HTMLElement;
+  private stopSelection?: () => void;
+  private readonly work: CdhDealHubPlugin["work"];
+  private stopScene?: () => void;
   private tool?: { kind: "find" | "outline"; close: (cancel: boolean) => void };
   active?: Reader;
 
   constructor(readonly plugin: CdhDealHubPlugin, private path: string, private openOriginal: (path: string, newTab: boolean) => void,
-    readonly options: PreviewOptions) { super(plugin.app); }
+    readonly options: PreviewOptions) { super(plugin.app); this.work = plugin.work; }
 
   get split(): boolean { return this.panes.length === 2; }
   get picking(): boolean { return !!this.picker; }
@@ -309,12 +362,42 @@ class FilePreview extends Modal {
     this.controls();
     root.ownerDocument.defaultView!.addEventListener("keydown", this.shortcut, true);
     this.deck = root.createDiv({ cls: "cdh-reader-grid" });
-    const reader = this.add(file, this.options.subpath);
-    const other = this.options.compare;
-    if (other === true) this.pick();
-    else if (other) this.beside(reader, other, this.options.compareSubpath);
+    this.stopScene = watchScene(this.plugin, this.modalEl, () => this.scene());
+    const { compare, resume } = this.options;
+    const reader = this.add(file, this.options.subpath, resume?.articles[0]);
+    if (compare === true) this.pick();
+    else if (compare) this.beside(reader, compare, this.options.compareSubpath, resume?.articles[1]);
+    if (resume) this.active = this.panes[resume.active] ?? reader;
   }
 
+  private scene(): WorkScene | undefined {
+    if (this.closed || this.work !== this.plugin.work || this.picking || !this.active || this.panes.some(pane => pane.loading)) return;
+    const articles: ReadingPlace[] = [];
+    for (const pane of this.panes) {
+      const place = pane.place();
+      if (!place) return;
+      articles.push(place);
+    }
+    return { kind: "reader", articles, active: this.panes.indexOf(this.active) };
+  }
+
+  private navigate(): void {
+    this.endTool();
+    const scene = this.scene();
+    if (!scene || !this.active) { new Notice("请等笔记加载完成，或确认原件仍在当前库。"); return; }
+    new HubNavigator(this.plugin, { file: this.active.file, scene, leave: () => {
+      this.close();
+      this.options.closeParent?.();
+    } }).open();
+  }
+
+  close(): void {
+    if (!this.closed && this.panes.length) {
+      this.endTool(true);
+      rememberScene(this.plugin, this.scene());
+    }
+    super.close();
+  }
   private controls(): void {
     const head = this.commands!;
     head.empty();
@@ -323,6 +406,13 @@ class FilePreview extends Modal {
     outline.createSpan({ text: "目录" });
     const find = iconButton(head, "cdh-ghost-btn cdh-open-find", "查找正文 · Ctrl / ⌘ + F", "search", () => this.openTool("find"));
     find.createSpan({ text: "查找" });
+    this.stopSelection?.();
+    const more = head.createEl("button", { cls: "cdh-ghost-btn cdh-reader-scenes", attr: {
+      title: "导航与工作现场 · 选中文字可转行动", "aria-label": "导航与工作现场", "aria-haspopup": "dialog" } });
+    setIcon(more.createSpan({ cls: "cdh-scene-symbol" }), "compass");
+    more.createSpan({ cls: "cdh-scene-word", text: "现场" });
+    more.createSpan({ cls: "cdh-selection-word", text: "转行动" });
+    this.stopSelection = selectionButton(this.plugin, this.contentEl, more, () => this.navigate());
     this.updateTools();
     if (!this.split) return;
     const swap = iconButton(head, "cdh-ghost-btn cdh-compare-swap", "交换两栏", "arrow-right-left", () => {
@@ -425,10 +515,10 @@ class FilePreview extends Modal {
     if (focus) this.active?.focus();
   }
 
-  private add(file: TFile, subpath?: string): Reader {
+  private add(file: TFile, subpath?: string, resume?: ReadingPlace): Reader {
     const reader = this.active = new Reader(this, this.deck, file);
     this.panes.push(reader);
-    reader.display(file, subpath);
+    reader.display(file, subpath, resume);
     return reader;
   }
 
@@ -442,7 +532,7 @@ class FilePreview extends Modal {
 
   onHistoryForward(): void { if (!this.picking && !this.tool) this.active?.travel(1); }
 
-  beside(base: Reader, file: TFile, subpath = ""): void {
+  beside(base: Reader, file: TFile, subpath = "", resume?: ReadingPlace): void {
     this.endTool();
     if (!base.comparable() || linkedFile(this.plugin, file, "") !== file) {
       new Notice("笔记已变化，请重新选择。");
@@ -461,7 +551,7 @@ class FilePreview extends Modal {
     const at = base.position();
     this.modalEl.addClass("is-comparing");
     this.setTitle("笔记对照");
-    this.add(file, subpath);
+    this.add(file, subpath, resume);
     this.controls();
     base.toolbar();
     base.restore(at);
@@ -716,6 +806,8 @@ class FilePreview extends Modal {
 
   onClose(): void {
     this.closed = true;
+    this.stopSelection?.();
+    this.stopScene?.();
     this.modalEl.ownerDocument.defaultView!.removeEventListener("keydown", this.shortcut, true);
     this.endTool();
     this.commands?.remove();

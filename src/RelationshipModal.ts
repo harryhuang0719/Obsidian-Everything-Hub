@@ -11,6 +11,8 @@ import { layoutNetwork, type NeighborGroup, type NetworkPoint, type NoteNetwork 
 import { NetworkCanvas, type Camera } from "./NetworkCanvas";
 import { VisitTrail, historyKeys, type Direction } from "./visitTrail";
 import { openFilePreview } from "./filePreview";
+import { HubNavigator, rememberScene, watchScene } from "./navigation";
+import type { WorkScene } from "./workScenes";
 
 interface Actions {
   open(path: string): void;
@@ -30,7 +32,7 @@ const stale = "项目或笔记已变化，请刷新索引后重新打开关系�
 const scopes = { project: "项目图", vault: "全库链接", list: "关系列表" };
 type Scope = keyof typeof scopes;
 
-interface GraphPlace {
+export interface GraphPlace {
   key: string;
   scope: Scope;
   label: string;
@@ -49,6 +51,8 @@ interface GraphPlace {
 
 export class RelationshipModal extends Modal {
   private stopEditing?: () => void;
+  private stopScene?: () => void;
+  private skipLast = false;
   private timer?: number;
   private dismissed = false;
   private map?: NetworkCanvas;
@@ -65,10 +69,10 @@ export class RelationshipModal extends Modal {
   private restoreMap?: (place: GraphPlace) => void;
   private profile: CdhDealHubPlugin["profile"];
 
-  constructor(private plugin: CdhDealHubPlugin, key: string, private actions: Actions, notePath?: string) {
+  constructor(private plugin: CdhDealHubPlugin, key: string, private actions: Actions, start?: string | GraphPlace) {
     super(plugin.app);
     this.profile = plugin.profile;
-    this.place = { key, scope: "project", path: notePath, label: scopes.project };
+    this.place = typeof start === "object" ? start : { key, scope: "project", path: start, label: scopes.project };
   }
 
   onOpen(): void {
@@ -76,6 +80,13 @@ export class RelationshipModal extends Modal {
     this.setTitle("项目关系图");
     this.modalEl.addClass("cdh-relation-modal");
     this.contentEl.addClass("cdh-intake-modal", "cdh-relations");
+    this.stopScene = watchScene(this.plugin, this.modalEl, () => this.scene());
+    const tools = this.titleEl.parentElement!.createDiv({ cls: "cdh-intake-modal cdh-graph-tools" });
+    const navigation = tools.createEl("button", { cls: "cdh-ghost-btn cdh-graph-scenes", attr: {
+      "aria-label": "导航与工作现场", title: "保存或切换图谱现场", "aria-haspopup": "dialog" } });
+    setIcon(navigation, "compass");
+    navigation.createSpan({ text: "现场" });
+    navigation.addEventListener("click", () => this.navigate());
     this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
     this.peek = new NotePeek(this.plugin, this.modalEl, () => {
       const path = this.snapshot().path;
@@ -113,6 +124,34 @@ export class RelationshipModal extends Modal {
 
   onHistoryForward(): void { this.travel(1); }
 
+  private scene(): WorkScene | undefined {
+    if (!this.capture || this.dismissed || this.plugin.profile !== this.profile) return;
+    const place = this.snapshot();
+    if (!this.plugin.engine.getCompany(place.key)) return;
+    if (place.path && !this.plugin.engine.getNote(place.path)) return;
+    return { kind: "graph", place };
+  }
+
+  private navigate(relation?: RelationNode): void {
+    this.peek.dismiss();
+    const place = this.snapshot();
+    if (!relation && place.node && this.graph) {
+      const groups: RelationGroup[] = ["people", "chain", "links", "peers", "notes"];
+      for (const group of groups) {
+        relation = this.graph[group].find(item => item.id === place.node);
+        if (relation) break;
+      }
+    }
+    const path = place.path ?? relation?.note?.path ?? relation?.evidence[0]?.source.path;
+    const file = path && this.app.vault.getFileByPath(path);
+    new HubNavigator(this.plugin, { key: relation?.projectKey ?? place.key, file: file || undefined, subject: relation && !relation.note ? relation.name : undefined,
+      scene: this.scene(), leave: () => this.close() }).open();
+  }
+
+  close(): void {
+    if (!this.dismissed && !this.skipLast) rememberScene(this.plugin, this.scene());
+    super.close();
+  }
   private snapshot(): GraphPlace { return this.capture?.() ?? this.place; }
 
   private breadcrumbs(): void {
@@ -346,7 +385,12 @@ export class RelationshipModal extends Modal {
             this.graphButton(info, key);
             this.projectButton(info, key);
           }
-          if (point.relation) info.createDiv({ cls: "cdh-net-path", text: `属性来源 · ${point.relation.evidence[0].reason}` });
+          const relation = point.relation;
+          if (relation) {
+            info.createDiv({ cls: "cdh-net-path", text: `属性来源 · ${relation.evidence[0].reason}` });
+            info.createEl("button", { cls: "cdh-link-btn cdh-related-actions", text: "来源与操作" })
+              .addEventListener("click", () => this.navigate(relation));
+          }
         }
         if (groups && (groups.people.length || groups.chain.length || (groups.incoming.length && groups.outgoing.length))) {
           const controls = info.createDiv({ cls: "cdh-net-facets", attr: { role: "group", "aria-label": "筛选直接关联" } });
@@ -614,6 +658,8 @@ export class RelationshipModal extends Modal {
     const header = host.createDiv({ cls: "cdh-rel-line" });
     const heading = header.createEl("h3", { text: `${node.name} · ${node.label}`, attr: { tabindex: "-1" } });
     header.createEl("button", { cls: "cdh-ghost-btn", text: "回到节点" }).addEventListener("click", back);
+    header.createEl("button", { cls: "cdh-link-btn cdh-related-actions", text: "相关操作" })
+      .addEventListener("click", () => this.navigate(node));
     if (node.projectKey) {
       const key = node.projectKey;
       this.graphButton(host, key, node.note?.path);
@@ -672,6 +718,7 @@ export class RelationshipModal extends Modal {
     if (action === "open") original(note.path);
     else openFilePreview(this.plugin, note.path, original, {
       compare: compare === true ? true : compare && this.app.vault.getFileByPath(compare.path)!,
+      closeParent: () => { this.skipLast = true; this.close(); },
       locate: (key, path) => {
         if (this.dismissed) return;
         const current = this.snapshot();
@@ -703,6 +750,7 @@ export class RelationshipModal extends Modal {
 
   onClose(): void {
     this.dismissed = true;
+    this.stopScene?.();
     this.peek.destroy();
     this.stopMap();
     this.graph = undefined;

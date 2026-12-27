@@ -2,6 +2,8 @@ import { App, Notice } from "obsidian";
 import type { DetailTab, TabId } from "./HubView";
 import type { BoardFilters, BoardSort } from "./board";
 import type { BoardStage, SearchFilter, SpaceId, VaultMode } from "./types";
+import { WorkScenes } from "./workScenes";
+import { ActionLocations } from "./actionSource";
 
 export interface BoardPosition {
   left: number;
@@ -82,6 +84,11 @@ interface WorkspaceState {
 /** Local only. Never store DOM, bodies, result sets, or edits in progress. */
 export class WorkspaceMemory {
   readonly state: WorkspaceState;
+  private sceneStore?: WorkScenes;
+  private sourceStore?: ActionLocations;
+
+  get scenes(): WorkScenes { return this.sceneStore ??= new WorkScenes(this.app, this.mode); }
+  get locations(): ActionLocations { return this.sourceStore ??= new ActionLocations(this.app, this.mode); }
   private key: string;
   private timer?: number;
   private dirty = false;
@@ -144,6 +151,9 @@ export class WorkspaceMemory {
   }
 
   movePath(from: string, to?: string): void {
+    this.locations.movePath(from, to);
+    try { this.scenes.movePath(from, to); }
+    catch (e) { new Notice((e as Error).message); }
     const { favorites, edited, recent } = this.state;
     let changed = false;
     const sheet = this.state.mobilePlace?.sheet;
@@ -180,6 +190,8 @@ export class WorkspaceMemory {
   }
 
   clearRecent(): void {
+    try { this.scenes.remember(undefined); }
+    catch (e) { new Notice((e as Error).message); }
     this.state.recent = [];
     this.state.edited = [];
     delete this.state.search;

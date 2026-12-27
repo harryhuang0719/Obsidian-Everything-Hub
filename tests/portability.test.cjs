@@ -10,7 +10,7 @@ class MarkdownView {}
 const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
-      "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
+      "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
       "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
@@ -1086,6 +1086,193 @@ test("project switcher skips stale, duplicate and current entries and ranks exac
   assert.deepEqual(names("光学 昨晚"), ["last"]);
   assert.deepEqual(names("当前"), []);
   assert.deepEqual(names("没有结果"), []);
+});
+
+test('passage locators survive prefix edits and mixed line endings without storing Markdown', () => {
+  const { api } = notebook({team:false});
+  const heading = '# Sample heading\r\n';
+  const text = '𠮷甲\r\n下一行';
+  const original = heading + '  ' + text + '\t\r\n尾注';
+  const saved = JSON.stringify(api.capturePassage(original, heading.length, original.indexOf('尾注')));
+  assert.doesNotMatch(saved, /Sample|𠮷|下一行|尾注/);
+  const passage = JSON.parse(saved);
+  assert.ok(api.isPassage(passage));
+  for (const current of [original, '新段落𠮷\r\n另一段\n' + text.replace('\r\n', '\n'), text + '\n尾注']) {
+    const range = api.resolvePassage(current, passage);
+    assert.equal(range.from, current.indexOf('𠮷甲'));
+    assert.equal(range.to, current.indexOf('下一行') + 3);
+  }
+});
+
+test('passages fail closed on duplicate, overlapping, edited or missing text and corrupt storage', () => {
+  const { api } = notebook({team:false});
+  const raw = '甲:核对金额。';
+  const passage = api.capturePassage(raw, 2, 6);
+  assert.ok(passage);
+  for (const current of [raw + '\n乙:核对金额。', '甲:核对余额。', '甲:。']) {
+    assert.equal(api.resolvePassage(current, passage), undefined);
+  }
+  assert.equal(api.capturePassage(raw + raw, 2, 6), undefined);
+  assert.equal(api.capturePassage('aaaa', 0, 3), undefined);
+  assert.equal(api.capturePassage('𠮷甲', 1, 3), undefined);
+  assert.equal(api.capturePassage(' \n\t', 0, 3), undefined);
+  for (const invalid of [null, {...passage, length: 0}, {...passage, check: -1}, {...passage, snippet: raw}]) {
+    assert.equal(api.isPassage(invalid), false);
+    assert.equal(api.resolvePassage(raw, invalid), undefined);
+  }
+});
+
+test('work scenes isolate modes, strip transient text and publish only successful writes', () => {
+  const { api, app } = notebook({ team: false });
+  const store = new Map();
+  app.loadLocalStorage = key => JSON.parse(store.get(key) ?? 'null');
+  app.saveLocalStorage = (key, value) => store.set(key, JSON.stringify(value));
+  const scenes = new api.WorkScenes(app, 'general');
+  assert.equal(store.size, 0);
+  const article = { path: 'A.md', top: 48, height: 1024, width: 360, mtime: 7, section: '小结', offset: -4, body: 'PRIVATE' };
+  const reader = { kind: 'reader', articles: [article], active: 0, query: 'PRIVATE' };
+  scenes.save(' 阅读 ', reader);
+  scenes.remember({ kind: 'graph', place: { key: 'alpha', scope: 'project', label: '图', query: 'beta',
+    camera: { zoom: 2, x: 0, y: -3, text: 'PRIVATE' }, preview: 'PRIVATE' } });
+  article.top = 0;
+  assert.equal(scenes.items[0].scene.articles[0].top, 48);
+  assert.doesNotMatch([...store.values()].join(''), /PRIVATE/);
+  const reload = new api.WorkScenes(app, 'general');
+  assert.equal(reload.items[0].scene.articles[0].offset, -4);
+  assert.equal(reload.last.place.query, 'beta');
+  assert.equal(new api.WorkScenes(app, 'cdh').items.length, 0);
+  assert.throws(() => scenes.save('阅读', reader));
+  assert.throws(() => scenes.save('  ', reader));
+  for (let i = 1; i < 12; i++) scenes.save(`位置${i}`, reader);
+  assert.throws(() => scenes.save('第十三个', reader));
+  assert.throws(() => scenes.rename('阅读', '位置1'));
+  scenes.rename('阅读', '小结');
+  app.saveLocalStorage = () => { throw new Error('quota'); };
+  assert.throws(() => scenes.remove('小结'), /存储/);
+  assert.throws(() => scenes.remember(undefined), /存储/);
+  assert.equal(scenes.items.at(-1).name, '小结');
+  assert.equal(scenes.last.place.camera.y, -3);
+});
+
+test('path changes preserve the surviving column and detach both kinds of graph selection', () => {
+  const { api, app } = notebook({ team: false });
+  const scenes = new api.WorkScenes(app, 'general');
+  const article = path => ({ path, mtime: 10, top: 17, width: 400, height: 900 });
+  scenes.save('对照', { kind: 'reader', articles: [article('Old/A.md'), article('B.md')], active: 1 });
+  scenes.save('关系', { kind: 'graph', place: { key: 'alpha', scope: 'list', label: 'A', group: 'notes', node: 'notes:Old/A.md' } });
+  scenes.save('项目', { kind: 'project', key: 'alpha', tab: 'notes', desk: true, note: 'B.md', reference: 'Old/A.md',
+    referenceTop: 40, page: 2, top: 80, meetingsOpen: true, query: 'beta' });
+  scenes.remember({ kind: 'graph', place: { key: 'alpha', scope: 'vault', label: 'A', path: 'Old/A.md', facet: 'incoming' } });
+  scenes.movePath('Old', 'New');
+  assert.equal(scenes.items[1].scene.place.node, 'notes:New/A.md');
+  assert.equal(scenes.last.place.path, 'New/A.md');
+  scenes.movePath('New/A.md');
+  scenes.movePath('Other.md', 'New/A.md');
+  const restored = new api.WorkScenes(app, 'general');
+  const [project, graph, reader] = restored.items.map(item => item.scene);
+  assert.equal(project.reference, undefined);
+  assert.equal(project.referenceTop, undefined);
+  assert.equal(graph.place.node, undefined);
+  assert.equal(restored.last.place.path, undefined);
+  assert.equal(restored.last.place.facet, undefined);
+  assert.equal(reader.active, 0);
+  assert.equal(reader.articles.length, 1);
+  assert.equal(reader.articles[0].path, 'B.md');
+  restored.movePath('B.md');
+  assert.equal(restored.items.some(entry => entry.name === '对照'), false);
+  assert.equal(restored.items[0].scene.note, undefined);
+});
+
+test('unsafe paths and malformed comparison state cannot replace an intact scene', () => {
+  const { api, app } = notebook({ team: false });
+  const scenes = new api.WorkScenes(app, 'general');
+  const article = { path: 'A.md', mtime: 3, top: 170, width: 375, height: 1200 };
+  const pair = path => ({ kind: 'reader', articles: [article, { ...article, path }], active: 1 });
+  scenes.remember(pair('B.md'));
+  for (const path of ['/A.md', 'A/../B.md', 'A\\B.md', 'file:///A.md', '.obsidian/A.md', '00-System/A.md', '10-A/Hub Mobile/B.md', 'Notes/Templates/A.md']) {
+    assert.throws(() => scenes.remember(pair(path)));
+    assert.throws(() => scenes.save('图', { kind: 'graph', place: { key: 'alpha', scope: 'list', label: '图', node: `notes:${path}` } }));
+  }
+  assert.throws(() => scenes.remember({ ...pair('B.md'), active: 2 }));
+  assert.equal(scenes.last.articles[1].path, 'B.md');
+  app.loadLocalStorage = () => ({ items: [], last: pair('../A.md') });
+  assert.equal(new api.WorkScenes(app, 'general').last, undefined);
+});
+
+test("actions from one note version stay independent and source anchors remain local after a rename", () => {
+  const { api, app, project, library, entries } = notebook({ team: false });
+  const raw = "复核发货日，再确认验收时间。";
+  const p = project("北辰", ["资料/核对.md"], raw);
+  const file = entries.get(p.notes[0].path), plugin = library(p);
+  const editor = (from, to) => ({ getSelection: () => raw.slice(from, to), getValue: () => raw,
+    getCursor: side => side === "from" ? from : to, posToOffset: offset => offset });
+  const a = api.editorAction(plugin, editor(0, 5), file), b = api.editorAction(plugin, editor(6, 13), file);
+  const add = (items, clip, id) => api.editActions(items, p.name, { kind: "save", source: clip.source, text: clip.text, due: "" }, new Date(), id);
+  const items = add(add([], a, "first"), b, "second");
+  const work = new api.WorkspaceMemory(app, "general");
+  work.locations.track(p.key, "first", a.source, a.passage);
+  work.locations.track(p.key, "second", b.source, b.passage);
+  assert.deepEqual(items.map(i => i.text), [a.text, b.text]);
+  assert.equal(new Set(items.map(i => i.id)).size, 2);
+  for (const action of items) assert.deepEqual(Object.keys(action.source).sort(), ["label", "mtime", "path"]);
+  work.movePath("资料", "复核");
+  const again = new api.WorkspaceMemory(app, "general");
+  const first = again.locations.get(p.key, items[0]), second = again.locations.get(p.key, items[1]);
+  assert.equal(first.path, "复核/核对.md");
+  assert.equal(api.resolvePassage(raw, first.passage).from, 0);
+  assert.equal(api.resolvePassage(raw, second.passage).from, 6);
+  assert.equal(items[0].source.path, "资料/核对.md");
+  assert.equal(new api.WorkspaceMemory(app, "cdh").locations.get(p.key, items[1]), undefined);
+  again.locations.remove(p.key, "first");
+  assert.equal(again.locations.get(p.key, items[0]), undefined);
+  again.movePath("复核/核对.md");
+  assert.equal(again.locations.get(p.key, items[1]).path, null);
+});
+
+test("clearing recents keeps named scenes; a deleted file must not be opened by its earlier action", async () => {
+  const { api, app, entries, project, library, add } = notebook({ team: false });
+  const priorWindow = global.window;
+  global.window = { setTimeout, clearTimeout };
+  try {
+    const company = project("北辰", ["资料/记录.md"], "待确认的原文");
+    const p = library(company), file = entries.get(company.notes[0].path);
+    p.work = new api.WorkspaceMemory(app, "general");
+    p.isSyncFile = () => false;
+    const record = { kind: "reader", active: 0, articles: [{ path: file.path, mtime: 42, top: 89, width: 310, height: 940 }] };
+    p.work.scenes.save("访谈对照", record);
+    p.work.scenes.remember(record);
+    const action = { id: "a", source: { path: file.path, label: "记录", mtime: 42 } };
+    p.work.locations.track(company.key, action.id, action.source, api.capturePassage("待确认的原文", 0, 3));
+    p.work.clearRecent();
+    p.work.flush();
+    assert.equal(p.work.scenes.last, undefined);
+    assert.equal(p.work.scenes.items[0].name, "访谈对照");
+    p.work.movePath(file.path);
+    add(file.path, "同名替代文件");
+    let fallback = 0;
+    await api.openActionSource(p, company.key, action, () => { fallback++; });
+    assert.equal(fallback, 0);
+    assert.equal(p.work.scenes.items.length, 0);
+  } finally { if (priorWindow === undefined) delete global.window; else global.window = priorWindow; }
+});
+
+test("project facets and research positions survive relaunch without copying topic notes", () => {
+  const { api, app } = notebook({ team: false });
+  const saved = new Map();
+  app.loadLocalStorage = k => structuredClone(saved.get(k));
+  app.saveLocalStorage = (k, v) => saved.set(k, structuredClone(v));
+  const first = new api.WorkScenes(app, "general");
+  first.save("材料", { kind: "project", key: "a", tab: "materials", facet: "访谈纪要", desk: false, page: 2, top: 70,
+    query: "到货", meetingsOpen: false, notes: ["PRIVATE"] });
+  const topic = JSON.stringify(["Eigen", "a", "研究 / 实验"]);
+  first.save("研究进度", { kind: "eigen", key: "a", label: "实验", topic, sourcePage: 4, sources: ["PRIVATE"] });
+  const reloaded = new api.WorkScenes(app, "general");
+  assert.equal(reloaded.items[0].scene.topic, topic);
+  assert.equal(reloaded.items[0].scene.sourcePage, 4);
+  assert.equal(reloaded.items[1].scene.facet, "访谈纪要");
+  assert.equal(reloaded.items[1].scene.page, 2);
+  assert.doesNotMatch(JSON.stringify([...saved.values()]), /PRIVATE/);
+  assert.throws(() => reloaded.save("越界", { ...reloaded.items[0].scene, sourcePage: -1 }));
 });
 
 test("a Today layout survives reopening and clearing history, stays local to its mode, and recovers missing modules", () => {

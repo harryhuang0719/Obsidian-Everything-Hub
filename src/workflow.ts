@@ -42,7 +42,7 @@ export function compareActions(a: FollowUp, b: FollowUp): number {
 }
 
 /** The previous object is the edit version. Do not silently overwrite a second open view. */
-export function editActions(items: readonly FollowUp[], project: string, edit: FollowUpEdit, now = new Date()): FollowUp[] {
+export function editActions(items: readonly FollowUp[], project: string, edit: FollowUpEdit, now = new Date(), newId?: string): FollowUp[] {
   const old = edit.previous;
   if (old && !items.includes(old)) throw new Error("行动已在其他窗口修改，请重新打开后再试。");
   const result = items.filter(item => item !== old);
@@ -52,7 +52,7 @@ export function editActions(items: readonly FollowUp[], project: string, edit: F
     if (edit.due && (!/^\d{4}-\d{2}-\d{2}$/.test(edit.due) || localDay(new Date(`${edit.due}T12:00:00`)) !== edit.due)) {
       throw new Error("请选择有效的跟进日期，或留空稍后安排。");
     }
-    result.push({ id: old?.id ?? uniqueId(), project, text, due: edit.due,
+    result.push({ id: old?.id ?? newId ?? uniqueId(), project, text, due: edit.due,
       completedAt: old?.completedAt ?? 0, source: old?.source ?? edit.source });
   } else if (edit.kind === "toggle") {
     result.push({ ...edit.previous, completedAt: edit.previous.completedAt ? 0 : now.getTime() });

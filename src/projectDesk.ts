@@ -6,12 +6,14 @@ import type { CompanyEntity } from "./types";
 import { openFilePreview, readTextPreview } from "./filePreview";
 import { paintPreview } from "./previewLinks";
 import { projectHeading } from "./ui";
+import { ActionComposer, selectionButton } from "./FollowUpView";
 
 interface DeskActions {
   back(): void;
   switchProject(): void;
   close(): void;
   assign(): void;
+  navigate(): void;
   relations(): void;
   copy(link: string): Promise<void>;
   original(path: string): void;
@@ -39,13 +41,14 @@ export class ProjectDesk {
   private selected?: TFile;
   private owned?: { leaf: WeakRef<WorkspaceLeaf>; path: string };
   private reading?: { file: TFile; mtime: number; el: HTMLElement };
+  private stopSelection?: () => void;
   private opening = false;
   private closed = false;
   private strip?: HTMLElement;
   private reader?: HTMLElement;
 
   constructor(private plugin: CdhDealHubPlugin, private hub: WorkspaceLeaf, readonly key: string,
-    private actions: DeskActions, preferred?: string) {
+    private actions: DeskActions, preferred?: string, restoring = false) {
     const { engine, work } = plugin;
     const company = engine.getCompany(key)!;
     const pick = (path: string) => {
@@ -53,6 +56,7 @@ export class ProjectDesk {
       return !!this.selected;
     };
     if (preferred && pick(preferred)) return;
+    if (restoring) return;
     if (work.state.edited.some(pick)) return;
     for (const note of company.notes) if (pick(note.path)) return;
   }
@@ -76,7 +80,7 @@ export class ProjectDesk {
     // Ending the desk is not permission to close a user's native editor.
     this.closed = true;
     this.owned = undefined;
-    this.reading = undefined;
+    this.clearReference();
     this.reader = undefined;
     this.strip = undefined;
     this.selected = undefined;
@@ -156,20 +160,40 @@ export class ProjectDesk {
     open.addEventListener("click", () => void this.edit(file.path));
   }
 
-  async reference(path: string): Promise<void> {
+  referencePosition(): { reference?: string; referenceTop?: number } {
+    const current = this.reading;
+    if (!current || this.plugin.app.vault.getFileByPath(current.file.path) !== current.file) return {};
+    return { reference: current.file.path, referenceTop: Math.max(0, current.el.querySelector("pre")?.scrollTop ?? 0) };
+  }
+
+  private clearReference(): void {
+    this.stopSelection?.();
+    this.stopSelection = undefined;
+    this.reading = undefined;
+  }
+
+  async reference(path: string, restoreTop?: number): Promise<void> {
     const reader = this.reader;
     const { app } = this.plugin;
     const file = app.vault.getFileByPath(path);
     if (!reader || this.closed || !file || file.extension !== "md") { new Notice("找不到参考笔记，请重新选择。"); return; }
+    this.clearReference();
     reader.empty();
     const el = reader.createDiv({ cls: "cdh-desk-reference" });
     const entry = this.reading = { file, mtime: file.stat.mtime, el };
     const bar = el.createDiv({ cls: "cdh-fb-head" });
     bar.createSpan({ cls: "cdh-desk-name", text: this.plugin.engine.getNote(path)?.title || file.basename, attr: { title: path } });
     const close = bar.createEl("button", { cls: "cdh-link-btn cdh-desk-clear", text: "收起" });
-    close.addEventListener("click", () => { this.reading = undefined; el.remove(); this.strip?.querySelector("button")?.focus(); });
+    close.addEventListener("click", () => { this.clearReference(); el.remove(); this.strip?.querySelector("button")?.focus(); });
     const body = el.createEl("pre", { cls: "cdh-desk-body", text: "正在读取参考资料…", attr: { tabindex: "0", "aria-label": "参考笔记正文" } });
     const foot = el.createDiv({ cls: "cdh-desk-tools" });
+    const add = foot.createEl("button", { cls: "cdh-link-btn cdh-reference-action",
+      attr: { title: "转为行动", "aria-label": "转为行动" } });
+    add.createSpan({ cls: "cdh-scene-word", text: "转行动" });
+    add.createSpan({ cls: "cdh-selection-word", text: "选段转行动" });
+    this.stopSelection = selectionButton(this.plugin, body, add, () => {
+      if (this.reading === entry && app.vault.getFileByPath(path) === file) new ActionComposer(this.plugin, { file }).open();
+    });
     foot.createEl("button", { cls: "cdh-link-btn", text: "复制内部链接" }).addEventListener("click", () => {
       if (app.vault.getFileByPath(file.path) !== file) { new Notice("原件已移除。"); return; }
       void this.actions.copy(app.fileManager.generateMarkdownLink(file, this.path ?? ""));
@@ -185,8 +209,10 @@ export class ProjectDesk {
     });
     foot.createEl("button", { cls: "cdh-link-btn", text: "打开原件" }).addEventListener("click", () => this.actions.original(file.path));
     foot.createEl("button", { cls: "cdh-link-btn", text: "刷新" }).addEventListener("click", () => void this.reference(file.path));
-    el.scrollIntoView({ block: "nearest" });
-    body.focus({ preventScroll: true });
+    if (restoreTop === undefined) {
+      el.scrollIntoView({ block: "nearest" });
+      body.focus({ preventScroll: true });
+    }
     try {
       const raw = await readTextPreview(app, file);
       if (this.reading !== entry) return;
@@ -203,6 +229,7 @@ export class ProjectDesk {
       }, start, start + text.length);
       if (!text) body.setText("没有正文。");
       if (raw.length > start + 8000) body.appendText("\n\n仅显示前 8,000 字，请打开原件查看全文。");
+      if (restoreTop !== undefined) body.scrollTop = restoreTop;
     } catch {
       if (this.reading === entry) body.setText("未能读取。请检查文件是否已下载，较大笔记请打开原件。");
     }
@@ -229,12 +256,14 @@ export class ProjectDesk {
       .addEventListener("click", actions.assign);
     tools.createEl("button", { text: "关系图", cls: "cdh-link-btn cdh-project-map", attr: { "aria-haspopup": "dialog" } })
       .addEventListener("click", actions.relations);
+    const scenes = tools.createEl("button", { cls: "cdh-link-btn cdh-desk-scenes", text: "现场", attr: { "aria-haspopup": "dialog" } });
+    scenes.addEventListener("click", () => actions.navigate());
     this.strip = host.createDiv({ cls: "cdh-desk-writing" });
     this.paintSelection();
     this.reader = host.createDiv({ cls: "cdh-desk-reader" });
     if (this.reading) {
       const { file, mtime, el } = this.reading;
-      if (plugin.app.vault.getFileByPath(file.path) !== file) this.reading = undefined;
+      if (plugin.app.vault.getFileByPath(file.path) !== file) this.clearReference();
       else {
         if (file.stat.mtime !== mtime) el.querySelector("pre")?.setText("参考笔记已有更新，请刷新后查看。");
         this.reader.appendChild(el);

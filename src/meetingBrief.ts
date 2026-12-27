@@ -7,6 +7,7 @@ import { watchMobileEditing } from "./mobileEditing";
 import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
 import { localDay, renderBatch } from "./ui";
 import { compareActions } from "./workflow";
+import { noteActions } from "./navigation";
 
 interface BriefActions {
   open(path: string, newTab: boolean): void;
@@ -254,6 +255,7 @@ class MeetingBriefModal extends Modal {
     row.createEl("button", { cls: "cdh-meeting-file-link", text: name, attr: { title: file.path } })
       .addEventListener("click", e => use(false, e.ctrlKey || e.metaKey));
     row.createSpan({ cls: "cdh-muted-text", text: detail });
+    if ("title" in file) noteActions(this.plugin, row, file.path, file.title, () => this.close());
     if (canPreview(file.path)) {
       row.createEl("button", { cls: "cdh-ghost-btn", text: "预览", attr: { "aria-label": `预览：${name}` } })
         .addEventListener("click", () => use(true));

@@ -1,5 +1,5 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, setIcon } from "obsidian";
-import type { WorkspaceLeaf } from "obsidian";
+import type { Editor, WorkspaceLeaf } from "obsidian";
 import { CalendarFetchResult, fetchMacCalendarEvents, relinkMacEvents } from "./calendarService";
 import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
@@ -10,14 +10,23 @@ import { MobileHome } from "./mobileHome";
 import { ProjectNoteModal } from "./ProjectNoteModal";
 import { AssignNoteModal } from "./AssignNoteModal";
 import { canAssignNote } from "./noteAssignment";
-import { RelationshipModal } from "./RelationshipModal";
+import { RelationshipModal, type GraphPlace } from "./RelationshipModal";
 import { focusProjectEditor } from "./projectDesk";
 import type { ProjectNoteSeed } from "./projectNotes";
-import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
+import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut, uniqueId } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
 import type { Conflict, SharedState } from "./sharedState";
 import { MeetingArchive } from "./meetingArchive";
 import { WorkspaceMemory } from "./workspaceMemory";
+import { locateEigenTopic } from "./EigenDesk";
+import { addContextMenu, HubNavigator } from "./navigation";
+import { ActionComposer } from "./FollowUpView";
+import { editorAction } from "./actionSource";
+import type { Passage } from "./passage";
+import type { WorkScene } from "./workScenes";
+import { linkedFile } from "./previewLinks";
+import { openFilePreview } from "./filePreview";
+import { textLimit } from "./reading";
 import { openClaudianSidebar } from "./claudianBridge";
 import { FolderMoveConfirmModal, buildCompanyMovePlan } from "./folderMover";
 import { DealHubView, VIEW_TYPE_HUB } from "./HubView";
@@ -508,15 +517,21 @@ export default class CdhDealHubPlugin extends Plugin {
     });
   }
 
-  public updateFollowUp(key: string, edit: FollowUpEdit): Promise<void> {
-    return this.updateShared(current => {
+  public async updateFollowUp(key: string, edit: FollowUpEdit, passage?: Passage): Promise<void> {
+    const source = edit.kind === "save" && !edit.previous ? edit.source : undefined;
+    const newId = source && uniqueId();
+    const work = this.work;
+    await this.updateShared(current => {
       const name = this.engine.getCompany(key)?.name ?? edit.previous?.project ?? key;
-      const actions = editActions(current.followUps[key] ?? [], name, edit);
+      const actions = editActions(current.followUps[key] ?? [], name, edit, new Date(), newId);
       const followUps = { ...current.followUps };
       if (actions.length) followUps[key] = actions;
       else delete followUps[key];
       return { followUps };
     });
+    // Only record positions after the normal settings write was accepted.
+    if (source && newId && /\.md$/i.test(source.path)) work.locations.track(key, newId, source, passage);
+    if (edit.kind === "remove") work.locations.remove(key, edit.previous.id);
   }
 
   public getMovableFileCount(company: CompanyEntity, targetStage: BoardStage): number {
@@ -682,16 +697,58 @@ export default class CdhDealHubPlugin extends Plugin {
     new AssignNoteModal(this, preset).open();
   }
 
-  public showRelationships(key: string, notePath?: string): void {
-    const open = async (path: string) => {
-      const file = this.app.vault.getFileByPath(path);
-      if (!file) { new Notice("找不到原件，请检查本机同步状态。"); return; }
-      try { await this.app.workspace.getLeaf("tab").openFile(file); }
-      catch { new Notice("未能打开原件，请检查文件是否已下载。"); }
-    };
+  public hasWorkspace(key: string): boolean { return !!this.workspaceFor(key); }
+
+  public async openOriginal(path: string): Promise<void> {
+    const file = this.app.vault.getFileByPath(path);
+    if (!file || this.isSyncFile(path)) { new Notice("找不到原件，请检查本机同步状态。"); return; }
+    try { await this.app.workspace.getLeaf("tab").openFile(file); }
+    catch { new Notice("未能打开原件，请检查文件是否已下载。"); }
+  }
+
+  public readNote(file: TFile, compare?: true, closeParent?: () => void): void {
+    if (linkedFile(this, file, "") !== file) { new Notice("笔记已移动或尚未索引。"); return; }
+    openFilePreview(this, file.path, path => void this.openOriginal(path), { compare, closeParent });
+  }
+
+  public showRelationships(key: string, start?: string | GraphPlace): void {
     new RelationshipModal(this, key, {
-      project: next => void this.openProject(next), open: path => void open(path),
-    }, notePath).open();
+      project: next => void this.openProject(next), open: path => void this.openOriginal(path),
+    }, start).open();
+  }
+
+  /** Resolve before closing the current surface. A missing destination must
+   * not strand the user or cause a write to a native Markdown tab. */
+  public resumeScene(scene: WorkScene, leave?: () => void, view?: DealHubView): void {
+    if (this.closed || !this.profile.current || !this.engine.isMetadataReady) { new Notice("请等待本库索引就绪。"); return; }
+    if (scene.kind === "reader") {
+      const available = scene.articles.filter(place => {
+        const file = this.app.vault.getFileByPath(place.path);
+        return file && file.stat.size > 0 && file.stat.size <= textLimit && linkedFile(this, file, "") === file;
+      });
+      if (!available.length) { new Notice("现场中的笔记不可用，请检查同步、索引或文件大小。"); return; }
+      if (available.length !== scene.articles.length) new Notice("另一篇笔记不可用，已恢复可读的一篇。");
+      const compare = available[1] && this.app.vault.getFileByPath(available[1].path)!;
+      leave?.();
+      openFilePreview(this, available[0].path, path => void this.openOriginal(path), { compare,
+        resume: { kind: "reader", articles: available, active: available.length === 1 ? 0 : scene.active } });
+      return;
+    }
+    if (scene.kind === "eigen") {
+      if (this.getVaultMode() !== "general" || !locateEigenTopic(this, scene.topic)) {
+        new Notice("本库未找到这个 Eigen 主题，请检查资料是否已归档或移动。"); return;
+      }
+      leave?.();
+      if (view?.containerEl.isConnected) view.restoreTopic(scene);
+      else void this.activateHubView().then(hub => hub?.restoreTopic(scene));
+      return;
+    }
+    const key = scene.kind === "graph" ? scene.place.key : scene.key;
+    if (!this.engine.getCompany(key)) { new Notice("本库暂时找不到这个项目，请确认笔记已同步。"); return; }
+    leave?.();
+    if (scene.kind === "graph") this.showRelationships(key, scene.place);
+    else if (view?.containerEl.isConnected) view.restoreProject(scene);
+    else void this.activateHubView().then(hub => hub?.restoreProject(scene));
   }
 
   // A newly created file can become active before Obsidian emits its metadata.
@@ -701,7 +758,7 @@ export default class CdhDealHubPlugin extends Plugin {
     this.queueUpsert(file);
   }
 
-  private projectForNote(file: TFile): CompanyEntity | undefined {
+  public projectForNote(file: TFile): CompanyEntity | undefined {
     if (file.extension !== "md" || !this.engine.isMetadataReady) return;
     const pending = this.recentlyCreated.get(file);
     const note = this.engine.getNote(file.path);
@@ -724,6 +781,37 @@ export default class CdhDealHubPlugin extends Plugin {
   private registerProjectActions(): void {
     const workspace = this.app.workspace;
     const activeNote = () => workspace.activeLeaf?.view.getViewType() === "markdown" ? workspace.getActiveFile() : null;
+    this.addCommand({ id: "hub-navigator", name: "Hub 导航与工作现场", icon: "compass", callback: () => {
+      const view = workspace.activeLeaf?.view;
+      if (view instanceof DealHubView) view.navigate();
+      else new HubNavigator(this, { file: activeNote() ?? undefined }).open();
+    } });
+    this.addCommand({ id: "resume-hub-scene", name: "继续上次阅读或关系图", icon: "history", checkCallback: checking => {
+      if (!this.engine.isMetadataReady) return false;
+      const last = this.work.scenes.last;
+      if (!last) return false;
+      if (!checking) this.resumeScene(last);
+      return true;
+    } });
+    const capture = (checking: boolean, editor: Editor, file: TFile | null) => {
+      if (!file || !this.engine.isMetadataReady) return false;
+      const a = editor.getCursor("from"), b = editor.getCursor("to");
+      if ((a.line === b.line && a.ch === b.ch) || linkedFile(this, file, "") !== file) return false;
+      if (!checking) {
+        const clip = editorAction(this, editor, file);
+        if (!clip) { new Notice("请先在正文中选择一段文字。"); return true; }
+        new ActionComposer(this, { file, clip }).open();
+      }
+      return true;
+    };
+    this.addCommand({ id: "hub-selection-action", name: "选段转行动", icon: "list-plus",
+      editorCheckCallback: (checking, editor, info) => capture(checking, editor, info.file) });
+    this.registerEvent(workspace.on("editor-menu", (menu, editor, info) => {
+      const file = info.file;
+      if (capture(true, editor, file)) menu.addItem(item => item.setTitle("选段转行动").setIcon("list-plus").onClick(() => {
+        if (info.file !== file || !capture(false, editor, file)) new Notice("选区已变化，请重新选择。");
+      }));
+    }));
     const currentProject = () => {
       const view = workspace.activeLeaf?.view;
       if (view instanceof DealHubView) return view.activeProjectKey;
@@ -791,16 +879,7 @@ export default class CdhDealHubPlugin extends Plugin {
       if (!(file instanceof TFile)) return;
       if (this.mobileHome) menu.addItem(item => item.setIcon("corner-up-left").setTitle("返回 Hub 工作台")
         .onClick(() => this.mobileHome?.back()));
-      if (file.extension === "md" && canAssignNote(this, file)) menu.addItem(item => item.setIcon("folder-input").setTitle("归入项目…")
-        .onClick(() => this.assignNote({ file })));
-      const project = this.projectForNote(file);
-      if (!project) return;
-      const path = file.path;
-      menu.addItem(item => item.setIcon("folder-open").setTitle("打开所属项目档案").onClick(() => this.openProject(project.key)));
-      menu.addItem(item => item.setIcon("network").setTitle("查看关联笔记图").onClick(() => this.showRelationships(project.key, path)));
-      menu.addItem(item => item.setIcon("columns-2").setTitle(this.workspaceFor(project.key) ? "回到项目工作区" : "打开项目工作区")
-        .onClick(() => this.openProjectWorkspace(project.key, path)));
-      menu.addItem(item => item.setIcon("file-plus-2").setTitle("新建关联笔记").onClick(() => this.newProjectNote(project.key, { source: path })));
+      if (file.extension === "md") addContextMenu(this, menu, { file }, workspace.activeLeaf?.view.containerEl.ownerDocument ?? document, true);
     }));
   }
 

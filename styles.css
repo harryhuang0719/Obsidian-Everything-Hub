@@ -1657,7 +1657,7 @@ body.has-leading-rail .mod-beside-rail .cdh-phone { --cdh-left: 0px; }
 .cdh-phone .cdh-phone-hit .cdh-card-memo { overflow-wrap: anywhere; font-size: 13px; }
 .cdh-phone button.cdh-phone-result { padding: 3px 0; text-align: start; width: 100%; font-size: 13.5px; font-weight: 450; }
 .cdh-phone .cdh-phone-result > span:first-child { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.cdh-phone .cdh-phone-result + .cdh-phone-result { border-top: 1px solid var(--cdh-hairline) !important; }
+.cdh-phone .cdh-phone-result-row + .cdh-phone-result-row { border-top: 1px solid var(--cdh-hairline); }
 .cdh-phone .cdh-nr-path { min-width: 0; flex-wrap: wrap; }
 .cdh-phone .cdh-nr-path > span { max-width: 100%; }
 .cdh-phone .cdh-nr-path .cdh-inline-link { max-width: 100%; overflow: hidden; white-space: normal; overflow-wrap: anywhere; }
@@ -1966,7 +1966,7 @@ body.is-mobile .cdh-edit-settings.is-typing {
 .cdh-drawer .cdh-library-controls .cdh-seg-group { width: 100%; gap: 2px; }
 .cdh-drawer .cdh-library-controls .cdh-seg-group button { flex: 1 0 auto; }
 .cdh-drawer .cdh-project-links {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+  display: grid; grid-template-columns: minmax(58px, 1.15fr) repeat(4, minmax(44px, 1fr)); gap: 4px;
   margin-top: -4px; border-bottom: 1px solid var(--cdh-hairline); padding-bottom: 7px;
 }
 .cdh-hub-container .cdh-project-links button { min-width: 0; padding-inline: 2px; --btn-ink: var(--cdh-accent); }
@@ -2072,6 +2072,123 @@ body:not(.is-mobile) .modal:has(.cdh-today-settings,.cdh-switcher) { width: min(
 .cdh-mobile .cdh-project-trail button { min-width: 44px; min-height: 44px; }
 .cdh-mobile .cdh-project-trail :is(.cdh-trail-meta,button.cdh-trail-filter) { font-size: 13px; }
 .cdh-hub-container.cdh-mobile button.cdh-trail-title { font-size: 15px; }
+
+/* Shared native-entry actions: navigation and work scenes stay within the current vault. */
+.cdh-hub-container .cdh-util-capsule button.cdh-hub-navigator { --btn-ink: var(--cdh-accent); --btn-bg: var(--cdh-tint); }
+.cdh-hub-container .cdh-deal-card button.cdh-card-more,
+:is(.cdh-hub-container,.cdh-intake-modal,.cdh-radar-container) button.cdh-context-more {
+  width: 30px; min-width: 30px; min-height: 30px; flex: none; padding: 0; --btn-ink: var(--cdh-ink-2); --btn-hover: var(--cdh-tint);
+}
+:is(.cdh-card-more,.cdh-context-more,.cdh-graph-scenes,.cdh-scene-symbol,.cdh-jump-icon,.cdh-scene-edit) .svg-icon { width: 16px; height: 16px; }
+.cdh-phone-result-row { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.cdh-phone-result-row .cdh-phone-result { flex: 1; }
+.cdh-sc-note-item .cdh-note-title { min-width: 0; flex: 1; }
+.cdh-eigen-source:has(.cdh-context-more) { grid-template-columns: minmax(0,1fr) auto auto; }
+.cdh-tn-row1 .cdh-context-more { margin-inline-start: auto; }
+.cdh-meeting-file:has(.cdh-context-more) { grid-template-columns: minmax(0,1fr) auto auto; column-gap: 4px; }
+.cdh-meeting-file .cdh-context-more { grid-column: 3; grid-row: 1 / 3; }
+.is-mobile :is(.cdh-hub-container,.cdh-intake-modal) button.cdh-context-more,
+.cdh-hub-container.cdh-mobile .cdh-deal-card button.cdh-card-more { width: 44px; min-width: 44px; min-height: 44px; }
+.cdh-scene-symbol, .cdh-jump-icon { display: inline-flex; flex: none; align-items: center; }
+.cdh-selection-word, .has-selection :is(.cdh-scene-word,.cdh-scene-symbol) { display: none; }
+.has-selection .cdh-selection-word { display: inline; }
+.cdh-preview-modal .cdh-reader-commands button.cdh-reader-scenes.has-selection,
+.cdh-hub-container .cdh-desk-tools button.cdh-reference-action.has-selection {
+  --btn-bg: var(--cdh-action); --btn-ink: var(--cdh-on-accent); --btn-hover: var(--cdh-action-hover); font-weight: 650;
+}
+.cdh-relation-modal .modal-header { display: flex; flex: none; align-items: center; gap: 6px; min-height: 32px; }
+.cdh-relation-modal .modal-title { flex: 1; min-width: 0; text-align: start; margin: 0; }
+.cdh-relation-modal .cdh-graph-tools { flex: none; margin-right: 26px; }
+.cdh-graph-tools button.cdh-graph-scenes { min-height: 32px; padding-inline: 8px; --btn-bg: var(--cdh-tint); }
+.is-mobile .cdh-graph-tools button.cdh-graph-scenes { min-width: 44px; min-height: 44px; font-size: 13px; }
+.is-phone .cdh-relation-modal .modal-header { padding: 12px 16px 4px; min-height: 60px; }
+.is-phone .cdh-relation-modal .cdh-graph-tools { margin-right: 0; }
+.is-phone .cdh-relation-modal > .modal-close-button { display: none; }
+@media (max-width: 540px) {
+  .cdh-reader-commands .cdh-scene-symbol { display: none; }
+  .is-mobile .cdh-preview-modal .cdh-reader-commands button.cdh-ghost-btn { padding-inline: 4px; }
+  .cdh-reader-commands:has(.has-selection) .cdh-open-outline { display: none; }
+}
+@media (max-height: 440px) {
+  .is-phone .cdh-relation-modal .modal-header { min-height: 44px; padding-block: 0; }
+}
+body:not(.is-phone):not(.is-native-sheet) .modal.cdh-navigator-modal { width: min(590px, 92vw); max-width: 92vw; }
+body:not(.is-mobile) .modal.cdh-navigator-modal:has(.cdh-jump-list) { max-height: min(680px, 84dvh); }
+body:not(.is-mobile) .modal.cdh-navigator-modal .cdh-jump-list { min-height: min(24dvh, 180px); }
+.cdh-navigator-modal .modal-header, .cdh-compose-modal .modal-header { flex-shrink: 0; }
+.cdh-navigator-modal .cdh-navigator, .cdh-compose-modal .cdh-compose { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-wrap: anywhere; }
+.cdh-navigator-modal .cdh-navigator { container: hub-jump / inline-size; }
+.cdh-jump-list, .cdh-compose-results { min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 4px; }
+.cdh-intake-modal.cdh-navigator .cdh-jump-list, .cdh-intake-modal.cdh-compose .cdh-compose-results { flex-shrink: 1; }
+.cdh-jump-bar, .cdh-scene-row, .cdh-jump-now, .cdh-scene-footer, .cdh-compose-head { display: flex; align-items: center; gap: 8px; }
+.cdh-jump-bar input.cdh-jump-search { flex: 1 1 auto; width: 0; }
+.cdh-jump-now { justify-content: space-between; padding: 12px; background: var(--cdh-canvas-bg); border-radius: var(--r-card); }
+.cdh-jump-now > div { min-width: 0; }
+.cdh-jump-now strong, .cdh-compose-head strong { display: block; font-size: 15px; font-weight: 650; line-height: 1.4; }
+.cdh-jump-now strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cdh-jump-now .cdh-muted-text { margin-top: 3px; font-size: 12px; }
+.cdh-jump-group { margin: 14px 0 4px; padding: 0 7px 6px; border-bottom: 1px solid var(--cdh-hairline); font-size: 13px; color: var(--cdh-ink-2); font-weight: 620; overflow-wrap: anywhere; }
+.cdh-jump-group:first-child { margin-top: 2px; }
+.cdh-jump-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 2px; }
+.cdh-navigator button.cdh-jump-link, .cdh-compose .cdh-compose-results button.cdh-compose-project {
+  justify-content: flex-start; gap: 9px; width: 100%; min-width: 0; min-height: 38px; padding: 7px 8px;
+  font-size: 13.5px; font-weight: 500; text-align: start; --btn-ink: var(--cdh-ink-1); --btn-hover: var(--cdh-tint);
+}
+.cdh-jump-icon { color: var(--cdh-accent); }
+.cdh-jump-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdh-jump-grid .cdh-jump-label { white-space: normal; overflow-wrap: anywhere; }
+.cdh-scene-row .cdh-jump-link { flex: 1; }
+.cdh-scene-type { flex: none; color: var(--cdh-ink-3); font-size: 12px; font-weight: 450; }
+.cdh-navigator .cdh-jump-list button.cdh-scene-edit { width: 34px; padding: 0; min-height: 34px; }
+.cdh-jump-list button:focus-visible, .cdh-compose-results button:focus-visible { outline-offset: -2px; }
+.cdh-jump-empty { padding-block: 18px; color: var(--cdh-ink-2); }
+.cdh-navigator .cdh-jump-list button.cdh-jump-sync { margin-top: 12px; --btn-bg: var(--cdh-subtle-bg); font-size: 12px; white-space: normal; text-align: start; justify-content: flex-start; padding: 8px; }
+.cdh-scene-footer { justify-content: flex-end; margin-top: 6px; }
+.cdh-navigator button.cdh-scene-delete { margin-right: auto; --btn-ink: var(--cdh-warn); }
+.cdh-navigator .cdh-scene-caption { font-size: 14px; font-weight: 600; }
+.cdh-compose-head { justify-content: space-between; }
+.cdh-compose-guidance { font-size: 13px; line-height: 1.5; color: var(--cdh-ink-2); }
+.cdh-compose .cdh-action-editor { padding-block: 0; gap: 8px; }
+.cdh-compose .cdh-action-origin { color: var(--cdh-accent); }
+.cdh-intake-modal:is(.cdh-navigator,.cdh-compose) input.cdh-text-input { min-height: 38px; font-size: 14px; }
+.cdh-compose .cdh-action-timing button.cdh-link-btn { padding-inline: 8px; min-height: 34px; --btn-bg: var(--cdh-subtle-bg); }
+.cdh-compose button.cdh-compose-project { overflow-wrap: anywhere; white-space: normal; }
+.is-mobile .cdh-intake-modal:is(.cdh-navigator,.cdh-compose) input.cdh-text-input { min-height: 44px; font-size: 16px; }
+.is-mobile .cdh-intake-modal:is(.cdh-navigator,.cdh-compose) button[class*="cdh-"] { min-width: 44px; min-height: 44px; font-size: 14px; }
+.is-mobile .cdh-intake-modal.cdh-navigator .cdh-jump-list button.cdh-scene-edit { width: 44px; height: 44px; }
+@container hub-jump (max-width: 470px) {
+  .cdh-jump-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .cdh-navigator .cdh-jump-grid button.cdh-jump-link { gap: 7px; padding-inline: 6px; }
+}
+.is-mobile .cdh-compose .cdh-action-timing { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 4px; }
+.is-mobile .cdh-compose .cdh-action-timing .cdh-action-date { grid-column: 1 / -1; width: 100%; }
+.is-mobile .cdh-compose .cdh-action-timing button.cdh-link-btn { padding-inline: 3px; min-width: 0; font-size: 13px; }
+.modal.cdh-edit-dialog.is-typing :is(.cdh-navigator,.cdh-compose) { gap: 6px; padding-block: 6px; }
+.modal.cdh-edit-dialog.is-typing .cdh-compose :is(.cdh-compose-guidance,.cdh-action-origin) { display: none; }
+body.is-mobile:not(.is-native-sheet) .modal.cdh-tight-edit:is(.cdh-navigator-modal,.cdh-compose-modal) .modal-header { display: none; }
+.cdh-tight-edit .cdh-compose .cdh-action-editor { gap: 4px; }
+.cdh-eigen-place-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.cdh-eigen-work.is-restored-topic .cdh-eigen-work-name { color: var(--cdh-accent); }
+.cdh-compose-modal .cdh-compose .cdh-action-editor textarea.cdh-action-text {
+  height: 88px; min-height: 66px; max-height: 25dvh; resize: vertical; padding: 9px 10px;
+  font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text;
+}
+.cdh-intake-modal .cdh-action-editor input.cdh-action-date, .cdh-hub-container .cdh-action-editor input.cdh-action-date { padding-inline-start: 31px; }
+.is-mobile .cdh-compose-modal .cdh-compose .cdh-action-editor textarea.cdh-action-text { font-size: 16px; resize: none; }
+.is-mobile .cdh-compose-modal.is-typing .cdh-compose .cdh-action-editor textarea.cdh-action-text { height: 66px; }
+.is-mobile .cdh-compose-modal.cdh-tight-edit .cdh-compose .cdh-action-editor textarea.cdh-action-text {
+  height: 46px; min-height: 44px; padding-block: 5px; line-height: 1.3;
+}
+.is-mobile .cdh-compose-modal.is-typing .cdh-compose .cdh-compose-head { display: none; }
+body.is-phone:not(.is-native-sheet) .modal.cdh-compose-modal.is-typing .modal-header { height: 44px; min-height: 44px; padding-block: 6px; align-items: center; }
+@container hub-jump (max-width: 335px) {
+  .is-mobile .cdh-intake-modal.cdh-navigator .cdh-jump-grid button.cdh-jump-link { font-size: 13px; padding-inline: 4px; gap: 4px; }
+}
+.is-mobile .cdh-compose-modal.cdh-tight-edit .cdh-action-timing button.cdh-link-btn { min-width: 44px; }
+.is-mobile .cdh-compose-modal.cdh-tight-edit .cdh-compose .cdh-action-timing { display: flex; flex-wrap: nowrap; }
+.is-mobile .cdh-compose-modal.cdh-tight-edit .cdh-compose .cdh-action-timing input.cdh-action-date { width: 140px; flex: 1; }
+.cdh-navigator-modal .cdh-jump-list button.cdh-show-scenes { margin-left: 4px; font-size: 13px; }
+.cdh-navigator-modal.cdh-side-edit > .cdh-edit-bar, .cdh-compose-modal.cdh-side-edit > .cdh-edit-bar { top: 0; }
 
 /* Native Modal; the toolbar remains reachable while just the page or text scrolls. */
 body:not(.is-mobile) .modal.cdh-preview-modal { width: min(820px, 90vw); }

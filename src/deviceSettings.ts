@@ -134,6 +134,7 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       if (button) button.disabled = false;
     }
   };
+  plugin.mobileHome?.settings(el);
   el.createEl("h3", { text: "跨设备" });
   if (macCalendar) {
     new Setting(el).setName("读取本机日程")

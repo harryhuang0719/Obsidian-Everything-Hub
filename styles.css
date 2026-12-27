@@ -15,7 +15,7 @@
 .cdh-statusbar-btn.is-accent { background: color-mix(in srgb, var(--interactive-accent) 15%, transparent); }
 
 /* Shared materials. Keep the host accent out of text contrast decisions. */
-:is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal, .cdh-quick-item, .is-mobile .cdh-pair-entry, .cdh-edit-bar) {
+:is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal, .cdh-quick-item, .is-mobile .cdh-pair-entry, .cdh-edit-bar, .cdh-return-zone) {
   --r-sheet: 24px;
   --r-tray: 17px;
   --r-card: 11px;
@@ -62,7 +62,7 @@
   color: var(--cdh-ink-1);
   caret-color: var(--cdh-accent);
 }
-.theme-dark :is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal, .cdh-quick-item, .is-mobile .cdh-pair-entry, .cdh-edit-bar) {
+.theme-dark :is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal, .cdh-quick-item, .is-mobile .cdh-pair-entry, .cdh-edit-bar, .cdh-return-zone) {
   --cdh-canvas-bg: #1b1a18;
   --cdh-ambient-1: rgb(150 91 15 / 17%);
   --cdh-ambient-2: rgb(109 75 27 / 10%);
@@ -2332,6 +2332,155 @@ body:not(.is-mobile) .modal.cdh-relation-modal { width: min(800px, 92vw); }
 .modal.cdh-edit-dialog.is-typing .cdh-relations:has(.cdh-text-input:focus) :is(.cdh-rel-nav,.cdh-rel-hint,.cdh-rel-root) { display: none; }
 .modal.cdh-edit-dialog.is-typing .cdh-relations:has(.cdh-text-input:focus) .cdh-rel-map { padding: 0; }
 .modal.cdh-edit-dialog.is-typing .cdh-relations .cdh-rel-results:empty { display: none; }
+
+/* Lives outside the Markdown editor and its scroll view. The empty part of
+   the inset region passes all reading, selection and scrolling gestures through. */
+.cdh-return-zone {
+  position: absolute; inset: 7px; z-index: 5; pointer-events: none; overflow: hidden; container: hub-return / size;
+}
+.cdh-return-zone button.cdh-mobile-back {
+  position: absolute; top: var(--cdh-return-y); right: 0; transform: translateY(calc(-1 * var(--cdh-return-y)));
+  display: inline-flex; align-items: center; justify-content: center; pointer-events: auto;
+  min-width: 62px; width: fit-content; max-width: 100%; height: 44px; min-height: 44px; padding: 0 3px;
+  color: var(--cdh-on-accent); background: transparent !important; border: none; border-radius: 16px; box-shadow: none !important;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none; cursor: pointer;
+}
+.cdh-return-zone button.cdh-mobile-back.is-left { left: 0; right: auto; }
+.cdh-return-zone button.cdh-mobile-back[hidden] { display: none; }
+.cdh-return-pill {
+  display: flex; align-items: center; gap: 5px; padding: 0 11px 0 9px; height: 32px;
+  color: var(--cdh-on-accent); background: var(--cdh-action); border-radius: 16px; border: 1px solid rgb(101 59 0 / 14%);
+  box-shadow: 0 2px 5px rgb(66 40 0 / 15%); font: 650 13px/1.25 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  pointer-events: none; white-space: nowrap;
+}
+.cdh-mobile-back:active .cdh-return-pill { background: var(--cdh-action-hover); }
+.cdh-mobile-back:focus-visible .cdh-return-pill { outline: 2px solid var(--text-normal); outline-offset: 2px; }
+.cdh-return-icon { display: flex; }
+.cdh-return-icon svg { width: 15px; height: 15px; stroke-width: 2.2; }
+.cdh-return-place { font-size: 12px; font-weight: 550; margin-left: 2px; }
+@container hub-return (max-width: 420px) { .cdh-return-place { display: none; } }
+@container hub-return (max-height: 43px) { .cdh-return-zone button.cdh-mobile-back { display: none; } }
+
+/* Mobile density affects Hub only. Native notes, text inputs and 44px hit
+   areas keep their original size. Compact cards remain a separate filter. */
+.cdh-hub-container.cdh-dense {
+  --cdh-mobile-title: 14px; --cdh-mobile-body: 13px; --cdh-mobile-meta: 12px;
+  font-size: var(--cdh-mobile-body); line-height: 1.4; --r-card: 10px; --r-tray: 14px;
+}
+.cdh-dense :is(.cdh-header,.cdh-body) { --cdh-edge: 12px; }
+.cdh-hub-container.cdh-dense .cdh-header { padding-block: 4px; }
+.cdh-dense .cdh-brand { gap: 7px; }
+.cdh-dense .cdh-brand-logo { width: 30px; height: 30px; border-radius: 9px; }
+.cdh-dense .cdh-brand-title { font-size: 15px; }
+.cdh-dense .cdh-status-pill { font-size: 11px; }
+.cdh-hub-container.cdh-dense .cdh-sec-head .cdh-sec-title,
+.cdh-hub-container.cdh-dense .cdh-day-section .cdh-block-title,
+.cdh-hub-container.cdh-dense .cdh-fb-title { font-size: var(--cdh-mobile-title); line-height: 1.35; }
+.cdh-hub-container.cdh-dense .cdh-day-column button.cdh-link-btn,
+.cdh-hub-container.cdh-dense .cdh-day-brief button:not(.cdh-first-action),
+.cdh-hub-container.cdh-dense .cdh-day-section .cdh-muted-text,
+.cdh-hub-container.cdh-dense .cdh-drawer .cdh-muted-text,
+.cdh-hub-container.cdh-dense .cdh-day-clear { font-size: var(--cdh-mobile-meta); }
+.cdh-dense .cdh-today-layout { gap: 10px; }
+.cdh-dense .cdh-day-column { padding-inline: 11px; }
+.cdh-dense .cdh-day-section { padding-block: 7px; }
+.cdh-hub-container.cdh-dense .cdh-day-column .cdh-fr-info { gap: 1px; }
+.cdh-hub-container.cdh-dense .cdh-eigen-digest button.cdh-brief-row,
+.cdh-hub-container.cdh-dense .cdh-day-column button.cdh-signal-row { padding-block: 5px; gap: 9px; }
+.cdh-hub-container.cdh-dense .cdh-day-column :is(.cdh-brief-row,.cdh-signal-row,.cdh-daily-row) .cdh-fr-name,
+.cdh-hub-container.cdh-dense :is(.cdh-first-action,.cdh-task-name,.cdh-phone-result,.cdh-tn-title,.cdh-desk-current),
+.cdh-hub-container.cdh-dense .cdh-tl-title { font-size: var(--cdh-mobile-body); line-height: 1.4; }
+.cdh-hub-container.cdh-dense .cdh-cal-card :is(.cdh-cc-title,.cdh-phone-meeting),
+.cdh-hub-container.cdh-dense button.cdh-ac-title { font-size: 13.5px; line-height: 1.35; }
+.cdh-dense .cdh-cal-rail-track { margin-top: 5px; }
+.cdh-dense .cdh-cal-rail-track .cdh-cal-card { padding: 7px 9px; gap: 2px; border-radius: 11px; }
+.cdh-dense .cdh-cal-card .cdh-cc-top { gap: 2px; }
+.cdh-dense .cdh-cc-time { font-size: 11.5px; }
+.cdh-dense .cdh-cal-card .cdh-cc-actions { padding-top: 0; }
+.cdh-dense .cdh-cal-card .cdh-micro-badge { font-size: 11px; padding: 1px 5px; }
+.cdh-dense .cdh-today-layout .cdh-focus-row, .cdh-dense .cdh-action-row { padding-block: 5px; }
+.cdh-dense .cdh-agenda-card { padding-block: 8px; }
+.cdh-dense .cdh-archive-item { padding: 8px 11px; }
+.cdh-dense .cdh-drawer { gap: 10px; }
+.cdh-dense .cdh-drawer h2.cdh-drawer-title { font-size: 17px; }
+.cdh-hub-container.cdh-dense .cdh-drawer .cdh-project-actions button { font-size: 13px; }
+.cdh-dense .cdh-follow-ups { padding: 8px 10px; }
+.cdh-dense.cdh-work-mode .cdh-follow-ups { padding: 0 0 8px; }
+.cdh-dense .cdh-drawer .cdh-tl-item, .cdh-dense .cdh-drawer .cdh-att-item { padding-block: 4px 7px; }
+.cdh-dense .cdh-eigen-work, .cdh-dense .cdh-eigen-source { padding-block: 6px; gap: 4px 9px; }
+.cdh-dense .cdh-eigen-work-name { font-size: var(--cdh-mobile-body); }
+.cdh-dense .cdh-kanban-list { gap: 5px; }
+.cdh-dense .cdh-kanban-col { padding: 3px; }
+.cdh-dense .cdh-deal-card { padding: 0 9px; box-shadow: 0 1px 2px rgb(var(--cdh-shade) / 8%); }
+.cdh-dense .cdh-deal-card.is-selected { box-shadow: inset 0 0 0 1.5px var(--cdh-accent); }
+.cdh-hub-container.cdh-dense button:is(.cdh-dc-name,.cdh-sc-name) { font-size: var(--cdh-mobile-title); line-height: 1.3; }
+.cdh-hub-container.cdh-dense button:is(.cdh-card-edit,.cdh-card-add,.cdh-card-pin) { --cdh-icon-size: 16px; }
+.cdh-dense .cdh-deal-card :is(.cdh-dc-sector-txt,.cdh-dc-stage,.cdh-card-memo) {
+  font-size: var(--cdh-mobile-meta); line-height: 1.35; margin-block: 0;
+}
+.cdh-dense .cdh-dc-subline { margin-top: 0; }
+.cdh-dense .cdh-dc-foot { margin-top: 0; }
+.cdh-dense .cdh-board-search-input::placeholder, .cdh-dense input.cdh-text-input::placeholder { font-size: 13px; }
+
+/* The date always occupies the same central rail slot, even when one side is empty. */
+.cdh-phone.cdh-dense .cdh-cal-rail-track { --pivot: 58px; }
+.cdh-phone.cdh-dense .cdh-cal-rail-track .cdh-cal-card { padding: 6px 7px 5px; gap: 1px; }
+.cdh-phone.cdh-dense .cdh-cal-card .cdh-cc-time { font-size: 11px; }
+.cdh-phone.cdh-dense .cdh-cal-card .cdh-micro-badge { padding-inline: 4px; }
+@container hub (max-width: 379px) {
+  .cdh-phone.cdh-dense .cdh-cal-card .cdh-cc-top { min-height: 34px; align-content: start; }
+}
+.cdh-phone.cdh-dense .cdh-now-day { font-size: 26px; }
+.cdh-phone.cdh-dense .cdh-now-divider { border-radius: 11px; }
+.cdh-hub-container.cdh-dense.cdh-phone .cdh-nav button.cdh-nav-btn {
+  font-size: 11.5px; min-height: 44px; padding-block: 2px; --cdh-icon-size: 17px; gap: 1px;
+}
+.cdh-hub-container.cdh-dense.cdh-phone .cdh-header { padding-block: 2px; }
+.cdh-phone.cdh-dense .cdh-body[data-tab="board"] { gap: 4px; }
+.cdh-phone.cdh-dense .cdh-board-stage-wrap { gap: 3px; }
+.cdh-phone.cdh-dense .cdh-lane-picker { padding: 2px; border-radius: 11px; }
+.cdh-hub-container.cdh-dense.cdh-phone button:is(.cdh-pick-stage,.cdh-choice) { font-size: 12px; line-height: 1.25; }
+.cdh-phone.cdh-dense .cdh-pick-count { font-size: 11.5px; }
+.cdh-phone.cdh-dense .is-phone-list .cdh-kanban-list > * + * { margin-top: 3px; }
+.cdh-phone.cdh-dense .cdh-dc-info { flex: 1 1 0; min-width: 0; }
+.cdh-phone.cdh-dense .cdh-dc-foot:has(.cdh-dc-info) { flex-wrap: nowrap; gap: 3px; }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-dc-subline { gap: 4px; flex-wrap: nowrap; min-width: 0; }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-dc-sector-txt { font-size: 11.5px; min-width: 0; }
+.cdh-phone.cdh-dense .cdh-dc-info :is(.cdh-avatar-sm,.cdh-stage-dot-sm) { flex: none; }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-avatar-sm { width: 16px; height: 16px; font-size: 10.5px; }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-avatar-stack { max-width: 52%; overflow: hidden; }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-space-pill { font-size: 11px; color: var(--cdh-accent); }
+.cdh-phone.cdh-dense .cdh-dc-info .cdh-dc-stage, .cdh-phone.cdh-dense .cdh-dc-info .cdh-card-memo { margin-top: 2px; }
+.cdh-hub-container.cdh-phone.cdh-dense .cdh-dc-info button.cdh-card-action { margin-top: 2px; padding-inline: 5px; }
+.cdh-phone.cdh-dense .cdh-dc-info + .cdh-dc-counts { flex: none; gap: 0; max-width: 55%; justify-content: flex-end; }
+.cdh-hub-container.cdh-phone.cdh-dense .cdh-dc-counts button.cdh-latest:has(.cdh-date-text) {
+  display: grid; grid-template-columns: auto auto; grid-template-rows: auto auto; gap: 0 4px;
+  align-content: center; justify-content: center; font-size: 12px; color: var(--cdh-ink-1);
+}
+.cdh-phone.cdh-dense .cdh-latest .cdh-date-text {
+  grid-column: 1 / -1; font-size: 11px; font-weight: 450; margin: 0; color: var(--cdh-ink-3);
+}
+.cdh-dense .cdh-deal-card .cdh-inline-memo { margin-top: 3px; padding-bottom: 7px; }
+.cdh-phone.cdh-dense .cdh-phone-hit { padding: 1px 10px; }
+.cdh-phone.cdh-dense .cdh-phone-hit .cdh-card-memo { font-size: 12px; }
+.cdh-phone.cdh-dense .cdh-phone-feed summary { min-height: 44px; padding-block: 11px; }
+
+@container hub (min-width: 740px) {
+  .cdh-dense:not(.cdh-phone) .cdh-cal-rail-track .cdh-cal-card {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: auto 1fr auto;
+    column-gap: 6px; row-gap: 0; align-items: center;
+  }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card :is(.cdh-cc-top,.cdh-cc-title) { grid-column: 1 / -1; }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card .cdh-cc-context { grid-area: 3 / 1; margin: 0; min-width: 0; }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card .cdh-cc-context:empty + .cdh-cc-actions { grid-column: 1 / -1; }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card .cdh-cc-actions { grid-area: 3 / 2; margin: 0; }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card .cdh-cc-actions:empty { display: none; }
+  .cdh-dense:not(.cdh-phone) .cdh-cc-place { flex: 1; overflow: hidden; }
+  .cdh-dense:not(.cdh-phone) .cdh-cal-card .cdh-cc-context button { max-width: 100%; }
+  .cdh-dense:not(.cdh-phone) .cdh-metrics-ribbon { padding-block: 0 5px; }
+  .cdh-dense:not(.cdh-phone) .cdh-metric-cell { padding-block: 2px; }
+  .cdh-dense:not(.cdh-phone) .cdh-body[data-tab="board"] { gap: 6px; }
+}
 
 @media (prefers-reduced-transparency: reduce) {
   .cdh-hub-container :is(.cdh-glass-pill,.cdh-drawer,.cdh-toast) { background: var(--cdh-card-bg); backdrop-filter: none; }

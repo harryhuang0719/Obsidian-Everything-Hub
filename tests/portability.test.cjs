@@ -666,6 +666,34 @@ test("follow-up cycle respects DD, active, portfolio, received moves, future mee
   assert.match(projectRadar(p, now, 3).leads[0].reason, /新增 1 篇笔记/);
 });
 
+test("a discarded mobile workspace follows renamed notes, stays vault-mode local, and clears with recent history", () => {
+  const { WorkspaceMemory } = load(component, ios);
+  const store = new Map();
+  const app = { loadLocalStorage: k => structuredClone(store.get(k)), saveLocalStorage: (k, v) => store.set(k, structuredClone(v)) };
+  const open = (mode = "general") => new WorkspaceMemory(app, mode);
+  const old = globalThis.window;
+  globalThis.window = globalThis;
+  try {
+    const first = open();
+    first.state.mobilePlace = { tab: "board", lane: "dd", label: "工作区", top: 420,
+      sheet: { key: "research", desk: true, tab: "materials", top: 137, note: "Draft.md" } };
+    first.movePath("Draft.md", "Research/Reviewed.md");
+    first.flush();
+    const next = open();
+    assert.equal(next.state.mobilePlace.sheet.note, "Research/Reviewed.md");
+    assert.equal(next.state.mobilePlace.sheet.top, 137);
+    assert.equal(open("cdh").state.mobilePlace, undefined);
+    next.movePath("Research/Reviewed.md"); next.flush();
+    assert.equal(open().state.mobilePlace.sheet.note, undefined);
+    assert.equal(open().state.mobilePlace.sheet.key, "research");
+    next.clearRecent(); next.flush();
+    assert.equal(open().state.mobilePlace, undefined);
+  } finally {
+    if (old === undefined) delete globalThis.window;
+    else globalThis.window = old;
+  }
+});
+
 test("local history keeps favorites through clear, rename and restart, without mutating stored board filters", () => {
   const { WorkspaceMemory, clearFilters } = load(component, win);
   const store = new Map();

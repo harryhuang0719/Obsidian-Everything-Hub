@@ -1,6 +1,7 @@
 import { App, Notice } from "obsidian";
+import type { DetailTab, TabId } from "./HubView";
 import type { BoardFilters, BoardSort } from "./board";
-import type { BoardStage, SearchFilter, VaultMode } from "./types";
+import type { BoardStage, SearchFilter, SpaceId, VaultMode } from "./types";
 
 export interface BoardPosition {
   left: number;
@@ -28,8 +29,23 @@ export interface BoardPreset {
   lane?: BoardStage;
 }
 
+/** Only enough to rebuild a discarded mobile Hub. The live leaf is always preferred. */
+export interface MobilePlace {
+  tab: TabId;
+  label: string;
+  top: number;
+  lane?: BoardStage;
+  archive: "capture" | "queue" | "history";
+  space: SpaceId | "CodingDaily";
+  activity: boolean;
+  agenda: "all" | "upcoming" | "pending" | "actions";
+  date: string | null;
+  sheet?: { key: string; tab: DetailTab; top: number; desk: boolean; note?: string };
+}
+
 interface WorkspaceState {
   home?: "today" | "board";
+  mobilePlace?: MobilePlace;
   board?: BoardResume;
   search?: { filter: SearchFilter; page: number; top: number };
   recent: Array<{ kind: "project" | "note"; id: string; at: number }>;
@@ -98,6 +114,8 @@ export class WorkspaceMemory {
   movePath(from: string, to?: string): void {
     const { favorites, edited, recent } = this.state;
     let changed = false;
+    const sheet = this.state.mobilePlace?.sheet;
+    if (sheet?.note === from) { sheet.note = to; changed = true; }
     for (const paths of [favorites, edited]) {
       const i = paths.indexOf(from);
       if (i < 0) continue;
@@ -133,6 +151,7 @@ export class WorkspaceMemory {
     this.state.recent = [];
     this.state.edited = [];
     delete this.state.search;
+    delete this.state.mobilePlace;
     this.schedule();
   }
 

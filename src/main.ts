@@ -6,6 +6,7 @@ import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
 import { watchMobileEditing } from "./mobileEditing";
+import { MobileHome } from "./mobileHome";
 import { ProjectNoteModal } from "./ProjectNoteModal";
 import { AssignNoteModal } from "./AssignNoteModal";
 import { canAssignNote } from "./noteAssignment";
@@ -43,6 +44,8 @@ export default class CdhDealHubPlugin extends Plugin {
   public activity!: ProjectActivity;
   public meetings!: MeetingArchive;
   private workspaceMemory?: WorkspaceMemory;
+  public mobileHome?: MobileHome;
+  private showingHub?: Promise<DealHubView | null>;
   public calendarData: CalendarFetchResult = { events: [], error: null, fetchedAt: 0 };
   private pendingFiles = new Set<TFile>();
   private removedPaths = new Set<string>();
@@ -106,12 +109,13 @@ export default class CdhDealHubPlugin extends Plugin {
       }
     }));
 
+    if (mobile) this.mobileHome = new MobileHome(this);
     this.registerView(VIEW_TYPE_HUB, (leaf) => new DealHubView(leaf, this));
     if (!mobile) this.registerView(VIEW_TYPE_RADAR, (leaf) => new ContextRadarView(leaf, this));
 
     // Left Ribbon icons (prominent one-click entries)
     this.addRibbonIcon("layout-dashboard", mobile ? "打开工作台" : `打开工作台 (${shortcut("D")})`, () => {
-      this.activateHubView();
+      this.openHome();
     });
     this.addRibbonIcon("upload-cloud", mobile ? "收集到 Inbox" : `上传归档 (${shortcut("U")})`, () => {
       this.openIntakeModal();
@@ -150,7 +154,7 @@ export default class CdhDealHubPlugin extends Plugin {
       name: "打开工作台 (Deal Hub / Everything Hub)",
       hotkeys: [{ modifiers: ["Mod", "Shift"], key: "d" }],
       callback: () => {
-        this.activateHubView();
+        this.openHome();
       },
     });
 
@@ -213,6 +217,7 @@ export default class CdhDealHubPlugin extends Plugin {
         await this.devices.load(this.settings);
         if (this.closed) return;
       }
+      this.mobileHome?.start();
       this.updateHubLabel();
       void this.reindexAll();
       void this.refreshSources();
@@ -337,6 +342,7 @@ export default class CdhDealHubPlugin extends Plugin {
   }
 
   onunload(): void {
+    this.mobileHome?.dispose();
     if (this.flushTimer) window.clearTimeout(this.flushTimer);
     this.closed = true;
     this.pendingFiles.clear();
@@ -772,6 +778,8 @@ export default class CdhDealHubPlugin extends Plugin {
     });
     this.registerEvent(workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile)) return;
+      if (this.mobileHome) menu.addItem(item => item.setIcon("corner-up-left").setTitle("返回 Hub 工作台")
+        .onClick(() => this.mobileHome?.back()));
       if (file.extension === "md" && canAssignNote(this, file)) menu.addItem(item => item.setIcon("folder-input").setTitle("归入项目…")
         .onClick(() => this.assignNote({ file })));
       const project = this.projectForNote(file);
@@ -792,16 +800,28 @@ export default class CdhDealHubPlugin extends Plugin {
     new QuickEntityModal(this).open();
   }
 
-  public async activateHubView(): Promise<DealHubView | null> {
-    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB);
-    if (existing.length > 0) {
-      await this.app.workspace.revealLeaf(existing[0]);
-      return existing[0].view as DealHubView;
+  public activateHubView(): Promise<DealHubView | null> {
+    // Ribbon, command, return button and startup may all race the same async tab creation.
+    return this.showingHub ??= this.revealHub().finally(() => { this.showingHub = undefined; });
+  }
+
+  private async revealHub(): Promise<DealHubView | null> {
+    if (this.closed) return null;
+    const workspace = this.app.workspace;
+    const existing = workspace.getLeavesOfType(VIEW_TYPE_HUB);
+    let leaf = this.mobileHome?.preferred(existing) ?? existing[0];
+    if (!leaf) {
+      leaf = workspace.getLeaf("tab");
+      await leaf.setViewState({ type: VIEW_TYPE_HUB, active: true });
     }
-    const leaf = this.app.workspace.getLeaf("tab");
-    await leaf.setViewState({ type: VIEW_TYPE_HUB, active: true });
-    this.app.workspace.revealLeaf(leaf);
-    return leaf.view as DealHubView;
+    await workspace.revealLeaf(leaf);
+    if (!this.closed && workspace.activeLeaf !== leaf) workspace.setActiveLeaf(leaf, { focus: true });
+    return !this.closed && leaf.view instanceof DealHubView ? leaf.view : null;
+  }
+
+  private openHome(): void {
+    if (this.mobileHome) void this.mobileHome.back();
+    else void this.activateHubView();
   }
 
   public async activateRadarView(): Promise<ContextRadarView | null> {

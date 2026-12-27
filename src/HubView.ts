@@ -5,7 +5,7 @@ import { FollowUpView } from "./FollowUpView";
 import { ActivityFeed } from "./ActivityFeed";
 import { eigenHeadline, eigenUpdates } from "./eigen";
 import { MeetingReviewModal, pendingMeeting, reviewLabel } from "./meetingArchive";
-import type { BoardPosition, BoardPreset } from "./workspaceMemory";
+import type { BoardPosition, BoardPreset, MobilePlace } from "./workspaceMemory";
 import { WorkspaceTools } from "./workspaceTools";
 import { focusMeeting, projectRadar, renderWeek } from "./workday";
 import { renderEigenDesk, renderEigenDigest } from "./EigenDesk";
@@ -53,7 +53,7 @@ export const VIEW_TYPE_HUB = "cdh-deal-hub-view";
 
 export type TabId = "today" | "board" | "agenda" | "search" | "team" | "archive";
 type BoardSubMode = "kanban" | "sectors";
-type DetailTab = "notes" | "files" | "updates" | "review" | "timeline" | "materials";
+export type DetailTab = "notes" | "files" | "updates" | "review" | "timeline" | "materials";
 type ArchiveFeedFilter = "all" | "owner" | "attachments" | "review" | "eigen" | "quant" | "deals";
 
 const INITIAL_SEARCH: SearchFilter = {
@@ -264,6 +264,9 @@ export class DealHubView extends ItemView {
   private pendingBoardRestore = false;
   private searchPage = 1;
   private searchTop = 0;
+  private pendingPlace?: MobilePlace;
+  private lastBodyTop = 0;
+  private lastSheetTop = 0;
   private positionTimer?: number;
   private tabTops = new Map<TabId, number>();
   private agendaScope: "all" | "upcoming" | "pending" | "actions" = "all";
@@ -338,6 +341,7 @@ export class DealHubView extends ItemView {
     container.addClass("cdh-hub-container");
     container.toggleClass("cdh-mobile", mobile);
     container.toggleClass("cdh-phone", phone);
+    container.toggleClass("cdh-dense", this.plugin.mobileHome?.dense === true);
     this.rootEl = container;
     const pref = this.app.loadLocalStorage?.("cdh-deal-hub:display");
     this.compact = pref?.compact === true;
@@ -379,7 +383,11 @@ export class DealHubView extends ItemView {
     }));
     this.stopEditing = watchMobileEditing(container, "hub");
     const remember = (event: Event) => {
-      if (mobile && event.type === "scroll") this.lastScroll = performance.now();
+      if (mobile && event.type === "scroll") {
+        this.lastScroll = performance.now();
+        if (event.target === this.bodyEl) this.lastBodyTop = this.bodyEl.scrollTop;
+        if (event.target === this.drawerEl) this.lastSheetTop = this.drawerEl.scrollTop;
+      }
       if ((this.activeTab !== "board" && this.activeTab !== "search") || this.selectedCompanyKey) return;
       const el = event.target as HTMLElement;
       if (el.closest(".cdh-cal-section") || !this.bodyEl.contains(el)) return;
@@ -408,6 +416,11 @@ export class DealHubView extends ItemView {
 
     this.registerEvent(
       this.engine.on("index-updated", (changed?: ReadonlySet<string>) => {
+        if (this.pendingPlace && this.engine.isMetadataReady) {
+          this.updateStatusBadge();
+          this.restoreMobilePlace(this.pendingPlace);
+          return;
+        }
         // The index keeps unchanged entities by identity. Reuse only their visible
         // card nodes during a metadata-only batch, never across preference changes.
         if (!changed || !this.engine.isMetadataReady || this.activeTab !== "board") this.changedCompanies = undefined;
@@ -473,12 +486,14 @@ export class DealHubView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.plugin.mobileHome?.remember(this);
     this.desk?.dispose();
     this.desk = undefined;
     this.cancelTouchMove?.();
-    this.captureWorkspace();
+    if (!mobile) this.captureWorkspace();
     this.plugin.work.flush();
     const win = this.rootEl.ownerDocument.defaultView!;
+    if (this.positionTimer !== undefined) win.clearTimeout(this.positionTimer);
     this.stopEditing?.();
     this.panelObserver?.disconnect();
     for (const form of this.archiveForms.values()) form.dispose();
@@ -491,6 +506,68 @@ export class DealHubView extends ItemView {
     this.railObserver?.disconnect();
     this.snippets?.disconnect();
     this.engine.setSearchUsage(this, "", false);
+  }
+
+  public setMobileDensity(dense: boolean): void {
+    this.rootEl.toggleClass("cdh-dense", dense);
+    if (this.activeTab === "board" && phone) {
+      const top = this.bodyEl.scrollTop;
+      this.renderBoardContentOnly();
+      this.bodyEl.scrollTop = top;
+    }
+  }
+
+  /** Keep only navigation data. Opening a different note must never retarget
+   * the return button to that note's project. */
+  public rememberMobilePlace(): void {
+    if (!this.renderedTab || !this.engine.isMetadataReady || this.viewMode !== this.plugin.getVaultMode() || this.pendingPlace) return;
+    const memory = this.plugin.work;
+    const visible = !!this.rootEl.clientWidth;
+    if (visible) {
+      this.lastBodyTop = this.bodyEl.scrollTop;
+      this.lastSheetTop = this.drawerEl.scrollTop;
+    }
+    // On a phone the old pane can already be display:none when the active
+    // leaf changes. Flush filters synchronously instead of losing a fast exit.
+    this.captureWorkspace(visible);
+    const key = this.selectedCompanyKey;
+    const label = this.desk ? "工作区" : key ? "项目档案" : this.rootEl.querySelector(".cdh-nav-btn.is-active")?.textContent ?? "";
+    memory.state.mobilePlace = {
+      tab: this.activeTab, label, lane: this.phoneLane, archive: this.archiveSection,
+      space: this.phoneSpace, activity: this.spaceActivity, agenda: this.agendaScope, date: this.agendaSelectedDate,
+      top: this.lastBodyTop,
+      sheet: key ? { key, tab: this.detailTab, desk: !!this.desk, note: this.desk?.path,
+        top: this.lastSheetTop } : undefined,
+    };
+    memory.schedule();
+  }
+
+  public restoreMobilePlace(place: MobilePlace): void {
+    if (!this.engine.isMetadataReady) { this.pendingPlace = place; return; }
+    this.pendingPlace = undefined;
+    this.activeTab = place.tab;
+    this.phoneLane = place.lane;
+    this.agendaScope = place.agenda;
+    this.agendaSelectedDate = place.date;
+    this.archiveSection = place.archive;
+    this.phoneSpace = place.space;
+    this.spaceActivity = place.activity;
+    const state = this.plugin.work.state;
+    if (place.tab === "search" && state.search) {
+      this.filter = { ...state.search.filter };
+      this.searchPage = state.search.page;
+      this.searchTop = state.search.top;
+    }
+    if (place.tab === "board") this.pendingBoardRestore = !!state.board;
+    this.updateNavActive();
+    this.renderBody();
+    this.bodyEl.scrollTop = place.top;
+    const sheet = place.sheet;
+    if (!sheet || !this.engine.getCompany(sheet.key)) return;
+    // Recreate only the companion pane. Starting its editor would immediately
+    // switch away from the Hub the user just asked to see.
+    this.selectProject(sheet.key, sheet.tab, sheet.desk ? this.makeDesk(sheet.key, sheet.note) : undefined);
+    this.drawerEl.scrollTop = sheet.top;
   }
 
   private restoreWorkspace(): void {
@@ -509,19 +586,21 @@ export class DealHubView extends ItemView {
     this.pendingBoardRestore = true;
   }
 
-  private captureWorkspace(): void {
+  private captureWorkspace(visible = true): void {
     if (this.positionTimer !== undefined) window.clearTimeout(this.positionTimer);
     this.positionTimer = undefined;
     if (!this.bodyEl || !this.engine.isMetadataReady || this.plugin.getVaultMode() !== this.viewMode) return;
     const work = this.plugin.work;
+    const top = visible ? this.bodyEl.scrollTop : this.lastBodyTop;
     if (this.renderedTab === "board" && !this.pendingBoardRestore) {
-      work.state.board = { ...this.boardPosition(), top: this.bodyEl.scrollTop, filters: { ...this.boardFilters },
+      const { left, tops } = !visible && work.state.board ? work.state.board : this.boardPosition();
+      work.state.board = { left, tops, top, filters: { ...this.boardFilters },
         pages: [...this.laneLimits], mode: this.boardSubMode, eigenRecent: this.eigenRecent,
         sector: this.heatmapSelectedSector, subsector: this.heatmapSelectedSubsector };
       work.schedule();
     } else if (this.renderedTab === "search") {
-      this.searchTop = this.bodyEl.scrollTop;
-      work.state.search = { filter: { ...this.filter }, page: this.searchPage, top: this.searchTop };
+      this.searchTop = top;
+      work.state.search = { filter: { ...this.filter }, page: this.searchPage, top };
       work.schedule();
     }
   }
@@ -640,6 +719,8 @@ export class DealHubView extends ItemView {
   }
 
   public switchTab(tab: TabId): void {
+    this.pendingPlace = undefined;
+    this.lastBodyTop = 0;
     this.closeCompanyDrawer();
     if (tab !== this.activeTab) {
       this.captureWorkspace();
@@ -686,13 +767,17 @@ export class DealHubView extends ItemView {
     if (!this.engine.getCompany(key) || !this.engine.isMetadataReady) { new Notice("项目已变化，请刷新索引后重试。"); return; }
     if (this.desk?.key === key) return;
     this.captureWorkspace();
-    const desk = new ProjectDesk(this.plugin, this.leaf, key, {
+    const desk = this.makeDesk(key, preferred);
+    this.selectProject(key, "notes", desk);
+    desk.start();
+  }
+
+  private makeDesk(key: string, preferred?: string): ProjectDesk {
+    return new ProjectDesk(this.plugin, this.leaf, key, {
       back: () => this.openCompanyDrawer(key), close: () => this.closeCompanyDrawer(),
       assign: () => this.plugin.assignNote({ key }), relations: () => this.plugin.showRelationships(key),
       copy: link => this.copyLink(link, "笔记链接已复制"), original: path => void this.openNoteFile(path, true),
     }, preferred);
-    this.selectProject(key, "notes", desk);
-    desk.start();
   }
 
   public openCompanyDrawer(companyKey: string, tab: DetailTab = "notes"): void {
@@ -723,7 +808,7 @@ export class DealHubView extends ItemView {
     this.syncDrawerMode();
     this.panelObserver?.observe(this.rootEl);
     this.renderDrawer();
-    this.drawerEl.scrollTop = 0;
+    this.lastSheetTop = this.drawerEl.scrollTop = 0;
     this.drawerEl.querySelector<HTMLElement>(desk ? ".cdh-desk-back" : ".cdh-drawer-close")?.focus({ preventScroll: true });
     if (this.detailTab !== "notes") this.revealLibrary();
     this.syncSelectedCardHighlight();
@@ -4392,7 +4477,13 @@ export class DealHubView extends ItemView {
     setIcon(pinBtn, "star");
     pinBtn.addEventListener("click", () => void this.togglePin(comp, pinBtn));
     const stream = this.plugin.getVaultMode() === "general" && ["Quant", "Eigen", "Coding"].includes(comp.primarySpace);
-    const subLine = card.createDiv({ cls: "cdh-dc-subline" });
+    const twoRows = phone && this.plugin.mobileHome?.dense && this.activeTab === "board";
+    const info = twoRows ? card.createDiv({ cls: "cdh-dc-info" }) : card;
+    const subLine = info.createDiv({ cls: "cdh-dc-subline" });
+    if (twoRows) {
+      if (this.plugin.getVaultMode() === "general") this.renderSpacePill(subLine, comp.primarySpace);
+      else this.renderAvatarStack(subLine, comp.members);
+    }
     if (!stream) subLine.createSpan({
       text: comp.subsector ? `${comp.sector} · ${comp.subsector}` : comp.sector,
       cls: "cdh-dc-sector-txt",
@@ -4414,18 +4505,19 @@ export class DealHubView extends ItemView {
     const action = this.plugin.settings.followUps[comp.key]?.[0];
     if (action && !action.completedAt) {
       const today = localDay();
-      const next = card.createEl("button", { cls: `cdh-card-action ${action.due && action.due < today ? "is-overdue" : ""}`,
+      const next = info.createEl("button", { cls: `cdh-card-action ${action.due && action.due < today ? "is-overdue" : ""}`,
         attr: { title: action.text } });
       addSvgIcon(next, "circle", "cdh-xxs-svg");
       next.createSpan({ text: dueLabel(action.due, today), cls: "cdh-action-when" });
       next.createSpan({ text: action.text, cls: "cdh-action-what" });
       next.addEventListener("click", e => { e.stopPropagation(); this.openCompanyDrawer(comp.key); });
-    } else if (memo) card.createDiv({ text: memo, cls: "cdh-card-memo", attr: { title: memo } });
-    else if (summary && summary !== comp.name) card.createDiv({ text: summary, cls: "cdh-dc-stage", attr: { title: summary } });
+    } else if (memo) info.createDiv({ text: memo, cls: "cdh-card-memo", attr: { title: memo } });
+    else if (summary && summary !== comp.name) info.createDiv({ text: summary, cls: "cdh-dc-stage", attr: { title: summary } });
 
     const foot = card.createDiv({ cls: "cdh-dc-foot" });
     if (mobile && this.activeTab === "board") this.addMoveGrip(foot, card, comp);
-    if (eigenLane && comp.primarySpace === "Eigen") {
+    if (twoRows) foot.appendChild(info);
+    else if (eigenLane && comp.primarySpace === "Eigen") {
       add.className = "cdh-link-btn cdh-eigen-add";
       add.createSpan({ text: "行动" });
       foot.appendChild(add);
@@ -4461,7 +4553,7 @@ export class DealHubView extends ItemView {
       aStat.createSpan({ text: String(comp.attachmentCount) });
     }
     const recent = comp.latestDate.startsWith(String(new Date().getFullYear()));
-    counts.createSpan({ text: recent ? comp.latestDate.slice(5) : comp.latestDate.slice(2).replaceAll("-", "/"), cls: "cdh-date-text", attr: { title: comp.latestDate } });
+    (twoRows ? nStat : counts).createSpan({ text: recent ? comp.latestDate.slice(5) : comp.latestDate.slice(2).replaceAll("-", "/"), cls: "cdh-date-text", attr: { title: comp.latestDate } });
   }
 
   private jumpToSearch(partial: Partial<SearchFilter>): void {
@@ -4477,7 +4569,8 @@ export class DealHubView extends ItemView {
       new Notice(`找不到文件：${path}`);
       return false;
     }
-    this.captureWorkspace();
+    if (mobile) this.rememberMobilePlace();
+    else this.captureWorkspace();
     try {
       if (mobile) await this.plugin.openMobileNote(file, newTab);
       else await this.app.workspace.getLeaf(newTab ? "tab" : "split").openFile(file);

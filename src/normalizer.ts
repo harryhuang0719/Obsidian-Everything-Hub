@@ -1,5 +1,5 @@
 import { CachedMetadata, TFile } from "obsidian";
-import { TEAM_SYNC_PATH } from "./runtime";
+import { DASHBOARD_ROOT, PROJECT_IMAGES, TEAM_SYNC_PATH } from "./runtime";
 import type { VaultProfile } from "./vaultProfile";
 import {
   AttachmentRecord,
@@ -21,7 +21,7 @@ const IGNORED_TOP_PREFIXES = [
   "19---",
   "29---",
   "39---",
-  "2. Deal Dashboard/",
+  DASHBOARD_ROOT,
   "CDH Team/00-System/",
   "CDH Team/01-Test/",
   "CDH Team/05---",
@@ -585,7 +585,7 @@ const ATTACHMENT_EXTS = new Set(["pdf", "docx", "doc", "pptx", "ppt", "xlsx", "x
 
 export function parseAttachmentRecord(file: TFile, profile: VaultProfile): AttachmentRecord | null {
   const ext = file.extension.toLowerCase();
-  if (!ATTACHMENT_EXTS.has(ext)) return null;
+  if (!ATTACHMENT_EXTS.has(ext) && !PROJECT_IMAGES.has(ext)) return null;
   if (shouldIgnorePath(file.path)) return null;
 
   const direct = profile.isDirect(file.path);
@@ -595,6 +595,9 @@ export function parseAttachmentRecord(file: TFile, profile: VaultProfile): Attac
   const companyDisplay = direct ? profile.directProject : profile.canonicalCompany(extractCompanyFromPath(file.path, bucket, space));
   const companyKey = companyDisplay ? makeCompanyKey(companyDisplay) : "";
 
+  // Inbox photos already have a lightweight queue entry. Avoid retaining
+  // an attachment record for every unrelated screenshot in the vault.
+  if (!companyKey && PROJECT_IMAGES.has(ext)) return null;
   return {
     path: file.path,
     name: file.name,

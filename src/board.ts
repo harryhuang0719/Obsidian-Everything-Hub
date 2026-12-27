@@ -7,7 +7,7 @@ export const SORT_LABELS = {
 };
 export const SCOPE_LABELS = {
   all: "全部项目", actions: "有待办", due: "今天与逾期", changes: "未读动态", teammates: "成员新动态", later: "稍后处理",
-  pinned: "已置顶", memo: "有备忘", review: "待复核", files: "有附件", quiet: "14 天未跟进", week: "近 7 天更新",
+  pinned: "已置顶", memo: "有备忘", review: "待复核", files: "有附件", quiet: "需要跟进", week: "近 7 天更新", moved: "手动调整阶段",
 };
 export type BoardSort = keyof typeof SORT_LABELS;
 export type BoardScope = keyof typeof SCOPE_LABELS;
@@ -29,17 +29,33 @@ export function hasCriteria(f: BoardFilters): boolean {
   return !!f.query.trim() || f.member !== "all" || f.space !== "all" || f.sector !== "all" || f.scope !== "all";
 }
 
-export function isQuiet(c: CompanyEntity, stage: BoardStage, now: number, mode: VaultMode, plugin: CdhDealHubPlugin): boolean {
-  const cutoff = now - 14 * 86400_000;
-  if (c.latestDateMs >= cutoff) return false;
-  if (plugin.settings.followUps[c.key]?.some(a => a.completedAt >= cutoff || (!a.completedAt && a.due))) return false;
-  if (plugin.calendarData.events.some(e => !e.isPast && e.matchedCompany?.key === c.key)) return false;
-  if (mode === "cdh") return stage === "active" || stage === "dd";
-  // Historical sourcing files are not an outstanding task in a personal vault.
-  return stage !== "dropped" && !(stage === "active" && c.primaryBucket === "pipeline" && c.latestDateMs < now - 90 * 86400_000);
+export function followUpDays(mode: VaultMode, stage: BoardStage): number {
+  if (mode === "general") return 14;
+  return stage === "dd" ? 7 : stage === "portfolio" ? 30 : 14;
 }
 
-function matches(c: CompanyEntity, stage: BoardStage, f: BoardFilters, terms: string[], pinned: boolean, plugin: CdhDealHubPlugin, now: number, mode: VaultMode): boolean {
+/** Use the same exclusions in the brief, agenda and board, including a
+ * recent change of stage or an already scheduled call on another device. */
+export function quietProjects(plugin: CdhDealHubPlugin, now: number) {
+  const mode = plugin.getVaultMode();
+  const recentStages = new Map<string, number>();
+  for (const { key, at } of plugin.work.state.stages) {
+    if (!recentStages.has(key)) recentStages.set(key, at);
+  }
+  const scheduled = new Set<string>();
+  for (const event of plugin.calendarData.events) {
+    if (event.matchedCompany && event.endMs > now) scheduled.add(event.matchedCompany.key);
+  }
+  return (c: CompanyEntity, stage: BoardStage): boolean => {
+    if (stage === "dropped" || stage === "sourcing" || scheduled.has(c.key)) return false;
+    const cutoff = now - followUpDays(mode, stage) * 86400_000;
+    if (c.latestDateMs >= cutoff || (recentStages.get(c.key) ?? 0) >= cutoff) return false;
+    if (mode === "general" && stage === "active" && c.primaryBucket === "pipeline" && c.latestDateMs < now - 90 * 86400_000) return false;
+    return !plugin.settings.followUps[c.key]?.some(a => a.completedAt >= cutoff || (!a.completedAt && a.due));
+  };
+}
+
+function matches(c: CompanyEntity, stage: BoardStage, f: BoardFilters, terms: string[], pinned: boolean, plugin: CdhDealHubPlugin, now: number): boolean {
   if (f.stage && stage !== f.stage) return false;
   if (f.sector !== "all" && c.sector !== f.sector) return false;
   if (f.space !== "all" && !c.spaces.includes(f.space)) return false;
@@ -48,7 +64,7 @@ function matches(c: CompanyEntity, stage: BoardStage, f: BoardFilters, terms: st
   if (f.scope === "memo" && !plugin.getCompanyMemo(c.key)) return false;
   if (f.scope === "review" && !c.needsReviewCount) return false;
   if (f.scope === "files" && !c.attachmentCount) return false;
-  if (f.scope === "quiet" && !isQuiet(c, stage, now, mode, plugin)) return false;
+  if (f.scope === "moved" && !Object.hasOwn(plugin.settings.stageOverrides, c.key)) return false;
   if (f.scope === "later" && !plugin.activity.later.has(c.key)) return false;
   if (f.scope === "week" && c.latestDateMs < now - 7 * 86400_000) return false;
   if (terms.length) {
@@ -76,6 +92,7 @@ export function buildBoard(plugin: CdhDealHubPlugin, mode: VaultMode, filters: B
   const followUps = plugin.settings.followUps;
   const recent = now - 90 * 86400_000;
   const terms = filters.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const quiet = filters.scope === "quiet" ? quietProjects(plugin, now) : null;
   const pinned = new Set(plugin.settings.pinnedCompanies);
   const stages = getBoardStageOrder(mode);
   const lanes = new Map(stages.map((stage) => [stage, { visible: 0, total: 0, items: [] as CompanyEntity[] }]));
@@ -104,7 +121,7 @@ export function buildBoard(plugin: CdhDealHubPlugin, mode: VaultMode, filters: B
         return filters.member === "all" || filters.member === "cross" || filters.member === item.member;
       })) continue;
     }
-    if (!matches(c, stage, filters, terms, pin, plugin, now, mode)) continue;
+    if ((quiet && !quiet(c, stage)) || !matches(c, stage, filters, terms, pin, plugin, now)) continue;
     lane.items.push(c);
     count++;
   }

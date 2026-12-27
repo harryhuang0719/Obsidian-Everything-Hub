@@ -121,11 +121,14 @@ export class ActivityFeed {
         if (this.plugin.activity.later.get(company.key)?.some(item => item.path === n.path)) continue;
         note = n;
       }
-      if (note) latest.push({ company, note });
+      if (!note || (latest.length === 5 && note.mtime <= latest[4].note.mtime)) continue;
+      let slot = latest.length;
+      while (slot && latest[slot - 1].note.mtime < note.mtime) slot--;
+      latest.splice(slot, 0, { company, note });
+      if (latest.length > 5) latest.pop();
     }
     host.createDiv({ cls: "cdh-day-clear", text: latest.length ? "暂无未读动态。以下为近 7 天更新的项目笔记。" : "暂无未读动态。新增资料会显示在这里。" });
-    latest.sort((a, b) => b.note.mtime - a.note.mtime);
-    for (const { company, note } of latest.slice(0, 5)) {
+    for (const { company, note } of latest) {
       this.renderItem(host, { company, item: { path: note.path, mtime: note.mtime, label: note.title,
         member: note.member, added: false, attachment: false } }, null, false);
     }

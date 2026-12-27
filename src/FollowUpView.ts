@@ -38,18 +38,19 @@ export class FollowUpView {
     return entries.sort((a, b) => compareActions(a.action, b.action));
   }
 
-  start(key: string, source?: ActionSource): boolean {
+  start(key: string, source?: ActionSource, suggestion?: string): boolean {
     const draft = this.drafts.get(key);
     if (draft) {
-      if (!source || (draft.source?.path === source.path && draft.source.mtime === source.mtime)) return true;
-      new Notice("该项目还有行动草稿，请先保存或取消，再转为行动。");
+      if (!source && !suggestion) return true;
+      if (source && draft.source?.path === source.path && draft.source.mtime === source.mtime) return true;
+      new Notice("已保留这个项目的行动草稿，请先保存或取消。");
       return false;
     }
     const existing = source && this.plugin.settings.followUps[key]?.find(a =>
       !a.completedAt && a.source?.path === source.path && a.source.mtime === source.mtime);
     this.drafts.set(key, {
-      previous: existing, source, fromUpdate: !!source,
-      text: existing?.text ?? (source ? `跟进：${source.label}`.slice(0, 300) : ""),
+      previous: existing, source, fromUpdate: !!source && !suggestion,
+      text: existing?.text ?? (suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300),
       due: existing?.due ?? localDay(),
     });
     if (existing) new Notice("该版本已有待办，已打开原行动。");
@@ -103,13 +104,7 @@ export class FollowUpView {
       host.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
     });
     const edit = (action: FollowUp) => {
-      const current = this.drafts.get(key);
-      if (current && current.previous !== action) {
-        new Notice("请先保存或取消正在编辑的行动。");
-      } else if (!current) {
-        this.drafts.set(key, { previous: action, text: action.text, due: action.due, source: action.source });
-        this.renderProject(host, company);
-      }
+      if (this.edit(key, action.id)) this.renderProject(host, company);
       host.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
     };
     if (draft) this.renderEditor(host, key, draft, () => {
@@ -214,16 +209,23 @@ export class FollowUpView {
     }
   }
 
-  renderDue(parent: HTMLElement): void {
-    const today = localDay();
-    const active = this.entries().filter(({ action }) => !action.completedAt && action.due && action.due <= today);
-    const head = parent.createDiv({ cls: "cdh-fb-head" });
-    head.createSpan({ cls: "cdh-block-title", text: "优先处理" });
-    head.createEl("button", { cls: "cdh-link-btn", text: "全部行动" }).addEventListener("click", this.openAgenda);
-    if (!active.length) {
-      parent.createDiv({ cls: "cdh-day-clear", text: "今天没有到期或逾期的行动。" });
-      return;
+  edit(key: string, id: string): boolean {
+    const item = this.plugin.settings.followUps[key]?.find(a => a.id === id);
+    if (!item) { new Notice("行动已变更，请刷新档案。"); return false; }
+    const current = this.drafts.get(key);
+    if (current && current.previous !== item) {
+      new Notice("请先保存或取消正在编辑的行动。");
+      return false;
     }
+    if (!current) this.drafts.set(key, { previous: item, text: item.text, due: item.due, source: item.source });
+    return true;
+  }
+
+  renderDue(parent: HTMLElement, active: Entry[]): void {
+    if (!active.length) return;
+    const head = parent.createDiv({ cls: "cdh-fb-head" });
+    head.createSpan({ cls: "cdh-block-title", text: `优先处理 · ${active.length}` });
+    head.createEl("button", { cls: "cdh-link-btn", text: "全部行动" }).addEventListener("click", this.openAgenda);
     const list = parent.createDiv({ cls: "cdh-action-list" });
     renderBatch(list, active, 5, item => this.renderRow(list, item, () => this.openProject(item.key)));
   }

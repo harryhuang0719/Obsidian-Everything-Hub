@@ -1,6 +1,6 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, setIcon } from "obsidian";
 import type { WorkspaceLeaf } from "obsidian";
-import { CalendarFetchResult, fetchMacCalendarEvents } from "./calendarService";
+import { CalendarFetchResult, fetchMacCalendarEvents, relinkMacEvents } from "./calendarService";
 import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
@@ -79,7 +79,11 @@ export default class CdhDealHubPlugin extends Plugin {
       else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
       // The first snapshot can arrive before indexing finishes. Resolve links
       // against the final entities in the same render batch, without disk I/O.
-      if (!macCalendar && this.calendarData.fetchedAt) {
+      if (this.feed.readsMac && this.calendarData.events.length) {
+        const rematched = relinkMacEvents(this.calendarData.events, this.engine, changed);
+        this.meetings.apply(this.calendarData.events, this.engine);
+        if (rematched && this.feed.publishing && this.getVaultMode() === "general") void this.feed.publish(this.calendarData);
+      } else if (!macCalendar && this.calendarData.fetchedAt) {
         const linked = this.feed.relink(this.engine);
         if (linked) {
           this.calendarData = linked;
@@ -192,17 +196,24 @@ export default class CdhDealHubPlugin extends Plugin {
       void this.reindexAll();
       void this.refreshSources();
       const foreground = () => {
-        if (document.hidden || this.closed || !this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
+        if (document.hidden || this.closed) return;
+        this.scheduleChanges();
+        if (!this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).length) return;
         if (Date.now() - this.lastRefresh > (mobile ? 5000 : 60_000)) void this.refreshSources();
         else if (this.devices.stageOnly) this.scheduleIncoming();
       };
-      this.registerDomEvent(document, "visibilitychange", foreground);
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (document.hidden) this.workspaceMemory?.flush();
+        else foreground();
+      });
       this.registerDomEvent(window, "focus", foreground);
       this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
         if (leaf?.view.getViewType() === VIEW_TYPE_HUB) foreground();
       }));
       this.registerInterval(window.setInterval(() => {
-        if (this.closed || (mobile && (document.hidden || this.app.workspace.activeLeaf?.view.getViewType() !== VIEW_TYPE_HUB))) return;
+        if (this.closed || (mobile && this.app.workspace.activeLeaf?.view.getViewType() !== VIEW_TYPE_HUB)) return;
+        // An authorized Mac publisher still needs its heartbeat when minimized.
+        if (document.hidden && !this.feed.publishing) return;
         if (mobile || Date.now() - this.lastRefresh >= 295_000) void this.refreshSources();
         else void this.pullDevices(this.devices.stageOnly);
       }, 60_000));
@@ -212,7 +223,13 @@ export default class CdhDealHubPlugin extends Plugin {
       }
     });
 
-    // Incremental watchers
+    // File-open is a weaker signal than a real editor change. Never retain editor contents.
+    this.registerEvent(this.app.workspace.on("editor-change", (_editor, info) => {
+      const file = info.file;
+      if (file && !this.isSyncFile(file.path) && this.engine.getNote(file.path) && this.work.edited(file.path)) {
+        this.engine.trigger("recents-updated");
+      }
+    }));
     this.registerEvent(this.app.workspace.on("file-open", file => {
       if (!file || file.extension !== "md") return;
       const note = this.engine.getNote(file.path);
@@ -239,7 +256,7 @@ export default class CdhDealHubPlugin extends Plugin {
       this.app.vault.on("delete", (file: TAbstractFile) => {
         if (this.isSyncFile(file.path)) return;
         this.activity.movePath(file.path);
-        this.workspaceMemory?.movePath(file.path);
+        this.work.movePath(file.path);
         this.meetings.movePath(file.path);
         if (file instanceof TFile) this.queueRemoval(file.path);
       })
@@ -251,7 +268,7 @@ export default class CdhDealHubPlugin extends Plugin {
           return;
         }
         this.activity.movePath(oldPath, file.path);
-        this.workspaceMemory?.movePath(oldPath, file.path);
+        this.work.movePath(oldPath, file.path);
         this.meetings.movePath(oldPath, file.path);
         if (file instanceof TFile) {
           this.queueRemoval(oldPath);
@@ -367,8 +384,12 @@ export default class CdhDealHubPlugin extends Plugin {
   }
 
   public getEffectiveStage(company: CompanyEntity): BoardStage {
+    return this.stageFrom(company, this.settings.stageOverrides);
+  }
+
+  private stageFrom(company: CompanyEntity, overrides: PluginSettings["stageOverrides"]): BoardStage {
     const mode = this.getVaultMode();
-    const stage = this.settings.stageOverrides[company.key] || entityToDefaultStage(company, mode);
+    const stage = overrides[company.key] || entityToDefaultStage(company, mode);
     // Legacy personal overrides can refer to the former standalone Quant lane.
     return mode === "general" && stage === "sourcing" ? "dropped" : stage;
   }
@@ -412,8 +433,22 @@ export default class CdhDealHubPlugin extends Plugin {
     this.work.undoStage(key, prevStage);
   }
 
+  private recordMoves(previous: PluginSettings["stageOverrides"], received: boolean): void {
+    const next = this.settings.stageOverrides;
+    if (previous === next || !this.engine.isMetadataReady) return;
+    const record = (key: string) => {
+      if (previous[key] === next[key]) return;
+      const company = this.engine.getCompany(key);
+      if (company) this.work.stage(key, this.stageFrom(company, previous), this.stageFrom(company, next), received);
+    };
+    for (const key of Object.keys(next)) record(key);
+    for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) record(key);
+  }
+
   public async resetStages(): Promise<void> {
+    const previous = this.settings.stageOverrides;
     await this.updateShared(() => ({ stageOverrides: {} }));
+    this.recordMoves(previous, false);
     this.engine.trigger("stage-updated");
   }
 
@@ -537,17 +572,15 @@ export default class CdhDealHubPlugin extends Plugin {
   }
 
   private scheduleChanges(): void {
-    if (this.rebuilding || this.flushing || this.closed || this.flushTimer !== null ||
+    if (this.rebuilding || this.flushing || this.closed || this.flushTimer !== null || (mobile && document.hidden) ||
         !(this.pendingFiles.size || this.removedPaths.size)) return;
     this.flushTimer = window.setTimeout(() => {
       this.flushTimer = null;
-      if (this.rebuilding || this.closed || !(this.pendingFiles.size || this.removedPaths.size)) return;
+      if (this.rebuilding || this.closed || (mobile && document.hidden) || !(this.pendingFiles.size || this.removedPaths.size)) return;
       const files = this.pendingFiles, paths = this.removedPaths;
       this.pendingFiles = new Set();
       this.removedPaths = new Set();
-      this.flushing = this.engine.upsertFiles(files, paths).then(() => {
-        if (this.feed.readsMac && !this.closed) void this.refreshCalendar();
-      }).finally(() => {
+      this.flushing = this.engine.upsertFiles(files, paths).finally(() => {
         this.flushing = undefined;
         this.scheduleChanges();
       });
@@ -658,15 +691,21 @@ export default class CdhDealHubPlugin extends Plugin {
     });
   }
 
+  private async mergeDevices(force: boolean): Promise<void> {
+    const { boardStatus, lastRead, pending, error } = this.devices;
+    const previous = this.settings.stageOverrides;
+    const changed = await this.devices.refresh(this.settings, force);
+    if (this.closed) return;
+    if (changed) {
+      this.recordMoves(previous, true);
+      this.engine.trigger("device-updated");
+    }
+    if (changed || lastRead !== this.devices.lastRead || error !== this.devices.error ||
+        pending !== this.devices.pending || boardStatus !== this.devices.boardStatus) this.engine.trigger("device-status");
+  }
+
   pullDevices(force = false): Promise<void> {
-    return this.enqueue(async () => {
-      if (this.closed) return;
-      const status = this.devices.boardStatus;
-      const changed = await this.devices.refresh(this.settings, force);
-      if (this.closed) return;
-      if (changed) this.engine.trigger("device-updated");
-      if (changed || status !== this.devices.boardStatus) this.engine.trigger("device-status");
-    });
+    return this.enqueue(async () => { if (!this.closed) await this.mergeDevices(force); });
   }
 
   pairDevice(code?: string, scope: SyncScope = "stages"): Promise<void> {
@@ -679,14 +718,16 @@ export default class CdhDealHubPlugin extends Plugin {
   pauseDevices(paused: boolean): Promise<void> {
     return this.enqueue(async () => {
       this.devices.setPaused(paused);
-      if (!paused && await this.devices.refresh(this.settings, true)) this.engine.trigger("device-updated");
+      if (!paused) await this.mergeDevices(true);
       this.engine.trigger("device-status");
     });
   }
 
   resolveDevice(conflict: Conflict, actor: string): Promise<void> {
     return this.enqueue(async () => {
+      const previous = this.settings.stageOverrides;
       await this.devices.resolve(this.settings, conflict, actor);
+      if (conflict.field === "stage") this.recordMoves(previous, false);
       this.engine.trigger("device-status");
       this.engine.trigger("device-updated");
     });

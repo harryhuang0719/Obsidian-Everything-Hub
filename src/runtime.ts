@@ -4,6 +4,8 @@ import { Platform } from "obsidian";
 export const mobile = Platform.isMobileApp || Platform.isMobile;
 export const phone = mobile && (Platform.isPhone || !Platform.isTablet);
 export const macCalendar = !mobile && Platform.isDesktopApp && Platform.isMacOS;
+export const PROJECT_IMAGES: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
+export const DASHBOARD_ROOT = "2. Deal Dashboard/";
 export const PERSONAL_DIR = "00-System/DealHub";
 export const TEAM_SYNC_PATH = /^(?:CDH Team\/)?[1-9]0-[^/]+\/Hub Mobile\//;
 export const modKey = Platform.isMacOS || Platform.isIosApp ? "⌘" : "Ctrl";

@@ -6,11 +6,13 @@ const { buildSync } = require("esbuild");
 
 const component = buildSync({
   stdin: {
-    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types"]
+    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
+      "workspaceMemory", "calendarService", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
+      "filePreview", "folderMover"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
-  write: false, platform: "browser", format: "cjs", bundle: true, external: ["obsidian"],
+  write: false, platform: "browser", format: "cjs", bundle: true, external: ["obsidian", "child_process", "os", "path"],
 }).outputFiles[0].text;
 
 class FileEntry {
@@ -246,4 +248,245 @@ test("concurrent moves keep both choices; a selected stage supersedes both versi
   await b.sync.refresh(b.data, true);
   assert.equal(b.sync.conflicts.length, 0);
   assert.equal(b.data.stageOverrides.sample, "dd");
+});
+
+test("today promotes live work meetings over all-day, ended and later events", () => {
+  const { focusMeeting, weekStart } = load(component, ios);
+  const now = new Date(2026, 11, 27, 17).getTime();
+  const live = { startMs: now - 1, endMs: now + 1, isWorkMeeting: true };
+  const next = { ...live, startMs: now + 3600000, endMs: now + 7200000 };
+  const skip = [{ ...live, allDay: true }, { ...live, endMs: now }, { ...live, isHoliday: true },
+    { ...live, isWorkMeeting: false }, { ...next, startMs: next.startMs + 1 }];
+  assert.equal(focusMeeting(skip, now), undefined);
+  assert.equal(focusMeeting([...skip, next, live], now), live);
+  assert.equal(focusMeeting([live, next], now + 1), next);
+  assert.equal(weekStart(new Date(now)), new Date(2026, 11, 21).getTime());
+  assert.equal(weekStart(new Date(2027, 0, 1)), new Date(2026, 11, 28).getTime());
+});
+
+test("follow-up cycle respects DD, active, portfolio, received moves, future meetings and assigned dates", () => {
+  const { quietProjects, projectRadar } = load(component, ios);
+  const day = 86400000, now = new Date(2026, 11, 27).getTime();
+  const project = { key: "x", latestDateMs: now - 9 * day };
+  const p = { getVaultMode: () => "cdh", getEffectiveStage: () => "dd", work: { state: { stages: [] } },
+    engine: { getAllCompanies: () => [project] }, activity: { changes: new Map() }, profile: { owner: "me" },
+    settings: { followUps: {}, pinnedCompanies: [], stageOverrides: {} }, calendarData: { events: [] } };
+  const quiet = quietProjects(p, now);
+  assert.equal(quiet(project, "dd"), true);
+  assert.equal(quiet(project, "active"), false);
+  assert.equal(quiet({ ...project, latestDateMs: now - 16 * day }, "active"), true);
+  assert.equal(quiet({ ...project, latestDateMs: now - 29 * day }, "portfolio"), false);
+  project.latestDateMs = now - 31 * day;
+  assert.equal(quiet(project, "portfolio"), true);
+  assert.equal(quiet(project, "dropped"), false);
+  p.settings.followUps.x = [{ completedAt: now - day }];
+  assert.equal(quiet(project, "dd"), false);
+  p.settings.followUps.x = [{ completedAt: 0, due: "2026-12-29" }];
+  assert.equal(quiet(project, "active"), false);
+  p.settings.followUps.x = [];
+  p.calendarData.events.push({ matchedCompany: project, endMs: now + 1 });
+  assert.equal(quietProjects(p, now)(project, "dd"), false);
+  p.calendarData.events.length = 0;
+  p.work.state.stages.push({ key: "x", at: now - day, received: true });
+  assert.equal(projectRadar(p, now, 3).waiting, 0);
+  p.activity.changes.set("x", [{ mtime: now, added: true, member: "me" }]);
+  assert.match(projectRadar(p, now, 3).leads[0].reason, /新增 1 篇笔记/);
+});
+
+test("local history keeps favorites through clear, rename and restart, without mutating stored board filters", () => {
+  const { WorkspaceMemory, clearFilters } = load(component, win);
+  const store = new Map();
+  const app = { loadLocalStorage: k => structuredClone(store.get(k) ?? null), saveLocalStorage: (k, v) => store.set(k, structuredClone(v)) };
+  const old = globalThis.window;
+  globalThis.window = globalThis;
+  try {
+    const w = new WorkspaceMemory(app, "general");
+    const base = { filters: { ...clearFilters(), scope: "changes", sector: "Energy" }, mode: "kanban", sort: "due" };
+    w.saveView("Unread", base);
+    base.filters.scope = "all";
+    assert.throws(() => w.saveView(" Unread ", base), /存在/);
+    w.toggleFavorite("Desk.md");
+    w.edited("Desk.md"); w.visit("note", "Other.md");
+    w.movePath("Desk.md", "Updated.md");
+    assert.deepEqual(w.state.edited, ["Updated.md"]);
+    w.stage("x", "dd", "active");
+    w.stage("x", "active", "portfolio", true);
+    w.undoStage("x", "dd");
+    assert.deepEqual(w.state.stages.map(m => m.received), [true, false]);
+    w.clearRecent(); w.flush();
+    const restored = new WorkspaceMemory(app, "general");
+    assert.equal(restored.state.views[0].filters.scope, "changes");
+    assert.deepEqual(restored.state.favorites, ["Updated.md"]);
+    assert.deepEqual(restored.state.edited, []);
+    assert.deepEqual(new WorkspaceMemory(app, "cdh").state.favorites, []);
+    restored.movePath("Updated.md"); restored.flush();
+    assert.deepEqual(new WorkspaceMemory(app, "general").state.favorites, []);
+  } finally {
+    if (old === undefined) delete globalThis.window;
+    else globalThis.window = old;
+  }
+});
+
+test("relinking an edited project prefers the longest match and clears a removed project without another calendar fetch", () => {
+  const { relinkMacEvents } = load(component, mac);
+  const short = { key: "s", name: "Solar", aliases: [] };
+  const long = { key: "l", name: "Solar Field", aliases: [] };
+  const map = new Map([[short.key, short], [long.key, long]]);
+  const index = { getAllCompanies: () => [...map.values()], getCompany: key => map.get(key) };
+  const event = { summary: "Solar Field", calendarName: "Team", meetingUrl: "", isPast: true, matchedCompany: short };
+  assert.equal(relinkMacEvents([event], index, new Set([long.key])), true);
+  assert.equal(event.matchedCompany, long);
+  assert.equal(event.review.state, "pending");
+  map.clear();
+  relinkMacEvents([event], index, new Set([long.key, short.key]));
+  assert.equal(event.matchedCompany, null);
+  assert.equal(event.isWorkMeeting, false);
+  assert.equal(event.review, null);
+});
+
+test('Eigen keeps topic identity across dated sources, ignoring duplicates, admin and archive metadata', () => {
+  const { eigenTopics, eigenHeadline, eigenUpdates } = load(component, {});
+  const note = (path, title, time) => ({ path: `Root/1. Research/${path}.md`, title, space: 'Eigen', dateMs: time, mtime: time });
+  const first = note('模型/分组/2026-01/初稿', '初稿', 1);
+  const latest = note('模型/分组/2026-02/新样本', '新样本', 2);
+  const project = { key: 'research', name: 'Eigen · Research', notes: [first] };
+  const [before] = eigenTopics([project]);
+  const changed = { ...project, notes: [first, latest, latest, note('模型/分组/HANDOVER', '交接更新', 6),
+    note('模型/99. 历史交接/记录', '旧记录', 7), note('模型/Archive/副本', '副本', 8),
+    { ...note('模型/分组/结束记录', '结束记录', 9), reviewStatus: 'archived' }] };
+  const topics = eigenTopics([changed]);
+  assert.equal(topics.length, 1);
+  assert.equal(topics[0].id, before.id);
+  assert.equal(topics[0].group, 'Research');
+  assert.equal(topics[0].sources.length, 2);
+  assert.equal(topics[0].note, latest);
+  assert.equal(eigenHeadline(changed), '模型 / 分组 · 新样本');
+  assert.equal(eigenUpdates([changed], Infinity)[0].company, changed);
+});
+
+test('Quant subfolders share Research on the desk but never become Eigen board updates', () => {
+  const { eigenTopics, eigenUpdates } = load(component, {});
+  const quant = { key: 'lab', name: 'Lab', spaces: ['Quant'], notes: ['A', 'B'].map(folder => ({
+    path: `Lab/${folder}/产品复盘.md`, title: '产品复盘', space: 'Quant', dateMs: 1, mtime: 1,
+  })) };
+  const topics = eigenTopics([quant]);
+  assert.equal(topics.length, 2);
+  assert.notEqual(topics[0].id, topics[1].id);
+  assert.ok(topics.every(t => t.group === 'Research' && t.company === quant));
+  assert.equal(eigenUpdates([quant], Infinity).length, 0);
+});
+
+test('meeting phases change at exact boundaries even with a stale calendar flag', () => {
+  const { meetingPhase } = load(component, { isMobile: true });
+  const event = { startMs: 1000, endMs: 2000, isPast: false };
+  assert.equal(meetingPhase(event, 999), 'before');
+  assert.equal(meetingPhase(event, 1000), 'during');
+  assert.equal(meetingPhase(event, 2000), 'after');
+});
+
+test('only prior completed links count; current candidates and undated or same-day guesses do not', () => {
+  const { MeetingArchive } = load(component, { isMobile: true });
+  const archive = new MeetingArchive({ loadLocalStorage: () => ({ older: { day: '2026-06-01', path: 'old.md' } }) });
+  const at = hour => new Date(2026, 5, 20, hour).getTime();
+  const event = { id: 'current', startMs: at(12), endMs: at(13), dateStr: '2026-06-20', review: { state: 'candidate', candidates: [{ path: 'maybe.md' }] } };
+  const link = (path, start, end) => ({ ...event, id: path, startMs: at(start), endMs: at(end), review: { state: 'linked', path, candidates: [] } });
+  const events = [event, link('noon.md', 11, 13), link('later.md', 15, 16), link('early.md', 9, 10)];
+  const note = (path, date) => ({ path, date, hasExplicitDate: !!date, docType: 'meeting', companyKey: 'example' });
+  const company = { key: 'example', notes: [note('maybe.md', '2026-06-19'), note('later.md', '2026-06-20'), note('noon.md', '2026-06-20'), note('early.md', '2026-06-20'), note('old.md', '2026-06-01'), note('guess.md', '2026-06-18'), note('future.md', '2026-06-22'), note('ambiguous.md', '2026-06-20'), note('1. Inbox/draft.md', '2026-06-19'), note('unknown.md', '')] };
+  const prior = archive.previousMinutes(event, company, events, at(14));
+  assert.equal(prior.confirmed.note.path, 'early.md');
+  assert.equal(prior.inferred.path, 'guess.md');
+  assert.equal(archive.previousMinutes(event, company, events, at(8)).confirmed.note.path, 'old.md');
+});
+
+test('temporary project choices never rewrite the calendar; an explicit link outranks a title match', () => {
+  const { meetingProject } = load(component, { isMobile: false });
+  const engine = { getCompany: key => ({ key }), getNote: path => ({ path, companyKey: 'linked' }) };
+  const event = Object.freeze({ matchedCompany: { key: 'title' }, review: { state: 'linked', path: 'minutes.md' } });
+  assert.equal(meetingProject(engine, event, 'manual').company.key, 'manual');
+  assert.equal(meetingProject(engine, event).company.key, 'linked');
+  assert.equal(meetingProject(engine, { matchedCompany: null, review: null }).company, undefined);
+});
+
+test('project updates merge attachments by modification time and exclude future, duplicate and pending files', () => {
+  const { recentMeetingUpdates } = load(component, { isMobile: false });
+  const at = hour => new Date(2026, 5, 20, hour).getTime();
+  const file = (path, hour) => ({ path, companyKey: 'example', mtime: at(hour) });
+  const note = (path, hour) => ({ ...file(path, hour), date: '2026-06-20', title: path });
+  const company = { key: 'example', notes: [note('early.md', 8), note('current.md', 12), { ...note('draft.md', 11), stageNote: 'intake-pending' }, note('future.md', 15), note('new.md', 10)], attachments: [file('slides.pdf', 9)] };
+  const files = recentMeetingUpdates(company, new Set(['current.md']), at(13));
+  assert.equal(files.map(file => file.path).join(','), 'new.md,slides.pdf,early.md');
+});
+
+test('mobile drafts separate entry points, projects, meetings and modes without persisting attachments or invite details', () => {
+  const { IntakeDraft } = load(component, { isMobile: true });
+  const local = new Map();
+  const app = {
+    loadLocalStorage: key => local.has(key) ? JSON.parse(local.get(key)) : null,
+    saveLocalStorage: (key, data) => data == null ? local.delete(key) : local.set(key, JSON.stringify(data)),
+  };
+  const profile = { team: true, owner: 'member-a', current: true };
+  const prefill = { date: '2026-12-01', company: '甲', meetingId: 'occurrence-1', titleHint: 'private summary', notes: 'private notes', location: 'private location' };
+  const open = (changes = {}, inline = false, mode = 'cdh', owner = profile.owner) =>
+    new IntakeDraft(app, mode, inline, { ...profile, owner }, { ...prefill, ...changes });
+  const fields = { text: '  原文\n\n', company: '修正的公司', date: '2026-12-02', bucket: '01-在手项目', extra: '列出下一步', files: 2, written: 1 };
+  open().save({ ...fields, attachments: ['private binary data'] });
+  assert.equal(open({ meetingId: 'occurrence-2' }).load(), undefined);
+  assert.equal(open({ company: '乙' }).load(), undefined);
+  assert.equal(open({}, true).load(), undefined);
+  assert.equal(open({}, false, 'general').load(), undefined);
+  assert.equal(open({}, false, 'cdh', 'member-b').load(), undefined);
+  assert.doesNotMatch([...local.values()].join(''), /private/);
+  const reopened = open({ titleHint: '改过的标题' });
+  const restored = reopened.load();
+  for (const key of Object.keys(fields)) assert.equal(restored[key], fields[key]);
+  open({ meetingId: 'occurrence-2' }).save({ ...fields, text: '另一场会议' });
+  reopened.save(null);
+  assert.equal(open().load(), undefined);
+  assert.equal(open({ meetingId: 'occurrence-2' }).load().text, '另一场会议');
+});
+
+test('draft conflicts, oversize text and failed storage retain the last good draft; expiry clears it', () => {
+  const { IntakeDraft } = load(component, { isMobile: true });
+  let data = null, blocked = false;
+  const app = {
+    loadLocalStorage: () => JSON.parse(JSON.stringify(data)),
+    saveLocalStorage: (_, value) => { if (!blocked) data = value; },
+  };
+  const open = () => new IntakeDraft(app, 'general', true, { team: false, current: true, owner: 'local' }, {});
+  const fields = { text: '第一版', company: '', date: '2026-12-01', bucket: '', extra: '', files: 0, written: 0 };
+  const editor = open();
+  editor.save(fields);
+  const stale = open();
+  stale.load();
+  editor.save({ ...fields, text: '第二版' });
+  assert.throws(() => stale.save(null));
+  assert.throws(() => stale.save(fields));
+  assert.throws(() => editor.save({ ...fields, text: '文'.repeat(300000) }));
+  blocked = true;
+  assert.throws(() => editor.save(fields));
+  assert.equal(open().load().text, '第二版');
+  blocked = false;
+  data[0].at = Date.now() - 8 * 86400000;
+  assert.equal(open().load(), undefined);
+  assert.equal(data, null);
+});
+
+test("project photos can be previewed but never extend desktop move plans or capture an unrelated photo library", () => {
+  const { parseAttachmentRecord, canPreview, buildCompanyMovePlan } = load(component, mac);
+  const image = new FileEntry("20-B/01-在手项目/Solar/现场.JPG");
+  Object.assign(image, { name: "现场.JPG", extension: "JPG", stat: { size: 1072, mtime: 3000 } });
+  const profile = { team: true, member: () => "B", isDirect: () => false, canonicalCompany: v => v,
+    owner: "B", ownerRoot: "20-B", folders: new Map([["B", "20-B"]]) };
+  // Solar is an industry folder unless the path identifies it as a project.
+  assert.equal(parseAttachmentRecord(image, profile), null);
+  image.path = "20-B/01-在手项目/【Solar】/现场.JPG";
+  const item = parseAttachmentRecord(image, profile);
+  assert.equal(item.companyDisplay, "Solar");
+  assert.equal(canPreview(item.path), true);
+  assert.equal(canPreview("report.jpeg.html"), false);
+  assert.equal(canPreview("linked.svg"), false);
+  assert.equal(parseAttachmentRecord({ ...image, path: "Screenshots/Shot.jpg" }, profile), null);
+  assert.deepEqual(buildCompanyMovePlan({ vault: { getAbstractFileByPath: () => image } },
+    { name: "Solar", attachments: [item], notes: [] }, "portfolio", profile), []);
 });

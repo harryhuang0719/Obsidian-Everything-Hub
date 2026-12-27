@@ -1,0 +1,253 @@
+import { Modal, TFile } from "obsidian";
+import { canPreview } from "./filePreview";
+import type { CalendarEventItem } from "./calendarService";
+import type CdhDealHubPlugin from "./main";
+import { availableMeetingNote, chooseMeetingProject, currentMeeting, meetingProject, MeetingReviewModal, pendingMeeting, reviewLabel } from "./meetingArchive";
+import { watchMobileEditing } from "./mobileEditing";
+import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
+import { localDay, renderBatch } from "./ui";
+import { compareActions } from "./workflow";
+
+interface BriefActions {
+  open(path: string, newTab: boolean): void;
+  preview(path: string): void;
+  project(key: string): void;
+  followUp(key: string, event: CalendarEventItem): void;
+  join(event: CalendarEventItem): void;
+}
+
+export function meetingPhase(event: CalendarEventItem, now = Date.now()): "before" | "during" | "after" {
+  return now < event.startMs ? "before" : now < event.endMs ? "during" : "after";
+}
+
+type ProjectFile = NoteRecord | AttachmentRecord;
+
+/** The index orders notes by document date, not modification time. Keep only the newest four. */
+export function recentMeetingUpdates(company: CompanyEntity, exclude: ReadonlySet<string>, now = Date.now()): ProjectFile[] {
+  const today = localDay(new Date(now));
+  const updates: ProjectFile[] = [];
+  for (const group of [company.notes, company.attachments]) {
+    for (const file of group) {
+      if (file.companyKey !== company.key || file.mtime > now || exclude.has(file.path) ||
+          (updates.length === 4 && file.mtime <= updates[3].mtime)) continue;
+      if ("title" in file ? !availableMeetingNote(file) || file.date > today :
+          file.path.startsWith("1. Inbox/") || file.path.startsWith("Recording/")) continue;
+      let i = updates.length;
+      while (i && file.mtime > updates[i - 1].mtime) i--;
+      updates.splice(i, 0, file);
+      if (updates.length > 4) updates.pop();
+    }
+  }
+  return updates;
+}
+
+export function openMeetingBrief(plugin: CdhDealHubPlugin, event: CalendarEventItem, actions: BriefActions): void {
+  new MeetingBriefModal(plugin, event, actions).open();
+}
+
+class MeetingBriefModal extends Modal {
+  private stopEditing?: () => void;
+  private transition?: number;
+  private choice?: string;
+
+  constructor(private plugin: CdhDealHubPlugin, private event: CalendarEventItem, private actions: BriefActions) {
+    super(plugin.app);
+  }
+
+  onOpen(): void {
+    this.setTitle("会议简报");
+    this.contentEl.addClass("cdh-intake-modal", "cdh-meeting-brief");
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    this.render();
+  }
+
+  onClose(): void {
+    this.stopEditing?.();
+    window.clearTimeout(this.transition);
+    this.contentEl.empty();
+  }
+
+  private render(): void {
+    window.clearTimeout(this.transition);
+    const root = this.contentEl;
+    const { plugin, actions } = this;
+    const event = currentMeeting(plugin, this.event);
+    root.empty();
+    if (!event) {
+      root.createDiv({ cls: "cdh-action-error", attr: { role: "alert" }, text: "日程已变化，请从日程表重新打开。" });
+      root.createEl("button", { cls: "cdh-cc-btn", text: "关闭" }).addEventListener("click", () => this.close());
+      return;
+    }
+    const now = Date.now();
+    const phase = meetingPhase(event, now);
+    const review = phase === "after" ? event.review : null;
+    const { company, source } = meetingProject(plugin.engine, event, this.choice);
+    const linked = review?.state === "linked" && review.path ? plugin.engine.getNote(review.path) : undefined;
+    const timing = phase === "before" ? "会前" : phase === "during" ? "进行中" : "已结束";
+    const endDay = localDay(new Date(event.endMs - (event.allDay ? 1 : 0)));
+    const otherDay = event.dateStr !== endDay;
+    const range = event.allDay ? `${event.dateStr}${otherDay ? ` 至 ${endDay}` : ""} · 全天` :
+      `${event.dateStr} ${event.startTime}–${otherDay ? `${endDay} ` : ""}${event.endTime}`;
+    root.createDiv({ cls: "cdh-block-title", text: event.summary });
+    root.createDiv({ cls: "cdh-muted-text", text: [range, timing, review && reviewLabel(review.state)].filter(Boolean).join(" · ") });
+    const place = [event.calendarName, event.location && !/:\/\//.test(event.location) ? event.location : ""].filter(Boolean).join(" · ");
+    if (place) root.createDiv({ cls: "cdh-muted-text", text: place });
+    const feedback = root.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });
+    const latest = () => {
+      const current = currentMeeting(plugin, event);
+      if (!current || phase !== meetingPhase(current) || current.review?.state !== review?.state ||
+          current.review?.path !== review?.path || (linked && plugin.engine.getNote(linked.path)?.mtime !== linked.mtime) ||
+          (company && plugin.engine.getCompany(company.key)?.name !== company.name)) {
+        feedback.setText("日程、纪要或项目已变化，请重新打开简报。");
+        feedback.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      return current;
+    };
+    if (phase !== "after") {
+      const boundary = phase === "before" ? event.startMs : event.endMs;
+      this.transition = window.setTimeout(() => this.render(), Math.min(boundary - now, 2_147_483_647));
+    }
+    const tools = root.createDiv({ cls: "cdh-meeting-controls" });
+    const canJoin = phase !== "after" && !!event.meetingUrl;
+    if (canJoin) {
+      tools.createEl("button", { cls: "cdh-btn-primary cdh-meeting-join", text: "入会" }).addEventListener("click", () => {
+        const current = latest();
+        if (!current) return;
+        if (current.meetingUrl !== event.meetingUrl) { feedback.setText("入会链接已变化，请重新打开简报。"); return; }
+        actions.join(current);
+      });
+    }
+    if (review) {
+      const label = { pending: "核对纪要", candidate: "核对候选", linked: "管理关联", skipped: "恢复归档" }[review.state];
+      tools.createEl("button", { text: label, cls: `${pendingMeeting(event) ? "cdh-btn-primary" : "cdh-cc-btn"} cdh-meeting-review` })
+        .addEventListener("click", () => {
+          const current = latest();
+          if (!current) return;
+          this.close();
+          new MeetingReviewModal(plugin, current, actions.followUp, this.choice).open();
+        });
+    }
+    if (review?.state !== "skipped") {
+      const label = phase !== "after" ? "快速记录" : linked ? "补充纪要" : "上传纪要";
+      tools.createEl("button", { text: label, cls: `${canJoin || review ? "cdh-cc-btn" : "cdh-btn-primary"} cdh-meeting-capture` })
+        .addEventListener("click", () => {
+          const current = latest();
+          if (!current) return;
+          this.close();
+          plugin.openIntakeModal({ meetingId: current.id, company: company?.name, date: current.dateStr, titleHint: current.summary });
+        });
+    }
+    if (linked && availableMeetingNote(linked)) {
+      this.fileRow(root, linked, ["本次纪要 · 已确认", linked.company].filter(Boolean).join(" · "), feedback);
+    } else if (review?.state === "linked") {
+      feedback.setText("原纪要已不在索引中，请在「管理关联」中重新核对。");
+    } else if (review?.state === "candidate" && this.choice === undefined) {
+      root.createDiv({ cls: "cdh-muted-text", text: `有 ${review.candidates.length} 篇候选纪要，尚未确认关联。` });
+    }
+
+    const project = root.createDiv({ cls: "cdh-meeting-project" });
+    const choose = (key: string) => {
+      this.choice = key;
+      this.render();
+      this.contentEl.querySelector<HTMLButtonElement>(".cdh-meeting-project-link")?.focus({ preventScroll: true });
+    };
+    if (!company) {
+      const hint = phase === "after" ? "选择项目后可查看资料、创建跟进。" : "选择项目后可查看相关资料。";
+      project.createDiv({ cls: "cdh-fb-title", text: this.choice === "" ? "选择项目" : "未匹配到项目" });
+      project.createDiv({ cls: "cdh-muted-text", text: `${hint}选择只对本次有效。` });
+      chooseMeetingProject(project, plugin.engine, choose);
+    } else {
+      const line = project.createDiv({ cls: "cdh-meeting-line" });
+      line.createEl("button", { text: company.name, cls: "cdh-meeting-project-link", attr: { "aria-label": `打开项目：${company.name}` } })
+        .addEventListener("click", () => {
+          if (!latest()) return;
+          this.close();
+          actions.project(company.key);
+        });
+      line.createEl("button", { cls: "cdh-ghost-btn", text: "更换项目" }).addEventListener("click", () => {
+        choose("");
+        root.querySelector<HTMLInputElement>(".cdh-meeting-project input")?.focus();
+      });
+      project.createDiv({ cls: "cdh-muted-text", text: source });
+      if (phase === "after") {
+        const follow = project.createEl("button", { cls: `${pendingMeeting(event) ? "cdh-cc-btn" : "cdh-btn-primary"} cdh-meeting-follow`, text: "创建跟进" });
+        follow.addEventListener("click", () => {
+          const current = latest();
+          if (!current) return;
+          this.close();
+          actions.followUp(company.key, current);
+        });
+      }
+      this.renderProject(event, company, feedback, now);
+    }
+    const footer = root.createDiv({ cls: "cdh-modal-footer" });
+    footer.createEl("button", { cls: "cdh-ghost-btn", text: "关闭" }).addEventListener("click", () => this.close());
+  }
+
+  private renderProject(event: CalendarEventItem, company: CompanyEntity, feedback: HTMLElement, now: number): void {
+    const { plugin, contentEl: root } = this;
+    const { confirmed, inferred } = plugin.meetings.previousMinutes(event, company, plugin.calendarData.events, now);
+    const exclude = new Set(event.review?.candidates.map(item => item.path));
+    if (event.review?.path) exclude.add(event.review.path);
+    const history = root.createDiv({ cls: "cdh-meeting-section" });
+    history.createDiv({ cls: "cdh-fb-title", text: "往次纪要" });
+    if (confirmed) {
+      exclude.add(confirmed.note.path);
+      this.fileRow(history, confirmed.note, `最近已确认关联 · ${confirmed.day}`, feedback);
+    } else history.createDiv({ cls: "cdh-muted-text", text: "本机没有已确认关联的往次纪要。" });
+    if (inferred) {
+      exclude.add(inferred.path);
+      this.fileRow(history, inferred, `仅供参考 · 同项目未确认 · ${inferred.date}`, feedback);
+    }
+    const tasks = root.createDiv({ cls: "cdh-meeting-section" });
+    const items = (plugin.settings.followUps[company.key] ?? []).filter(item => !item.completedAt).sort(compareActions);
+    tasks.createDiv({ cls: "cdh-fb-title", text: `待跟进 · ${items.length}` });
+    const today = localDay(new Date(now));
+    renderBatch(tasks, items, 5, item => {
+      const row = tasks.createDiv({ cls: "cdh-meeting-line" });
+      row.createSpan({ text: item.text });
+      const overdue = item.due && item.due < today;
+      row.createSpan({ cls: `cdh-date-text${overdue ? " is-overdue" : ""}`, text: item.due ? `${overdue ? "逾期 · " : ""}${item.due}` : "未排期" });
+    });
+    const updates = root.createDiv({ cls: "cdh-meeting-section" });
+    updates.createDiv({ cls: "cdh-fb-title", text: "项目最近更新" });
+    const files = recentMeetingUpdates(company, exclude, now);
+    if (!files.length) updates.createDiv({ cls: "cdh-muted-text", text: "暂无其他项目资料。" });
+    for (const file of files) {
+      const type = "ext" in file ? "附件" : "笔记";
+      this.fileRow(updates, file, `${type} · ${localDay(new Date(file.mtime))} 修改`, feedback);
+    }
+    const memo = plugin.getCompanyMemo(company.key);
+    if (memo) {
+      const panel = root.createDiv({ cls: "cdh-meeting-section" });
+      panel.createDiv({ cls: "cdh-fb-title", text: "项目备忘" });
+      panel.createDiv({ cls: "cdh-meeting-memo", text: memo });
+    }
+  }
+
+  private fileRow(host: HTMLElement, file: ProjectFile, detail: string, feedback: HTMLElement): void {
+    const row = host.createDiv({ cls: "cdh-meeting-file" });
+    const name = "title" in file ? file.title : file.name;
+    const use = (preview: boolean, newTab = false) => {
+      const found = this.app.vault.getAbstractFileByPath(file.path);
+      if (!(found instanceof TFile) || found.stat.mtime !== file.mtime) {
+        feedback.setText("文件已移动、删除或更新，请重新打开简报。");
+        feedback.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      if (preview) this.actions.preview(file.path);
+      else {
+        this.close();
+        this.actions.open(file.path, newTab);
+      }
+    };
+    row.createEl("button", { cls: "cdh-meeting-file-link", text: name, attr: { title: file.path } })
+      .addEventListener("click", e => use(false, e.ctrlKey || e.metaKey));
+    row.createSpan({ cls: "cdh-muted-text", text: detail });
+    if (canPreview(file.path)) {
+      row.createEl("button", { cls: "cdh-ghost-btn", text: "预览", attr: { "aria-label": `预览：${name}` } })
+        .addEventListener("click", () => use(true));
+    }
+  }
+}

@@ -114,6 +114,9 @@ function isPureCjk(q: string): boolean {
 const METADATA_FIELDS = ["company", "title", "tags", "participants", "sector"];
 const READ_BATCH = 8;
 const SEARCH_IDLE_MS = 3 * 60 * 1000;
+const SNIPPET_LIMIT = mobile ? 8 : 30;
+const WEEK = 7 * 86400_000;
+const MONTH = 30 * 86400_000;
 
 function stripFrontmatterAndMarkdown(raw: string): string {
   let s = raw;
@@ -152,13 +155,63 @@ function ranked(notes: NoteRecord[], field: "space" | "sector" | "subsector" | "
   return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)!);
 }
 
+function compareCompanies(a: CompanyEntity, b: CompanyEntity): number {
+  return b.latestDateMs - a.latestDateMs || b.noteCount - a.noteCount;
+}
+
+/** Apply edits against one clock snapshot. Only a window boundary or a clock
+ * rollback requires a recount; reading the dashboard never advances a timer. */
+class IndexCounts {
+  private readonly asOf = Date.now();
+  private validThrough = Infinity;
+  readonly values = {
+    totalNotes: 0, notes7d: 0, notes30d: 0, needsReviewNotes: 0, setMeNotes: 0,
+    activeCompanies: 0, portfolioCompanies: 0, pipelineCompanies: 0,
+    crossMemberCompanies: 0, conflictCompanies: 0, activeCompanies30d: 0,
+  };
+
+  expired(now: number): boolean {
+    return now < this.asOf || now > this.validThrough;
+  }
+
+  private recent(time: number, span: number): boolean {
+    if (time < this.asOf - span) return false;
+    this.validThrough = Math.min(this.validThrough, time + span);
+    return true;
+  }
+
+  note(n: NoteRecord, delta: 1 | -1): void {
+    if (n.isIndexOrUtility) return;
+    const v = this.values;
+    v.totalNotes += delta;
+    if (!n.path.startsWith("1. Inbox/") && this.recent(Math.max(n.dateMs, n.mtime), WEEK)) v.notes7d += delta;
+    if (this.recent(n.dateMs, MONTH)) v.notes30d += delta;
+    if (n.needsReview) v.needsReviewNotes += delta;
+    if (n.hasSetMe) v.setMeNotes += delta;
+  }
+
+  company(c: CompanyEntity, delta: 1 | -1): void {
+    const v = this.values;
+    if (c.primaryBucket === "active") v.activeCompanies += delta;
+    if (c.primaryBucket === "portfolio") v.portfolioCompanies += delta;
+    if (c.primaryBucket === "pipeline") v.pipelineCompanies += delta;
+    if (c.isCrossMember) v.crossMemberCompanies += delta;
+    if (c.hasConflict) v.conflictCompanies += delta;
+    if (this.recent(c.latestDateMs, MONTH)) v.activeCompanies30d += delta;
+  }
+}
+
 export class VaultIndexEngine extends Events {
   private app: App;
   private notesByPath = new Map<string, NoteRecord>();
   private attachmentsByPath = new Map<string, AttachmentRecord>();
   private companiesByKey = new Map<string, CompanyEntity>();
+  // Path references only. Keep attachment-only groups even when no project
+  // is visible, and preserve insertion order for tied aliases and sectors.
+  private companyPaths = new Map<string, Set<string>>();
+  private counts = new IndexCounts();
   private miniSearch: MiniSearch<IndexedDoc> | null = null;
-  private sortedCompanies: CompanyEntity[] = [];
+  private sortedCompanies?: CompanyEntity[];
   private inbox = new Map<string, PendingInboxItem>();
   private sortedInbox?: PendingInboxItem[];
   private revision = 0;
@@ -170,6 +223,7 @@ export class VaultIndexEngine extends Events {
   public fullTextProgress = { done: 0, total: 0 };
 
   private snippets = new Map<string, { query: string; mtime: number; text: string }>();
+  private snippetReads = 0;
   private hydrateAbortToken = 0;
   private idleReleaseTimer: number | null = null;
 
@@ -200,6 +254,7 @@ export class VaultIndexEngine extends Events {
     });
     for (const note of this.notesByPath.values()) index.add(this.toIndexedDoc(note));
     this.miniSearch = index;
+    this.trigger("search-cache");
     return index;
   }
 
@@ -214,17 +269,49 @@ export class VaultIndexEngine extends Events {
     this.fullTextProgress = { done: 0, total: this.notesByPath.size };
   }
 
-  public dispose(): void {
-    this.revision++;
+  private resetMetadata(): void {
     this.isMetadataReady = false;
     this.inbox.clear();
     this.sortedInbox = undefined;
-    this.dropSearchIndex();
-    this.searchUsers.clear();
     this.notesByPath.clear();
     this.attachmentsByPath.clear();
+    this.companyPaths.clear();
     this.companiesByKey.clear();
-    this.sortedCompanies = [];
+    this.sortedCompanies = undefined;
+    this.counts = new IndexCounts();
+    this.dropSearchIndex();
+  }
+
+  public dispose(): void {
+    this.revision++;
+    this.searchUsers.clear();
+    this.resetMetadata();
+  }
+
+  private updateMembership(path: string, before: string | undefined, after: string | undefined): void {
+    if (before === after) return;
+    if (before) {
+      const paths = this.companyPaths.get(before)!;
+      paths.delete(path);
+      if (!paths.size) this.companyPaths.delete(before);
+    }
+    if (after) {
+      let paths = this.companyPaths.get(after);
+      if (!paths) this.companyPaths.set(after, paths = new Set());
+      paths.add(path);
+    }
+  }
+
+  private storeNote(note: NoteRecord, old?: NoteRecord): void {
+    if (old) this.counts.note(old, -1);
+    this.counts.note(note, 1);
+    this.updateMembership(note.path, old?.companyKey, note.companyKey);
+    this.notesByPath.set(note.path, note);
+  }
+
+  private storeAttachment(att: AttachmentRecord, old?: AttachmentRecord): void {
+    this.updateMembership(att.path, old?.companyKey, att.companyKey);
+    this.attachmentsByPath.set(att.path, att);
   }
 
   /** Local Mac calendar matching expects the index synchronously. On other
@@ -232,12 +319,7 @@ export class VaultIndexEngine extends Events {
   public async buildMetadataIndex(profile: VaultProfile): Promise<void> {
     this.profile = profile;
     const revision = ++this.revision;
-    this.isMetadataReady = false;
-    this.dropSearchIndex();
-    this.notesByPath.clear();
-    this.attachmentsByPath.clear();
-    this.inbox.clear();
-    this.sortedInbox = undefined;
+    this.resetMetadata();
     if (mobile) {
       await new Promise(resolve => window.setTimeout(resolve, 0));
       if (revision !== this.revision) return;
@@ -254,10 +336,10 @@ export class VaultIndexEngine extends Events {
       this.trackInbox(file);
       if (file.extension === "md") {
         const cache = this.app.metadataCache.getFileCache(file);
-        this.notesByPath.set(file.path, parseNoteRecord(file, cache, this.profile));
+        this.storeNote(parseNoteRecord(file, cache, this.profile), this.notesByPath.get(file.path));
       } else {
         const att = parseAttachmentRecord(file, this.profile);
-        if (att) this.attachmentsByPath.set(file.path, att);
+        if (att) this.storeAttachment(att, this.attachmentsByPath.get(file.path));
       }
     }
     for (const _ of this.rebuildCompanies()) {
@@ -274,17 +356,21 @@ export class VaultIndexEngine extends Events {
 
   /** A quick switcher can be open over a search tab. Only the last user releases the index. */
   public setSearchUsage(owner: object, query: string, includeBody: boolean): void {
-    if (mobile) return;
-    if (!query.trim()) {
+    const wasBusy = this.searchUsers.size > 0;
+    const active = !!query.trim();
+    if (!active) {
       if (!this.searchUsers.delete(owner)) return;
     } else {
-      this.searchUsers.set(owner, includeBody);
+      this.searchUsers.set(owner, !mobile && includeBody);
     }
+    if (wasBusy !== (this.searchUsers.size > 0)) this.trigger("search-cache");
+    // Mobile tracks ownership solely to protect previews. It never hydrates bodies.
+    if (mobile) return;
     if (!this.searchUsers.size) {
       this.releaseFullTextMemory();
       return;
     }
-    if (query.trim() && includeBody && !this.isFullTextReady && !this.isHydratingFullText) {
+    if (active && includeBody && !this.isFullTextReady && !this.isHydratingFullText) {
       void this.hydrateFullText();
     } else if (this.isFullTextReady || this.isHydratingFullText) {
       for (const needsBody of this.searchUsers.values()) if (needsBody) return;
@@ -348,7 +434,10 @@ export class VaultIndexEngine extends Events {
 
   private bumpIdleReleaseTimer(): void {
     if (this.idleReleaseTimer !== null) window.clearTimeout(this.idleReleaseTimer);
-    this.idleReleaseTimer = window.setTimeout(() => this.releaseFullTextMemory(), SEARCH_IDLE_MS);
+    this.idleReleaseTimer = window.setTimeout(() => {
+      this.idleReleaseTimer = null;
+      if (!this.releaseIdleSearchMemory() && this.snippetReads) this.bumpIdleReleaseTimer();
+    }, SEARCH_IDLE_MS);
   }
 
   public releaseFullTextMemory(): void {
@@ -356,13 +445,36 @@ export class VaultIndexEngine extends Events {
     this.trigger("fulltext-progress", this.fullTextProgress);
   }
 
-  /**
-   * Read on visibility; cache only the last 30 excerpts, not note bodies.
-   */
+  public getDiagnostics() {
+    const searchInUse = this.searchUsers.size > 0 || this.isHydratingFullText || this.snippetReads > 0;
+    return {
+      metadataReady: this.isMetadataReady,
+      notes: this.notesByPath.size,
+      projects: this.companiesByKey.size,
+      attachments: this.attachmentsByPath.size,
+      inbox: this.inbox.size,
+      snippets: this.snippets.size,
+      snippetLimit: SNIPPET_LIMIT,
+      searchIndex: !!this.miniSearch,
+      bodyDisabledOnMobile: mobile,
+      searchInUse,
+      canRelease: !searchInUse && (!!this.miniSearch || this.snippets.size > 0),
+    };
+  }
+
+  /** Recheck at click time: a second view may have started a search. */
+  public releaseIdleSearchMemory(): boolean {
+    if (!this.getDiagnostics().canRelease) return false;
+    this.releaseFullTextMemory();
+    return true;
+  }
+
+  /** Called on an explicit preview, or for visible desktop body results. */
   public async loadSnippetForPath(path: string, query: string): Promise<string> {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) return "";
     const mtime = file.stat.mtime;
+    const note = this.notesByPath.get(path);
     const cached = this.snippets.get(path);
     if (cached?.mtime === mtime && cached.query === query) {
       this.snippets.delete(path);
@@ -370,9 +482,12 @@ export class VaultIndexEngine extends Events {
       return cached.text;
     }
     const token = this.hydrateAbortToken;
+    this.snippetReads++;
+    if (this.snippetReads === 1) this.trigger("search-cache");
     try {
       const raw = await this.app.vault.cachedRead(file);
-      if (this.hydrateAbortToken !== token || mtime !== file.stat.mtime || path !== file.path) return "";
+      if (this.hydrateAbortToken !== token || mtime !== file.stat.mtime || path !== file.path ||
+          this.notesByPath.get(path) !== note || this.app.vault.getAbstractFileByPath(path) !== file) return "";
       const body = stripFrontmatterAndMarkdown(raw);
 
       const terms = query
@@ -380,7 +495,7 @@ export class VaultIndexEngine extends Events {
         .toLowerCase()
         .split(/\s+/)
         .filter((t) => t.length >= 1);
-      const lowerBody = body.toLowerCase();
+      const lowerBody = terms.length ? body.toLowerCase() : "";
       let bestIdx = -1;
       for (const term of terms) {
         const idx = lowerBody.indexOf(term);
@@ -394,12 +509,17 @@ export class VaultIndexEngine extends Events {
       // V8 can keep a large source string alive through a tiny substring.
       const part = bestIdx === -1 ? body.slice(0, 140) : body.slice(start, end);
       const text = (start > 0 ? "…" : "") + Array.from(part).join("") + (bestIdx >= 0 && end < body.length ? "…" : "");
-      this.snippets.delete(path);
-      if (this.snippets.size >= 30) this.snippets.delete(this.snippets.keys().next().value!);
-      this.snippets.set(path, { query, mtime, text });
+      if (query.length <= 256) {
+        this.snippets.delete(path);
+        if (this.snippets.size >= SNIPPET_LIMIT) this.snippets.delete(this.snippets.keys().next().value!);
+        this.snippets.set(path, { query, mtime, text });
+      }
       return text;
     } catch {
       return "";
+    } finally {
+      this.snippetReads--;
+      if (!this.snippetReads) this.trigger("search-cache");
     }
   }
 
@@ -411,14 +531,18 @@ export class VaultIndexEngine extends Events {
     const affected = new Set<string>();
     let changed = false;
     for (const path of removals) {
-      const old = this.notesByPath.get(path) ?? this.attachmentsByPath.get(path);
+      const note = this.notesByPath.get(path);
+      const old = note ?? this.attachmentsByPath.get(path);
       if (this.inbox.delete(path)) { this.sortedInbox = undefined; changed = true; }
+      this.snippets.delete(path);
       if (!old) continue;
       if (old.companyKey) affected.add(old.companyKey);
-      this.snippets.delete(path);
-      this.notesByPath.delete(path);
-      this.attachmentsByPath.delete(path);
-      if (this.miniSearch?.has(path)) this.miniSearch.discard(path);
+      this.updateMembership(path, old.companyKey, undefined);
+      if (note) {
+        this.counts.note(note, -1);
+        this.notesByPath.delete(path);
+        if (this.miniSearch?.has(path)) this.miniSearch.discard(path);
+      } else this.attachmentsByPath.delete(path);
       changed = true;
     }
     let i = 0;
@@ -439,7 +563,7 @@ export class VaultIndexEngine extends Events {
         if (old?.companyKey) affected.add(old.companyKey);
         if (note.companyKey) affected.add(note.companyKey);
         this.snippets.delete(path);
-        this.notesByPath.set(path, note);
+        this.storeNote(note, old);
         if (this.miniSearch) {
           if (this.miniSearch.has(path)) this.miniSearch.discard(path);
           this.miniSearch.add(this.toIndexedDoc(note));
@@ -451,7 +575,7 @@ export class VaultIndexEngine extends Events {
         if (!att || unchanged(old, att)) continue;
         if (old?.companyKey) affected.add(old.companyKey);
         if (att.companyKey) affected.add(att.companyKey);
-        this.attachmentsByPath.set(path, att);
+        this.storeAttachment(att, old);
       }
       changed = true;
     }
@@ -465,6 +589,9 @@ export class VaultIndexEngine extends Events {
         }
       }
     }
+    if (!this.isHydratingFullText) this.fullTextProgress = {
+      done: this.isFullTextReady ? this.notesByPath.size : 0, total: this.notesByPath.size,
+    };
     this.trigger("index-updated", affected);
     for (const [note, file] of bodies) {
       if (token !== this.hydrateAbortToken) return;
@@ -487,22 +614,21 @@ export class VaultIndexEngine extends Events {
   }
 
   private *rebuildCompanies(affected?: ReadonlySet<string>): Generator<void> {
-    const map = new Map<string, { notes: NoteRecord[]; attachments: AttachmentRecord[] }>();
-    let i = 0;
-    for (const note of this.notesByPath.values()) {
-      if (!macCalendar && ++i % 384 === 0) yield;
-      if (!note.companyKey || note.isIndexOrUtility || (affected && !affected.has(note.companyKey))) continue;
-      let group = map.get(note.companyKey);
-      if (!group) map.set(note.companyKey, group = { notes: [], attachments: [] });
-      group.notes.push(note);
-    }
-    for (const att of this.attachmentsByPath.values()) {
-      if (att.companyKey) map.get(att.companyKey)?.attachments.push(att);
-    }
     // Publish the changed entities together. A view never observes a partial group.
     const result = new Map<string, CompanyEntity>();
-    for (const [key, group] of map) {
+    let i = 0;
+    for (const key of affected ?? this.companyPaths.keys()) {
       if (!macCalendar && ++i % 96 === 0) yield;
+      const paths = this.companyPaths.get(key);
+      if (!paths) continue;
+      const group = { notes: [] as NoteRecord[], attachments: [] as AttachmentRecord[] };
+      for (const path of paths) {
+        if (!macCalendar && ++i % 384 === 0) yield;
+        const note = this.notesByPath.get(path);
+        if (note) group.notes.push(note);
+        else group.attachments.push(this.attachmentsByPath.get(path)!);
+      }
+      if (!group.notes.length) continue;
       const [name, ...aliases] = ranked(group.notes, "company");
       const topSector = ranked(group.notes, "sector")[0] || "Others";
       const topSubsector = ranked(group.notes, "subsector")[0] || "";
@@ -576,16 +702,48 @@ export class VaultIndexEngine extends Events {
       });
     }
 
-    if (affected) {
-      for (const key of affected) {
-        const company = result.get(key);
-        if (company) this.companiesByKey.set(key, company);
-        else this.companiesByKey.delete(key);
+    if (!affected) {
+      this.companiesByKey = result;
+      this.sortedCompanies = undefined;
+      for (const company of result.values()) this.counts.company(company, 1);
+      return;
+    }
+
+    // Keep small edits in sorted order without re-sorting the vault. For a
+    // bulk move, defer a single sort until a consumer needs the ordered list.
+    let sorted = this.sortedCompanies;
+    for (const key of affected) {
+      const old = this.companiesByKey.get(key);
+      const company = result.get(key);
+      if (!old && !company) continue;
+      if (old) this.counts.company(old, -1);
+      if (company) {
+        this.companiesByKey.set(key, company);
+        this.counts.company(company, 1);
+      } else this.companiesByKey.delete(key);
+
+      if (!sorted) continue;
+      if (affected.size > 16) { sorted = undefined; continue; }
+      if (sorted === this.sortedCompanies) sorted = sorted.slice();
+      if (old) {
+        const pos = sorted.indexOf(old);
+        if (company && !compareCompanies(old, company)) {
+          sorted[pos] = company;
+          continue;
+        }
+        sorted.splice(pos, 1);
       }
-    } else this.companiesByKey = result;
-    this.sortedCompanies = Array.from(this.companiesByKey.values()).sort(
-      (a, b) => b.latestDateMs - a.latestDateMs || b.noteCount - a.noteCount
-    );
+      if (company) {
+        let lo = 0, hi = sorted.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (compareCompanies(sorted[mid], company) <= 0) lo = mid + 1;
+          else hi = mid;
+        }
+        sorted.splice(lo, 0, company);
+      }
+    }
+    this.sortedCompanies = sorted;
   }
 
   public getAllNotes(): NoteRecord[] {
@@ -616,7 +774,7 @@ export class VaultIndexEngine extends Events {
   }
 
   public getAllCompanies(): readonly CompanyEntity[] {
-    return this.sortedCompanies;
+    return this.sortedCompanies ??= Array.from(this.companiesByKey.values()).sort(compareCompanies);
   }
 
   public getCompany(key: string): CompanyEntity | undefined {
@@ -655,63 +813,24 @@ export class VaultIndexEngine extends Events {
   }
 
   public getStats() {
-    const now = Date.now();
-    const d7 = now - 7 * 86400_000;
-    const d30 = now - 30 * 86400_000;
-
-    let totalNotes = 0;
-    let notes7d = 0;
-    let notes30d = 0;
-    let needsReviewNotes = 0;
-    let setMeNotes = 0;
-
-    for (const n of this.notesByPath.values()) {
-      if (n.isIndexOrUtility) continue;
-      totalNotes++;
-      if ((n.dateMs >= d7 || n.mtime >= d7) && !n.path.startsWith("1. Inbox/")) notes7d++;
-      if (n.dateMs >= d30) notes30d++;
-      if (n.needsReview) needsReviewNotes++;
-      if (n.hasSetMe) setMeNotes++;
+    if (this.counts.expired(Date.now())) {
+      const counts = new IndexCounts();
+      for (const n of this.notesByPath.values()) counts.note(n, 1);
+      for (const c of this.companiesByKey.values()) counts.company(c, 1);
+      this.counts = counts;
     }
-
-    let activeCompanies = 0;
-    let portfolioCompanies = 0;
-    let pipelineCompanies = 0;
-    let crossMemberCompanies = 0;
-    let conflictCompanies = 0;
-    let activeCompanies30d = 0;
-
-    for (const c of this.companiesByKey.values()) {
-      if (c.primaryBucket === "active") activeCompanies++;
-      if (c.primaryBucket === "portfolio") portfolioCompanies++;
-      if (c.primaryBucket === "pipeline") pipelineCompanies++;
-      if (c.isCrossMember) crossMemberCompanies++;
-      if (c.hasConflict) conflictCompanies++;
-      if (c.latestDateMs >= d30) activeCompanies30d++;
-    }
-
     return {
-      totalNotes,
+      ...this.counts.values,
       totalCompanies: this.companiesByKey.size,
       totalAttachments: this.attachmentsByPath.size,
-      notes7d,
-      notes30d,
-      activeCompanies,
-      portfolioCompanies,
-      pipelineCompanies,
-      crossMemberCompanies,
-      conflictCompanies,
-      activeCompanies30d,
-      needsReviewNotes,
-      setMeNotes,
     };
   }
 
-  public searchNotes(
+  private visitMatches(
     filter: SearchFilter,
-    includeUtility = false,
-    limit = 150
-  ): SearchNoteHit[] {
+    includeUtility: boolean,
+    emit: (note: NoteRecord, score: number, terms?: string[]) => void
+  ): void {
     const q = filter.query.trim();
     const now = Date.now();
     const cutoff = filter.days > 0 ? now - filter.days * 86400_000 : 0;
@@ -742,25 +861,16 @@ export class VaultIndexEngine extends Events {
     };
 
     if (!q) {
-      const filtered: SearchNoteHit[] = [];
       for (const n of this.notesByPath.values()) {
-        if (!matchesFilter(n)) continue;
-        filtered.push({
-          note: n,
-          score: n.dateMs,
-          snippet: n.stageNote,
-          matchedTerms: [],
-        });
+        if (matchesFilter(n)) emit(n, n.dateMs);
       }
-      filtered.sort((a, b) => b.note.dateMs - a.note.dateMs || b.note.mtime - a.note.mtime);
-      return filtered.length > limit ? filtered.slice(0, limit) : filtered;
+      return;
     }
 
     // Mobile already owns normalized metadata. Scan it on demand instead of
     // retaining a second copy in MiniSearch, even for the quick switcher.
     if (mobile) {
       const terms = q.toLowerCase().split(/\s+/);
-      const hits: SearchNoteHit[] = [];
       for (const n of this.notesByPath.values()) {
         if (!matchesFilter(n)) continue;
         const company = n.company.toLowerCase();
@@ -774,11 +884,9 @@ export class VaultIndexEngine extends Events {
               n.participants.some(name => name.toLowerCase().includes(term))) score += 2;
           else { score = 0; break; }
         }
-        if (score) hits.push({ note: n, score, snippet: n.stageNote, matchedTerms: terms });
+        if (score) emit(n, score, terms);
       }
-      hits.sort((a, b) => b.score - a.score || b.note.dateMs - a.note.dateMs);
-      if (hits.length > limit) hits.length = limit;
-      return hits;
+      return;
     }
     const index = this.getSearchIndex();
     this.bumpIdleReleaseTimer();
@@ -808,7 +916,6 @@ export class VaultIndexEngine extends Events {
               .filter((r) => !rawResults.some((x) => x.id === r.id)),
           ];
 
-    const hits: SearchNoteHit[] = [];
     const lowQ = q.toLowerCase();
 
     for (const res of finalRaw) {
@@ -819,51 +926,61 @@ export class VaultIndexEngine extends Events {
       if (note.company.toLowerCase().includes(lowQ)) boosted *= 2.4;
       else if (note.title.toLowerCase().includes(lowQ)) boosted *= 1.6;
 
-      hits.push({
-        note,
-        score: boosted,
-        snippet: note.stageNote,
-        matchedTerms: res.terms,
-      });
+      emit(note, boosted, res.terms);
     }
+  }
 
-    hits.sort((a, b) => b.score - a.score || b.note.dateMs - a.note.dateMs);
-    return hits.length > limit ? hits.slice(0, limit) : hits;
+  public searchNotes(
+    filter: SearchFilter,
+    includeUtility = false,
+    limit = 150
+  ): SearchNoteHit[] {
+    const hits: SearchNoteHit[] = [];
+    this.visitMatches(filter, includeUtility, (note, score, matchedTerms = []) => {
+      hits.push({ note, score, snippet: note.stageNote, matchedTerms });
+    });
+    const byScore = !!filter.query.trim();
+    hits.sort((a, b) => b.score - a.score || (byScore ? b.note.dateMs - a.note.dateMs : b.note.mtime - a.note.mtime));
+    if (hits.length > limit) hits.length = limit;
+    return hits;
   }
 
   public searchCompanies(filter: SearchFilter, limit = 120): SearchCompanyHit[] {
-    // Limit after grouping: a single busy workstream must not crowd out other matches.
-    const noteHits = this.searchNotes(filter, false, Infinity);
-    const grouped = new Map<string, { company: CompanyEntity; score: number; hits: SearchNoteHit[] }>();
-
-    for (const h of noteHits) {
-      if (!h.note.companyKey) continue;
-      const comp = this.companiesByKey.get(h.note.companyKey);
-      if (!comp) continue;
-
-      let entry = grouped.get(comp.key);
+    // Keep just three previews per project, without sorting or retaining
+    // every matching note. Apply the result limit only after grouping.
+    const byScore = !!filter.query.trim();
+    const grouped = new Map<string, SearchCompanyHit>();
+    this.visitMatches(filter, false, (note, score, terms) => {
+      if (!note.companyKey) return;
+      let entry = grouped.get(note.companyKey);
       if (!entry) {
-        entry = { company: comp, score: h.score, hits: [] };
-        grouped.set(comp.key, entry);
-      } else {
-        entry.score = Math.max(entry.score, h.score);
+        const company = this.companiesByKey.get(note.companyKey);
+        if (!company) return;
+        entry = { company, score, matchingNotes: [] };
+        grouped.set(company.key, entry);
       }
-      // The result row previews three notes; the sheet reads the complete timeline.
-      if (entry.hits.length < 3) entry.hits.push(h);
-    }
+      const hits = entry.matchingNotes;
+      let pos = 0;
+      for (const hit of hits) {
+        const diff = score - hit.score || (byScore ? note.dateMs - hit.note.dateMs : note.mtime - hit.note.mtime);
+        if (diff > 0) break;
+        pos++;
+      }
+      if (pos === 3) return;
+      if (hits.length === 3) hits.pop();
+      hits.splice(pos, 0, { note, score, snippet: note.stageNote, matchedTerms: terms ?? [] });
+      if (!pos) entry.score = score;
+    });
 
-    const list = Array.from(grouped.values()).map((x) => ({
-      company: x.company,
-      score: x.score,
-      matchingNotes: x.hits,
-    }));
-
-    if (filter.query.trim()) {
-      list.sort((a, b) => b.score - a.score || b.company.latestDateMs - a.company.latestDateMs);
+    const list = Array.from(grouped.values());
+    if (byScore) {
+      list.sort((a, b) => b.score - a.score || b.company.latestDateMs - a.company.latestDateMs ||
+        b.matchingNotes[0].note.dateMs - a.matchingNotes[0].note.dateMs);
     } else {
-      list.sort((a, b) => b.company.latestDateMs - a.company.latestDateMs || b.company.noteCount - a.company.noteCount);
+      list.sort((a, b) => compareCompanies(a.company, b.company) || b.score - a.score ||
+        b.matchingNotes[0].note.mtime - a.matchingNotes[0].note.mtime);
     }
-
-    return list.length > limit ? list.slice(0, limit) : list;
+    if (list.length > limit) list.length = limit;
+    return list;
   }
 }

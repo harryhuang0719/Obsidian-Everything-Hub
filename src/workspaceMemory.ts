@@ -1,5 +1,5 @@
 import { App, Notice } from "obsidian";
-import type { BoardFilters } from "./board";
+import type { BoardFilters, BoardSort } from "./board";
 import type { BoardStage, SearchFilter, VaultMode } from "./types";
 
 export interface BoardPosition {
@@ -17,12 +17,26 @@ interface BoardResume extends BoardPosition {
   top: number;
 }
 
+export interface BoardPreset {
+  filters: BoardFilters;
+  mode: BoardResume["mode"];
+  sort: BoardSort;
+  compact: boolean;
+  eigenRecent: boolean;
+  sector: string | null;
+  subsector: string;
+  lane?: BoardStage;
+}
+
 interface WorkspaceState {
   home?: "today" | "board";
   board?: BoardResume;
   search?: { filter: SearchFilter; page: number; top: number };
   recent: Array<{ kind: "project" | "note"; id: string; at: number }>;
-  stages: Array<{ key: string; from: BoardStage; to: BoardStage; at: number }>;
+  stages: Array<{ key: string; from: BoardStage; to: BoardStage; at: number; received?: boolean }>;
+  favorites: string[];
+  edited: string[];
+  views: (BoardPreset & { name: string })[];
 }
 
 /** Local only. Never store DOM, bodies, result sets, or edits in progress. */
@@ -36,6 +50,42 @@ export class WorkspaceMemory {
   constructor(private app: App, readonly mode: VaultMode) {
     this.key = `cdh-deal-hub:workspace:${mode}:v1`;
     this.state = app.loadLocalStorage?.(this.key) ?? { recent: [], stages: [] };
+    this.state.favorites ??= [];
+    this.state.edited ??= [];
+    this.state.views ??= [];
+  }
+
+  // Only editor events count. File sync, background indexing and previews are not edits.
+  edited(path: string): boolean {
+    const paths = this.state.edited;
+    if (paths[0] === path) return false;
+    const i = paths.indexOf(path);
+    if (i >= 0) paths.splice(i, 1);
+    paths.unshift(path);
+    if (paths.length > 6) paths.pop();
+    this.schedule();
+    return true;
+  }
+
+  toggleFavorite(path: string): boolean {
+    const files = this.state.favorites;
+    const i = files.indexOf(path);
+    if (i >= 0) files.splice(i, 1);
+    else {
+      if (files.length >= 12) throw new Error("已收藏 12 篇笔记，请先移除一篇。");
+      files.unshift(path);
+    }
+    this.schedule();
+    return i < 0;
+  }
+
+  saveView(label: string, preset: BoardPreset): void {
+    const name = label.trim();
+    if (!name || name.length > 28) throw new Error("请输入 1 到 28 个字的视图名。");
+    if (this.state.views.some(v => v.name === name)) throw new Error("视图名已存在，请换一个名字。");
+    if (this.state.views.length >= 12) throw new Error("已保存 12 个视图，请先移除一个。");
+    this.state.views.unshift({ ...preset, name, filters: { ...preset.filters } });
+    this.schedule();
   }
 
   visit(kind: "project" | "note", id: string): void {
@@ -46,29 +96,42 @@ export class WorkspaceMemory {
   }
 
   movePath(from: string, to?: string): void {
-    const item = this.state.recent.find(entry => entry.kind === "note" && entry.id === from);
-    if (!item) return;
-    if (to) item.id = to;
-    else this.state.recent = this.state.recent.filter(entry => entry !== item);
-    this.schedule();
+    const { favorites, edited, recent } = this.state;
+    let changed = false;
+    for (const paths of [favorites, edited]) {
+      const i = paths.indexOf(from);
+      if (i < 0) continue;
+      if (to && !paths.includes(to)) paths[i] = to;
+      else paths.splice(i, 1);
+      changed = true;
+    }
+    const i = recent.findIndex(entry => entry.kind === "note" && entry.id === from);
+    if (i >= 0) {
+      if (to) recent[i].id = to;
+      else recent.splice(i, 1);
+      changed = true;
+    }
+    if (changed) this.schedule();
   }
 
-  stage(key: string, from: BoardStage, to: BoardStage): void {
+  stage(key: string, from: BoardStage, to: BoardStage, received = false): void {
     if (from === to) return;
-    this.state.stages.unshift({ key, from, to, at: Date.now() });
-    if (this.state.stages.length > 20) this.state.stages.length = 20;
+    this.state.stages.unshift({ key, from, to, at: Date.now(), received });
+    if (this.state.stages.length > 200) this.state.stages.length = 200;
     this.schedule();
   }
 
   undoStage(key: string, restored: BoardStage): void {
-    const index = this.state.stages.findIndex(change => change.key === key && change.from === restored);
-    if (index < 0) return;
+    const index = this.state.stages.findIndex(change => change.key === key);
+    const latest = this.state.stages[index];
+    if (!latest || latest.received || latest.from !== restored) return;
     this.state.stages.splice(index, 1);
     this.schedule();
   }
 
   clearRecent(): void {
     this.state.recent = [];
+    this.state.edited = [];
     delete this.state.search;
     this.schedule();
   }

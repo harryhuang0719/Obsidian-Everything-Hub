@@ -1,6 +1,6 @@
 import { App, Modal, Notice, TFile, TFolder, normalizePath } from "obsidian";
 import type { VaultProfile } from "./vaultProfile";
-import { portableName } from "./runtime";
+import { portableName, PROJECT_IMAGES } from "./runtime";
 import {
   BOARD_STAGE_META,
   BoardStage,
@@ -34,6 +34,8 @@ export function buildCompanyMovePlan(
     allPaths.set(n.path, n.member);
   }
   for (const a of company.attachments) {
+    // Images are indexed for preview only; keep the move plan's original scope.
+    if (PROJECT_IMAGES.has(a.ext)) continue;
     if (a.bucket === "weekly_pb" || a.bucket === "research" || a.bucket === "internal") continue;
     allPaths.set(a.path, a.member);
   }

@@ -14,42 +14,111 @@ function describe(plugin: CdhDealHubPlugin, conflict: Conflict, value: Conflict[
 }
 
 export class DevicePanel extends Modal {
-  private refresh?: () => void;
-  private stopEditing?: () => void;
+  private cleanup?: () => void;
   constructor(private plugin: CdhDealHubPlugin) { super(plugin.app); }
 
   onOpen(): void {
     this.titleEl.setText("设备与同步");
+    const { engine, manifest } = this.plugin;
+    const el = this.contentEl;
+    el.addClass("cdh-device-panel");
+    const platform = Platform.isIosApp ? Platform.isTablet ? "iPadOS" : "iOS" :
+      Platform.isAndroidApp ? "Android" : mobile ? "移动端" : Platform.isWin ? "Windows" :
+      macCalendar ? "macOS" : Platform.isLinux ? "Linux" : "桌面端";
+    const info = el.createDiv({ cls: "cdh-device-summary" });
+    const vault = info.createEl("strong");
+    info.createSpan({ text: `本机 ${platform} · v${manifest.version}` });
+    const state = info.createDiv({ cls: "cdh-device-state", attr: { role: "status" } });
+    const checked = info.createDiv();
+    const calendar = info.createDiv();
+
+    const index = el.createEl("details", { cls: "cdh-device-index" });
+    const summary = index.createEl("summary");
+    const scope = index.createEl("p");
+    const body = index.createEl("p");
+    const cache = index.createEl("p");
+    const release = index.createEl("button", { text: "释放闲置缓存", attr: { type: "button" } });
+    index.createEl("p", { text: "搜索索引和预览缓存只留在本机。" });
+    const settings = el.createDiv();
+    const updateIndex = () => {
+      const d = engine.getDiagnostics();
+      summary.setText(!d.metadataReady ? "本机索引 · 正在整理文件…" :
+        `本机索引 · ${d.projects} 个项目 · ${d.notes} 篇笔记 · ${d.attachments} 个附件`);
+      scope.setText(d.metadataReady ? `笔记含索引页，收件箱有 ${d.inbox} 个文件。` : "整理完成后显示文件数量。");
+      body.setText(d.bodyDisabledOnMobile ? "移动端只检索标题和元数据。点「预览」才读取单篇正文。" :
+        engine.isHydratingFullText ? `正在建立正文索引 · ${engine.fullTextProgress.done}/${engine.fullTextProgress.total}` :
+        engine.isFullTextReady ? "正文索引已加载。" :
+        this.plugin.settings.enableFullTextIndex ? "正文索引按需加载，当前未加载。" : "本机已关闭正文检索。");
+      cache.setText(`${d.searchIndex ? "搜索索引已加载 · " : ""}预览缓存 ${d.snippets}/${d.snippetLimit} 条。` +
+        (d.searchInUse ? "正在检索或读取预览，结束后可释放。" : d.canRelease ? "释放后可按需重建，不会删除文件。" : "暂无闲置缓存。"));
+      release.disabled = !d.canRelease;
+    };
+    index.addEventListener("toggle", updateIndex);
+    release.addEventListener("click", () => {
+      if (engine.releaseIdleSearchMemory()) new Notice("已释放本机闲置缓存。");
+      updateIndex();
+    });
+
+    const updateSummary = () => {
+      const { profile, devices, feed, calendarData } = this.plugin;
+      vault.setText(profile.name);
+      const mode = devices.stageOnly ? "加密配对 · 仅看板阶段" : devices.personal ? "个人库 · 完整记录" : "加密配对 · 完整记录";
+      const status = !profile.current ? "库名已更改，请重新加载插件" :
+        devices.paused ? "已暂停" : devices.error ? "上次同步未完成" :
+        devices.team && !devices.paired ? "请恢复配对" : devices.pending ? "待写入" :
+        devices.conflicts.length ? `${devices.conflicts.length} 项冲突待处理` : "";
+      state.setText(devices.enabled ? [mode, status].filter(Boolean).join(" · ") :
+        devices.team ? "仅本机保存 · 尚未配对" : "仅本机保存 · 未连接个人库");
+      state.toggleClass("is-warning", !profile.current || !!devices.error || !!devices.conflicts.length);
+      // lastRead advances after a successful scan, even if the subsequent write fails.
+      const last = devices.lastRead;
+      const stale = last && Date.now() - last > 15 * 60_000 && !devices.paused && !devices.error;
+      checked.hidden = !devices.enabled;
+      checked.setText(last ? `本机上次成功检查库文件：${new Date(last).toLocaleString()}${stale ? "。记录较早，请刷新核对。" : ""}` :
+        "启动后，本机尚未成功检查库文件。");
+      calendar.hidden = !feed.available;
+      calendar.setText(feed.available ? calendarData.error || feed.describe(calendarData.fetchedAt) ||
+        (feed.publishing ? "日程：本机读取，发布至个人库" : feed.readsMac ? "日程：仅本机读取" : "日程：等待 Mac 快照") : "");
+    };
+
+    let open = true;
     const render = () => {
-      const el = this.contentEl;
-      el.empty();
-      el.addClass("cdh-device-panel");
-      const { profile, devices, engine, feed, calendarData } = this.plugin;
-      const platform = Platform.isWin ? "Windows" : Platform.isIosApp ? Platform.isTablet ? "iPadOS" : "iOS" :
-        macCalendar ? "macOS" : mobile ? "Android" : "Linux";
-      const info = el.createDiv({ cls: "cdh-device-summary" });
-      info.createEl("strong", { text: profile.name });
-      info.createSpan({ text: `${platform} · v${this.plugin.manifest.version}` });
-      const stats = engine.getStats();
-      info.createDiv({ text: engine.isMetadataReady ? `${stats.totalCompanies} 个项目 · ${stats.totalNotes} 篇笔记` : "正在整理项目和笔记…" });
-      info.createDiv({ text: devices.error || (devices.paused ? "本机同步已暂停" : devices.pending ? "有修改等待写入" :
-        devices.enabled ? `同步目录 · ${devices.dir}` : "行动和备忘只在本机保存") });
-      if (devices.lastRead) info.createDiv({ text: `上次检查库文件：${new Date(devices.lastRead).toLocaleString()}` });
-      if (feed.available) info.createDiv({ text: calendarData.error || feed.describe(calendarData.fetchedAt) ||
-        (feed.publishing ? "日程：本机读取，发布至个人库" : "日程：仅本机读取") });
-      deviceSettings(this.plugin, el, render);
+      if (!open) return;
+      updateSummary();
+      updateIndex();
+      settings.empty();
+      deviceSettings(this.plugin, settings, render);
     };
-    this.refresh = () => {
-      if (!this.contentEl.querySelector("input:focus,select:focus,.cdh-pair-code:not(:placeholder-shown),.cdh-paste:disabled")) render();
+    const refresh = () => {
+      if (settings.querySelector("input:focus,select:focus,.cdh-pair-code:not(:placeholder-shown),.cdh-paste:disabled,input[readonly]")) {
+        updateSummary();
+        return;
+      }
+      render();
     };
-    this.plugin.engine.on("device-status", this.refresh);
     render();
-    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    const stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    engine.on("device-status", refresh);
+    engine.on("calendar-updated", updateSummary);
+    engine.on("index-updated", updateIndex);
+    engine.on("fulltext-progress", updateIndex);
+    engine.on("search-cache", updateIndex);
+    this.cleanup = () => {
+      open = false;
+      engine.off("device-status", refresh);
+      engine.off("calendar-updated", updateSummary);
+      engine.off("index-updated", updateIndex);
+      engine.off("fulltext-progress", updateIndex);
+      engine.off("search-cache", updateIndex);
+      index.removeEventListener("toggle", updateIndex);
+      stopEditing?.();
+      settings.querySelectorAll<HTMLInputElement>(".cdh-pair-code,input[readonly]").forEach(field => { field.value = ""; });
+    };
   }
 
   onClose(): void {
-    if (this.refresh) this.plugin.engine.off("device-status", this.refresh);
-    this.stopEditing?.();
+    this.cleanup?.();
+    this.cleanup = undefined;
     this.contentEl.empty();
   }
 }
@@ -103,14 +172,16 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
   }
   if (sync.enabled) {
     const description = sync.paused ? "本机已暂停，期间的修改会在恢复后合并。"
-      : sync.error || `${sync.personal ? "个人库文件" : "加密配对"} · ${sync.peerCount} 台其他设备有记录。${sync.pending ? "有待写入的修改。" : ""}`;
+      : sync.error || (sync.stageOnly ? `${sync.boardStatus}。` :
+        `${sync.personal ? "个人库明文文件" : "加密配对"} · ${sync.peerCount} 台其他设备有记录。${sync.pending ? "有待写入的修改。" : ""}`);
     new Setting(el).setName(sync.stageOnly ? "仅同步看板阶段" : "行动、备忘、置顶与看板位置")
-      .setDesc(sync.stageOnly ? `${sync.error || sync.boardStatus}。行动、备忘、置顶和日历不参与同步。`
-        : `${description} 显示偏好、最近记录和已读状态只留在本机。`)
+      .setDesc(description + (sync.stageOnly ? "行动、备忘、置顶和日历不参与同步。" : "显示偏好、最近记录和已读状态只留在本机。"))
       .addButton(b => b.setButtonText(sync.paused ? "恢复同步" : "暂停同步")
         .onClick(() => run(() => plugin.pauseDevices(!sync.paused), b.buttonEl)))
       .addButton(b => b.setButtonText("刷新").setDisabled(sync.paused)
         .onClick(() => run(() => plugin.pullDevices(true), b.buttonEl)));
+    el.createEl("p", { cls: "setting-item-description", text: `同步目录：${sync.dir || "等待成员目录下载"}。` +
+      (sync.personal ? "记录以明文保存，仅适用于本人独享的库。" : "团队可见加密文件名，请勿把配对码写入库中。") });
     if (sync.stageOnly) {
       const list = el.createDiv({ cls: "cdh-receipts" });
       if (!sync.peerCount) list.createEl("p", { text: "还没有其他设备接入。请在其他设备的同一个库中，打开「设备与同步」并粘贴阶段配对码。" });
@@ -121,7 +192,7 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
           row.createSpan({ text: receipt.device });
           row.createSpan({ text: receipt.received ? "已接收" : "等待回执", cls: receipt.received ? "is-received" : "" });
         }
-        list.createEl("p", { text: "仅列出已配对的设备。回执表示对方已经合并记录，不代表人已查看。" });
+        list.createEl("p", { text: "设备按平台和标识前六位区分。回执只表示对方已合并记录，不代表当前在线或本人已查看。" });
       }
     }
     if (sync.conflicts.length) el.createEl("p", { text: "以下记录在多台设备上同时修改。请选择要保留的版本。" });

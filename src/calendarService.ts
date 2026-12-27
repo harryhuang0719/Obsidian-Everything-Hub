@@ -80,9 +80,8 @@ function matchCompanyFromTitle(
   let bestLen = 0;
 
   for (const c of companies) {
-    const candidates = [c.name, ...c.aliases];
-    for (const cand of candidates) {
-      const clean = cand.trim();
+    for (let i = -1; i < c.aliases.length; i++) {
+      const clean = (i === -1 ? c.name : c.aliases[i]).trim();
       if (clean.length < 2) continue;
       // Avoid noisy 2-char English false positives like "AI", "EV", "BP"
       if (/^[a-z0-9]{1,2}$/i.test(clean)) continue;
@@ -93,6 +92,34 @@ function matchCompanyFromTitle(
     }
   }
   return best;
+}
+
+function isWorkMeeting(summary: string, calendar: string, url: string, project: CompanyEntity | null): boolean {
+  return !PERSONAL_NOISE_RE.test(summary) && (Boolean(url) || Boolean(project) || calendar === "日历" ||
+    /路演|交流|拜访|访谈|会议|投资|项目|基金|lp|ic|pb|复盘/i.test(summary));
+}
+
+/** A note edit can change a match, not the calendar itself. A small changed set
+ * rules out most occurrences before running the longest-alias match again. */
+export function relinkMacEvents(events: CalendarEventItem[], engine: VaultIndexEngine, changed?: ReadonlySet<string>): boolean {
+  const companies = engine.getAllCompanies();
+  const candidates: CompanyEntity[] = [];
+  if (changed) for (const key of changed) {
+    const company = engine.getCompany(key);
+    if (company) candidates.push(company);
+  }
+  let changedSnapshot = false;
+  for (const event of events) {
+    if (event.isHoliday) continue;
+    const old = event.matchedCompany?.key;
+    if (changed && !(old && changed.has(old)) && !matchCompanyFromTitle(event.summary, candidates)) continue;
+    event.matchedCompany = matchCompanyFromTitle(event.summary, companies);
+    if (event.matchedCompany?.key === old) continue;
+    event.isWorkMeeting = !event.allDay && isWorkMeeting(event.summary, event.calendarName, event.meetingUrl, event.matchedCompany);
+    event.review = event.isPast && event.isWorkMeeting ? { state: "pending", candidates: [] } : null;
+    changedSnapshot = true;
+  }
+  return changedSnapshot;
 }
 
 export async function fetchMacCalendarEvents(
@@ -193,14 +220,7 @@ LIMIT 160;
 
           const matchedCompany = isHoliday ? null : matchCompanyFromTitle(summary, companies);
 
-          const looksLikeWorkMeeting =
-            !isHoliday &&
-            !allDay &&
-            !PERSONAL_NOISE_RE.test(summary) &&
-            (Boolean(meetingUrl) ||
-              Boolean(matchedCompany) ||
-              calendarName === "日历" ||
-              /路演|交流|拜访|访谈|会议|投资|项目|基金|lp|ic|pb|复盘/i.test(summary));
+          const looksLikeWorkMeeting = !isHoliday && !allDay && isWorkMeeting(summary, calendarName, meetingUrl, matchedCompany);
 
           events.push({
             id: dedupKey,

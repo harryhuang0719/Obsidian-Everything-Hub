@@ -9,6 +9,7 @@ import type { BoardPosition } from "./workspaceMemory";
 import { LaneLayout } from "./laneLayout";
 import { changeSummary, dueLabel } from "./workflow";
 import { actionable, formatFileSize, localDay, renderBatch } from "./ui";
+import { watchMobileEditing } from "./mobileEditing";
 import { CalendarEventItem } from "./calendarService";
 import { macCalendar, mobile, phone, modKey, shortcut } from "./runtime";
 import { safeMeetingUrl } from "./calendarSnapshot";
@@ -231,8 +232,7 @@ export class DealHubView extends ItemView {
   private feedExpanded = false;
   private pendingPaint = false;
   private lastScroll = 0;
-  private viewportFrame = 0;
-  private paneObserver?: ResizeObserver;
+  private stopEditing?: () => void;
   private detailTimer?: number;
   private returnFocus: HTMLElement | null = null;
   private drawerHistory: string[] = [];
@@ -344,14 +344,7 @@ export class DealHubView extends ItemView {
       }));
       this.registerDomEvent(container, "focusout", resume);
     }
-    if (phone) {
-      const viewport = container.ownerDocument.defaultView?.visualViewport;
-      viewport?.addEventListener("resize", this.fitKeyboard);
-      this.registerDomEvent(container, "focusin", this.fitKeyboard);
-      this.registerDomEvent(container, "focusout", this.fitKeyboard);
-      this.paneObserver = new ResizeObserver(this.fitKeyboard);
-      this.paneObserver.observe(container);
-    }
+    this.stopEditing = watchMobileEditing(container, "hub");
     const remember = (event: Event) => {
       if (mobile && event.type === "scroll") this.lastScroll = performance.now();
       if ((this.activeTab !== "board" && this.activeTab !== "search") || this.selectedCompanyKey) return;
@@ -436,50 +429,12 @@ export class DealHubView extends ItemView {
     );
   }
 
-  // Obsidian usually shrinks the leaf itself. Only reserve the remaining
-  // overlap on WebViews where the keyboard shrinks the visual viewport instead.
-  private fitKeyboard = (): void => {
-    const win = this.rootEl.ownerDocument.defaultView!;
-    if (this.viewportFrame) return;
-    this.viewportFrame = win.requestAnimationFrame(() => {
-      this.viewportFrame = 0;
-      const input = this.rootEl.querySelector<HTMLElement>("input:focus:not([type=checkbox]),textarea:focus");
-      const viewport = win.visualViewport;
-      const rect = this.rootEl.getBoundingClientRect();
-      // Obsidian can already inset the leaf for a native side rail. Subtract
-      // the space outside the leaf before applying the hardware safe area.
-      this.rootEl.style.setProperty("--cdh-host-left", `${Math.max(0, rect.left)}px`);
-      this.rootEl.style.setProperty("--cdh-host-right", `${Math.max(0, win.innerWidth - rect.right)}px`);
-      this.rootEl.style.setProperty("--cdh-host-bottom", `${Math.max(0, win.innerHeight - rect.bottom)}px`);
-      const covered = input && viewport && viewport.scale === 1
-        ? Math.max(0, Math.round(rect.bottom - viewport.height - viewport.offsetTop)) : 0;
-      const keyboard = parseFloat(win.getComputedStyle(this.rootEl).getPropertyValue("--keyboard-height")) || 0;
-      // A short pane by itself is not proof that the keyboard is up.
-      const typing = !!input && (keyboard > 80 || covered > 80);
-      this.rootEl.toggleClass("is-typing", typing);
-      this.rootEl.style.setProperty("--cdh-covered", `${covered}px`);
-      if (!input || !typing) return;
-      const scroller = this.drawerEl.contains(input) ? this.drawerEl : this.bodyEl;
-      const field = input.getBoundingClientRect();
-      const region = scroller.getBoundingClientRect();
-      const top = region.top + (scroller === this.drawerEl ? this.drawerEl.querySelector<HTMLElement>(".cdh-drawer-head")!.offsetHeight : 0) + 8;
-      const bottom = region.bottom - 12;
-      // Keep the save button with its editor whenever both fit above the keyboard.
-      const group = input.closest(".cdh-action-editor,.cdh-inline-memo")?.getBoundingClientRect();
-      const target = group && group.height <= bottom - top ? group : field;
-      if (target.top < top) scroller.scrollTop += target.top - top;
-      else if (target.bottom > bottom) scroller.scrollTop += Math.min(target.top - top, target.bottom - bottom);
-    });
-  };
-
   async onClose(): Promise<void> {
     this.cancelTouchMove?.();
     this.captureWorkspace();
     this.plugin.work.flush();
     const win = this.rootEl.ownerDocument.defaultView!;
-    this.paneObserver?.disconnect();
-    win.visualViewport?.removeEventListener("resize", this.fitKeyboard);
-    if (this.viewportFrame) win.cancelAnimationFrame(this.viewportFrame);
+    this.stopEditing?.();
     if (this.detailTimer) win.clearTimeout(this.detailTimer);
     this.laneLayout?.stopResize();
     if (this.renderTimer) window.clearTimeout(this.renderTimer);
@@ -649,12 +604,13 @@ export class DealHubView extends ItemView {
     this.activeTab = tab;
     this.updateNavActive();
     this.renderBody();
-    if (tab === "search") this.searchInputEl?.focus({ preventScroll: true });
+    if (tab === "search" && !mobile) this.searchInputEl?.focus({ preventScroll: true });
   }
 
   public focusSearch(initialQuery?: string): void {
     if (typeof initialQuery === "string") this.jumpToSearch({ query: initialQuery });
     else this.switchTab("search");
+    this.searchInputEl?.focus({ preventScroll: true });
     this.searchInputEl?.select();
   }
 
@@ -731,7 +687,7 @@ export class DealHubView extends ItemView {
       if (this.cancelTouchMove || this.draggedCompanyKey) { this.pendingPaint = true; return; }
       if (mobile) {
         if (this.rootEl.ownerDocument.hidden || this.app.workspace.activeLeaf !== this.leaf ||
-            this.drawerEl.querySelector("textarea:focus,input:focus") || this.bodyEl.querySelector("textarea:focus")) {
+            this.rootEl.querySelector("textarea:focus,input:focus:not([type=checkbox])")) {
           this.pendingPaint = true;
           return;
         }
@@ -2651,10 +2607,11 @@ export class DealHubView extends ItemView {
 
     const input = inputBar.createEl("input", {
       type: phone ? "search" : "text", cls: "cdh-search-input",
-      placeholder: isGeneral ? "搜索项目、策略、工具或笔记" : "搜索公司、赛道、参会人或笔记",
+      placeholder: mobile ? (isGeneral ? "搜项目或笔记" : "搜公司或笔记") :
+        (isGeneral ? "搜索项目、策略、工具或笔记" : "搜索公司、赛道、参会人或笔记"),
       value: this.filter.query, attr: { "aria-label": "检索关键词", "aria-keyshortcuts": "/", autocapitalize: "off", enterkeyhint: "search" },
     });
-    inputBar.createSpan({ cls: "cdh-search-hint", text: "空格分词 · 方向键选择 · 回车打开" });
+    if (!mobile) inputBar.createSpan({ cls: "cdh-search-hint", text: "空格分词 · 方向键选择 · 回车打开" });
     this.searchInputEl = input;
 
     const clearBtn = inputBar.createEl("button", { text: "重置", cls: "cdh-ghost-btn" });

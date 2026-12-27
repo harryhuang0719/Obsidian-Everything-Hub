@@ -6,7 +6,7 @@ const { buildSync } = require("esbuild");
 
 const component = buildSync({
   stdin: {
-    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "normalizer", "types"]
+    contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -40,6 +40,29 @@ function vault(name, roots) {
     loadLocalStorage: key => prefs.get(key) ?? null, saveLocalStorage: (key, value) => value ? prefs.set(key, value) : prefs.delete(key) };
 }
 
+test("mobile editors account for the OS keyboard exactly once in leaves, sheets and resized windows", () => {
+  const { editingBounds } = load(component, ios);
+  const sheet = { top: 0, bottom: 844 };
+  const keyboard = 336;
+  const leaf = { top: 96, bottom: 508 };
+  const keyboardViewport = { offsetTop: 0, height: 508, scale: 1 };
+  assert.equal(editingBounds(sheet, 844, keyboard).end, keyboard);
+  assert.deepEqual(editingBounds(leaf, 844, keyboard, keyboardViewport),
+    { start: 0, end: 0, room: 412, typing: true });
+  const resized = editingBounds(leaf, 508, keyboard, keyboardViewport, keyboard);
+  assert.equal(resized.room, 412);
+  assert.equal(resized.end, 0);
+  assert.equal(editingBounds(leaf, 508, 0, keyboardViewport, keyboard).typing, true);
+});
+
+test("a panned visual viewport protects both edges; zoom and a short pane alone do not hide navigation", () => {
+  const { editingBounds } = load(component, ios);
+  const box = { top: 52, bottom: 669 };
+  const view = { offsetTop: 92, height: 340, scale: 1 };
+  assert.deepEqual(editingBounds(box, 669, 0, view), { start: 40, end: 237, room: 340, typing: true });
+  assert.equal(editingBounds(box, 669, 0, { ...view, scale: 2 }).typing, false);
+  assert.equal(editingBounds({ top: 48, bottom: 338 }, 390, 0).typing, false);
+});
 test("release bootstrap on Windows and iOS never loads the Mac calendar driver", () => {
   const code = readFileSync("main.js", "utf8");
   for (const platform of [win, ios]) {

@@ -5,6 +5,7 @@ import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
+import { watchMobileEditing } from "./mobileEditing";
 import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
 import type { Conflict, SharedState } from "./sharedState";
@@ -694,17 +695,28 @@ export default class CdhDealHubPlugin extends Plugin {
 
 class CdhDealHubSettingTab extends PluginSettingTab {
   plugin: CdhDealHubPlugin;
+  private stopEditing?: () => void;
 
   constructor(app: App, plugin: CdhDealHubPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
+  hide(): void {
+    this.stopEditing?.();
+    this.stopEditing = undefined;
+    const code = this.containerEl.querySelector<HTMLInputElement>(".cdh-pair-code");
+    if (code) code.value = "";
+    super.hide();
+  }
+
   display(): void {
     const { containerEl } = this;
+    this.stopEditing?.();
     containerEl.empty();
     containerEl.createEl("h2", { text: "Deal / Vault Hub 设置" });
     deviceSettings(this.plugin, containerEl, () => this.display());
+    if (containerEl.querySelector(".cdh-pair-code")) this.stopEditing = watchMobileEditing(containerEl, "settings");
 
     if (!mobile) new Setting(containerEl)
       .setName("工作台模式")

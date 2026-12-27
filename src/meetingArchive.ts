@@ -4,6 +4,7 @@ import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
 import type { NoteRecord } from "./types";
 import { localDay } from "./ui";
+import { watchMobileEditing } from "./mobileEditing";
 import { nextDay } from "./workflow";
 
 interface Suggestion { path: string; reason: string; score: number }
@@ -124,6 +125,7 @@ export class MeetingArchive {
 }
 
 export class MeetingReviewModal extends Modal {
+  private stopEditing?: () => void;
   constructor(private plugin: CdhDealHubPlugin, private event: CalendarEventItem) { super(plugin.app); }
 
   onOpen(): void {
@@ -168,6 +170,7 @@ export class MeetingReviewModal extends Modal {
     }
     const query = root.createEl("input", { type: "search", cls: "cdh-text-input", placeholder: "按标题、路径或项目找其他笔记", attr: { "aria-label": "选择要关联的笔记" } });
     root.insertBefore(query, list);
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
     const render = () => {
       list.empty();
       const term = query.value.trim().toLowerCase();
@@ -198,5 +201,10 @@ export class MeetingReviewModal extends Modal {
       this.close();
       plugin.openIntakeModal({ company: event.matchedCompany?.name, date: event.dateStr, titleHint: event.summary });
     });
+  }
+
+  onClose(): void {
+    this.stopEditing?.();
+    this.contentEl.empty();
   }
 }

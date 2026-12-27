@@ -2,6 +2,7 @@ import { App, Modal, Notice, normalizePath, setIcon } from "obsidian";
 import { AiAssistantTarget, buildArchivalPrompt, sendPromptToAssistant } from "./claudianBridge";
 import type CdhDealHubPlugin from "./main";
 import { formatFileSize, localDay } from "./ui";
+import { addPasteButton, watchMobileEditing } from "./mobileEditing";
 import { mobile, portableName, uniqueId } from "./runtime";
 
 export interface IntakePrefill {
@@ -49,6 +50,7 @@ const BUCKETS = {
 };
 
 export class IntakeDropzoneModal extends Modal {
+  private stopEditing?: () => void;
   constructor(private plugin: CdhDealHubPlugin, private prefill: IntakePrefill = {}) {
     super(plugin.app);
   }
@@ -56,7 +58,14 @@ export class IntakeDropzoneModal extends Modal {
   onOpen(): void {
     this.contentEl.empty();
     this.contentEl.addClass("cdh-intake-modal");
+    if (mobile) this.titleEl.setText("收集到 Inbox");
     new IntakeForm(this.contentEl, this.plugin, this.prefill, () => this.close());
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+  }
+
+  onClose(): void {
+    this.stopEditing?.();
+    this.contentEl.empty();
   }
 }
 
@@ -85,15 +94,18 @@ export class IntakeForm {
     const contentEl = this.el = parent.createDiv({
       cls: inline ? "cdh-intake-form cdh-inline-intake-card" : "cdh-intake-form",
     });
-    const head = contentEl.createDiv({ cls: "cdh-fb-head" });
-    head.createEl("h3", { text: mobile ? "收集到 Inbox" : inline ? "快速归档" : "上传归档", cls: "cdh-modal-title" });
-    if (!mobile) {
+    if (mobile) {
+      contentEl.addClass("cdh-mobile-intake");
+      if (inline) contentEl.createEl("h3", { text: "收集到 Inbox", cls: "cdh-modal-title" });
+    } else {
+      const head = contentEl.createDiv({ cls: "cdh-fb-head" });
+      head.createEl("h3", { text: inline ? "快速归档" : "上传归档", cls: "cdh-modal-title" });
       const target = this.assistant = head.createEl("select", {
         cls: "cdh-select", attr: { "aria-label": "归档助手" },
       });
       target.createEl("option", { value: "claudian", text: "Claudian" });
       target.createEl("option", { value: "codex", text: "Codex Panel" });
-    } else contentEl.addClass("cdh-mobile-intake");
+    }
     const shared = plugin.profile.team;
     contentEl.createDiv({
       text: mobile ? `${shared ? "团队库成员可见。" : ""}存入 ${INBOX}，回到电脑再归档。`
@@ -207,13 +219,21 @@ export class IntakeForm {
     for (const b of choices) bucket.createEl("option", { value: b, text: b });
     if (prefill.bucketFolder && choices.includes(prefill.bucketFolder)) bucket.value = prefill.bucketFolder;
 
-    const paste = field(contentEl, "原始记录").createEl("textarea", {
+    const record = mobile ? contentEl.createDiv({ cls: "cdh-field" }) : field(contentEl, "原始记录");
+    const paste = record.createEl("textarea", {
       cls: "cdh-intake-textarea",
       attr: {
+        "aria-label": "原始记录",
         rows: inline ? "4" : "6",
         placeholder: prefill.titleHint ? `粘贴「${prefill.titleHint}」的纪要或转写稿` : "可直接粘贴笔记或转写稿，也可和文件一起保存",
       },
     });
+    if (mobile) {
+      const row = record.createDiv({ cls: "cdh-record-head" });
+      row.createSpan({ text: "原始记录", cls: "cdh-field-label" });
+      addPasteButton(row, paste, "粘贴文字");
+      record.prepend(row);
+    }
     const details = contentEl.createEl("details", { cls: "cdh-extra" });
     details.createEl("summary", { text: "补充归档要求" });
     const extra = details.createEl("input", {

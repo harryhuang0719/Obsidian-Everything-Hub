@@ -1,6 +1,7 @@
 import { Modal, Notice, Platform, Setting } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { macCalendar, mobile } from "./runtime";
+import { addPasteButton, watchMobileEditing } from "./mobileEditing";
 import { getStageMeta } from "./types";
 import type { BoardStage } from "./types";
 import type { Conflict } from "./sharedState";
@@ -14,6 +15,7 @@ function describe(plugin: CdhDealHubPlugin, conflict: Conflict, value: Conflict[
 
 export class DevicePanel extends Modal {
   private refresh?: () => void;
+  private stopEditing?: () => void;
   constructor(private plugin: CdhDealHubPlugin) { super(plugin.app); }
 
   onOpen(): void {
@@ -38,14 +40,16 @@ export class DevicePanel extends Modal {
       deviceSettings(this.plugin, el, render);
     };
     this.refresh = () => {
-      if (!this.contentEl.querySelector("input:focus,select:focus")) render();
+      if (!this.contentEl.querySelector("input:focus,select:focus,.cdh-pair-code:not(:placeholder-shown),.cdh-paste:disabled")) render();
     };
     this.plugin.engine.on("device-status", this.refresh);
     render();
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
   }
 
   onClose(): void {
     if (this.refresh) this.plugin.engine.off("device-status", this.refresh);
+    this.stopEditing?.();
     this.contentEl.empty();
   }
 }
@@ -72,7 +76,7 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       })));
   }
   if (sync.team && plugin.profile.folders.size && !sync.enabled) {
-    new Setting(el).setName("我的成员目录").setDesc("配对前在两台设备选择自己的同一目录。更改后请重新加载插件。")
+    new Setting(el).setName("我的成员目录").setDesc("两台设备需选择同一目录。改动后请重载插件。")
       .addDropdown(d => {
         for (const [member, root] of plugin.profile.folders) d.addOption(member, root);
         d.setValue(plugin.profile.owner).onChange(member => {
@@ -136,7 +140,7 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
     new Setting(el).setName("设备配对不可用").setDesc(plugin.profile.teamDir ? "请升级至 Obsidian 1.11.4 或以上，并使用支持 Web Crypto 的设备。记录仅保存在本机。" : "等待成员目录下载，再重新加载插件。记录仅保存在本机。");
   } else if (sync.team && !sync.paired) {
     const setup = new Setting(el).setName(sync.enabled ? "恢复配对" : "配对自己的设备")
-      .setDesc(`默认仅本机保存。配对后，${sync.dir} 中将出现仅含密文的同步笔记，团队可见文件名。请私下传递配对码，不要写入库中。不会同步个人日历。`);
+      .setDesc(`配对后，团队能看到 ${sync.dir} 下的加密文件名。个人日历不同步。请私下传递配对码，不要写入库中。`);
     if (!mobile && !sync.enabled) {
       setup.addButton(b => b.setButtonText("仅配对看板阶段").onClick(() => run(() => plugin.pairDevice(), b.buttonEl)));
       const more = el.createEl("details");
@@ -146,18 +150,38 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
     }
     let code: HTMLInputElement;
     let confirmAll = false;
-    new Setting(el).setName("使用已有配对码").addText(t => {
+    const entry = new Setting(el).setName("使用已有配对码");
+    entry.settingEl.addClass("cdh-pair-entry");
+    entry.addText(t => {
       code = t.inputEl;
+      code.addClass("cdh-pair-code");
       code.type = "password";
       code.autocomplete = "off";
       code.setAttribute("aria-label", "桌面端配对码");
       code.autocapitalize = "none";
       code.spellcheck = false;
       code.placeholder = "粘贴桌面端配对码";
-    }).addButton(b => {
-      code.addEventListener("input", () => { confirmAll = false; b.setButtonText("连接"); });
-      b.setButtonText("连接").onClick(() => {
+      if (mobile) {
+        code.setAttribute("enterkeyhint", "done");
+        code.setAttribute("autocorrect", "off");
+        code.addEventListener("keydown", e => {
+          if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); code.blur(); }
+        });
+        addPasteButton(entry.controlEl, code, "粘贴");
+      }
+    });
+    entry.addButton(b => {
+      b.buttonEl.addClass("cdh-connect");
+      // Keep the compact row in place until the tap lands and click blurs the field.
+      if (mobile) b.buttonEl.addEventListener("pointerdown", e => e.preventDefault());
+      code.addEventListener("input", () => {
+        confirmAll = false;
+        b.setButtonText("连接").setDisabled(!code.value.trim());
+      });
+      b.setButtonText("连接").setDisabled(true).onClick(() => {
         const value = code.value.trim();
+        if (!value) return;
+        if (mobile) code.blur();
         const all = value.startsWith("hub1.");
         if (all && !confirmAll) {
           confirmAll = true;

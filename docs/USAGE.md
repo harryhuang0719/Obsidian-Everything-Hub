@@ -1,6 +1,6 @@
 # Everything Hub 使用手册
 
-[快速安装](https://harryhuang0719.github.io/Obsidian-Everything-Hub/) · [返回首页](../README.md) · [产品介绍 PDF](Everything-Hub.pdf)
+[快速安装](https://harryhuang0719.github.io/Obsidian-Everything-Hub/) · [返回首页](../README.md) · [产品介绍 PDF](Everything-Hub.pdf) · [可编辑演示文稿 PPTX](Everything-Hub.pptx)
 
 **入口名称**：插件管理器中是「CDH Deal Hub」，个人工作台显示「Everything Hub」，团队看板显示「Deal Hub」。点工作台左上角名称可查看当前库、版本、设备连接和索引状态。显示模式与读写、发布、配对权限分开判断。
 

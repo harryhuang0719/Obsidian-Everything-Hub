@@ -6,11 +6,11 @@
 
 在 Everything Hub 里，点开会议旁的项目资料，把两篇原文并排看：**前一个是出货日，后一个是验收日。** 选中「会后索取签字版验收单」，填上跟进日期，保存为一条能回到原文的行动。
 
-[![Everything Hub：在电脑上查看项目，在手机上准备下一场会。点击翻阅产品介绍](docs/showcase/cover.webp)](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pdf)
+[![Everything Hub 是基于 Obsidian 的第三方项目管理插件。点击查看笔记属性、双链和原生编辑器集成演示](docs/showcase/cover.webp)](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pdf)
 
 Hub 把现有 Markdown 笔记、附件、会议和行动按项目串起来。继续使用 Obsidian 原生编辑器，无需先整理目录，也不需要 AI 账户。下方均为虚构项目的界面演示。
 
-**v3.0.1** · macOS、Windows、iPhone、iPad · [演示文稿 PPTX](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/download/3.0.1/Everything-Hub-3.0.1.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.0.1) · [English quick start](#english-quick-start)
+**v3.0.1** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.0.1) · [English quick start](#english-quick-start)
 
 ## 快速安装
 

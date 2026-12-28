@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>安装 Everything Hub · Obsidian</title>
+  <style>
+    :root {
+      --paper: #f8f7f3;
+      --ink: #29251f;
+      --body: #504b42;
+      --caption: #655f54;
+      --line: rgb(81 59 28 / 21%);
+      --tray: #eeebe4;
+      --gold: #ffb323;
+      --pressed: #f3a414;
+      --on-gold: #332209;
+      --accent: #814500;
+      --rail: 3rem;
+      --ease: cubic-bezier(.2, .75, .25, 1);
+      background: var(--paper);
+      color: var(--ink);
+      font: 100%/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow-wrap: anywhere;
+      scrollbar-color: var(--caption) var(--paper);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #1b1a18;
+        --ink: #faf7ee;
+        --body: #dcd5c8;
+        --caption: #c0b8a9;
+        --line: rgb(250 237 208 / 22%);
+        --tray: #302e2a;
+        --pressed: #ffd17b;
+        --accent: #ffd078;
+      }
+    }
+    * { box-sizing: border-box; }
+    ::selection { color: var(--on-gold); background: var(--gold); }
+    body { margin: 0 auto; max-width: 61rem; padding: 0 3rem 3rem; }
+    h1, h2, p, ol { margin: 0; }
+    h1, h2 { line-height: 1.25; text-wrap: balance; }
+    h1 { font-size: 3.5rem; letter-spacing: -.035em; }
+    h2 { font-size: 1.375rem; letter-spacing: -.015em; }
+    p, li { color: var(--body); text-wrap: pretty; }
+    strong, h2 { color: var(--ink); }
+    a { color: var(--accent); text-underline-offset: .2em; }
+    a, button, summary { touch-action: manipulation; }
+    a:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 4px;
+    }
+    svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    code { font: .9375rem/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; }
+    header, .guide, .action, .repo, summary { display: flex; align-items: center; gap: .6rem; }
+    header, summary { justify-content: space-between; }
+    header { padding: 2rem 0 1.75rem; }
+    .guide { color: var(--body); min-height: 44px; font-size: .9375rem; text-decoration: none; }
+    .intro { margin: .75rem 0 2rem; font-size: 1.125rem; }
+    .steps { list-style: none; padding: 0; border-block: 2px solid var(--ink); }
+    .step {
+      display: grid;
+      grid-template-columns: var(--rail) minmax(0, 1fr) 13rem;
+      align-items: start;
+      padding: 1.75rem 0;
+    }
+    .step + .step, details + details { border-top: 1px solid var(--line); }
+    .number { font-size: 1.125rem; font-weight: 600; line-height: 1.55; font-variant-numeric: tabular-nums; color: var(--accent); }
+    .instruction { padding-right: 1.5rem; }
+    .instruction p { margin-top: .375rem; }
+    .action, button {
+      justify-content: center;
+      min-height: 3rem;
+      padding: .625rem 1rem;
+      background: transparent;
+      color: var(--ink);
+      border: 1px solid var(--caption);
+      border-radius: 8px;
+      font: inherit;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color .16s var(--ease), transform .16s var(--ease);
+    }
+    .primary { padding-inline: .625rem; background: var(--gold); color: var(--on-gold); border-color: transparent; }
+    .repo, #copy-status, noscript { grid-column: 2 / -1; }
+    .repo { background: var(--tray); border-radius: 8px; padding: .25rem .375rem .25rem 1rem; margin-top: 1rem; min-height: 3.25rem; }
+    #repo-id { color: var(--ink); -webkit-user-select: all; user-select: all; }
+    button {
+      margin-left: auto;
+      min-width: 44px;
+      min-height: 44px;
+      padding: .5rem .75rem;
+      flex: none;
+      color: var(--accent);
+      font-size: .9375rem;
+      border-color: transparent;
+    }
+    button[aria-disabled] { cursor: progress; opacity: .75; }
+    #copy-status, noscript, footer { color: var(--caption); font-size: .9375rem; }
+    #copy-status:not(:empty), noscript { margin-top: .5rem; }
+    details { color: var(--body); }
+    summary {
+      list-style: none;
+      cursor: pointer;
+      color: var(--ink);
+      font-weight: 600;
+      padding: 1rem 0;
+    }
+    summary::-webkit-details-marker { display: none; }
+    details[open] summary { margin-bottom: .625rem; }
+    summary svg { transition: transform .18s var(--ease); }
+    details[open] summary svg { transform: rotate(180deg); }
+    details p, details ol { max-width: 44rem; padding-bottom: 1.25rem; }
+    details ol { padding-left: 1.5rem; }
+    details li + li { margin-top: .625rem; }
+    details a { display: inline-block; padding-block: .5rem; }
+    footer { padding-top: 1.25rem; border-top: 1px solid var(--line); }
+    @media (hover: hover) {
+      .guide:hover, summary:hover { color: var(--accent); text-decoration: underline; text-underline-offset: .22em; }
+      .action:hover { background: var(--tray); }
+      .primary:hover { background: var(--pressed); }
+      button:not([aria-disabled]):hover { background: var(--paper); }
+    }
+    .action:active, button:active { transform: scale(.98); }
+    @media (max-width: 48rem) {
+      :root { --rail: 2.25rem; }
+      body { padding: 0 1.25rem 2rem; }
+      header { padding: 1rem 0; }
+      h1 { font-size: 2.25rem; }
+      h2 { font-size: 1.25rem; }
+      .intro { font-size: 1rem; margin: .5rem 0 1.25rem; }
+      .step { grid-template-columns: var(--rail) minmax(0, 1fr); padding: 1rem 0; }
+      .number { font-size: 1rem; }
+      .instruction { padding: 0; }
+      .action { grid-column: 2; margin-top: .75rem; }
+      .repo { padding-left: .75rem; margin-top: .75rem; }
+    }
+    @media (max-width: 32rem) {
+      .repo, #copy-status, noscript { grid-column: 1 / -1; }
+      .repo { padding-block: .5rem; gap: .25rem; }
+      #repo-id { font-size: .875rem; }
+      button { padding-inline: .5rem; }
+    }
+    @media (max-width: 23rem) {
+      :root { --rail: 1.875rem; }
+      body { padding-inline: 1rem; }
+      h1 { font-size: 1.875rem; }
+      header { padding-block: .625rem; }
+      .step { padding-block: 1rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .action, button, summary svg { transition: none; }
+      .action:active, button:active { transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <svg width="49" height="46" viewBox="0 0 49 46" aria-hidden="true">
+      <path d="m3 29 20 11a3 3 0 0 0 3 0l20-11M3 21l20 11a3 3 0 0 0 3 0l20-11" stroke-width="3"/>
+      <path d="m4 12 19-10a3 3 0 0 1 3 0l19 10q2 1 0 2L26 24a3 3 0 0 1-3 0L4 14q-2-1 0-2Z" fill="var(--gold)" stroke-width="2.5"/>
+      <path d="m19 13 5.5-3 5.5 3-5.5 3Z" fill="var(--on-gold)" stroke="none"/>
+    </svg>
+    <a class="guide" href="https://github.com/harryhuang0719/Obsidian-Everything-Hub#readme">使用指南
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+    </a>
+  </header>
+  <main>
+    <h1>安装 Everything Hub</h1>
+    <p class="intro">先在电脑、iPhone 或 iPad 的 Obsidian 中打开要使用的库。每个库单独安装。</p>
+    <ol class="steps" role="list">
+      <li class="step" id="brat">
+        <span class="number" aria-hidden="true">01</span>
+        <div class="instruction">
+          <h2>启用 BRAT</h2>
+          <p>在「设置 → 第三方插件」允许使用插件，安装并启用 BRAT。已启用可跳过。</p>
+        </div>
+        <a class="action" href="obsidian://show-plugin?id=obsidian42-brat">打开 BRAT 详情</a>
+      </li>
+      <li class="step" id="install">
+        <span class="number" aria-hidden="true">02</span>
+        <div class="instruction">
+          <h2>添加 Everything Hub</h2>
+          <p>按钮会填好仓库地址。核对目标库，选择最新正式版并确认安装。</p>
+        </div>
+        <a class="action primary" href="obsidian://brat?plugin=harryhuang0719/Obsidian-Everything-Hub&amp;version=latest">用 BRAT 添加 Hub
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+        </a>
+        <div class="repo">
+          <code id="repo-id">harryhuang0719/Obsidian-Everything-Hub</code>
+          <button id="copy" type="button" aria-label="复制仓库地址" hidden>复制</button>
+        </div>
+        <noscript>请手动选中并复制仓库地址。</noscript>
+        <p id="copy-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      </li>
+      <li class="step" id="setup">
+        <span class="number" aria-hidden="true">03</span>
+        <div class="instruction">
+          <h2>启用 CDH Deal Hub</h2>
+          <p>启用后，点下方按钮或运行同名命令。只在本机使用可以不勾任何选项。</p>
+        </div>
+        <a class="action" href="obsidian://cdh-deal-hub?action=setup">快速设置与权限</a>
+      </li>
+    </ol>
+    <details id="troubleshooting">
+      <summary>点了没反应，或打开了别的库？
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+      </summary>
+      <p>内置浏览器或文件预览可能拦截应用链接。改用 Safari 或系统浏览器，按提示打开 Obsidian。若库不对，取消操作，切回目标库，按以下步骤手动添加。</p>
+      <ol>
+        <li>在「设置 → 第三方插件 → 浏览」搜索 BRAT，或查看 <a href="https://obsidian.md/plugins?id=obsidian42-brat">BRAT 官方目录页</a>，安装并启用。</li>
+        <li>复制第 2 步的地址，在命令面板运行 <strong lang="en">BRAT: Add a beta plugin for testing</strong>，粘贴地址并确认安装。公开仓库无需令牌。</li>
+        <li>完成第 3 步。若找不到「快速设置与权限」，请先更新 Hub 至 3.0.1 或以上。也可直接运行「打开工作台」。</li>
+      </ol>
+    </details>
+    <details id="manual">
+      <summary>电脑上用 ZIP 手动安装或更新
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+      </summary>
+      <ol>
+        <li><a href="https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/latest/download/cdh-deal-hub.zip">下载最新版 cdh-deal-hub.zip</a> 并解压。不要下载 Source code。此方式不需要 BRAT。</li>
+        <li>首次安装，把解压出的 <code>cdh-deal-hub</code> 文件夹放入目标库的 <code>.obsidian/plugins/</code>。使用自定义配置目录时，替换路径中的 <code>.obsidian</code>。</li>
+        <li><strong>更新前先保存草稿，停用插件，保留原有的 <code>data.json</code>。</strong>只替换 <code>cdh-deal-hub/</code> 下的 <code>manifest.json</code>、<code>main.js</code> 和 <code>styles.css</code>，不要替换整个目录或再套一层同名文件夹。</li>
+        <li>重启 Obsidian，在「设置 → 第三方插件」启用 CDH Deal Hub，再回第 3 步。</li>
+      </ol>
+    </details>
+    <details id="privacy">
+      <summary>个人库和共享库需要哪些权限？
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+      </summary>
+      <p>第三方插件继承 Obsidian 的访问范围，请只安装信任的插件。看板、检索和行动无需日历或设备配对。打开设置不会自动授权。</p>
+      <p>在 Mac 私人库可分别勾选连接个人库、读取本机日程和发布工作日程，一次点「应用所选」。个人库同步文件是明文，切勿在共享库勾选。共享库只选自己的目录，看板和私人日程用不同的配对码。</p>
+      <p>首次确认库或目录后，先保存草稿，再关闭并重新启用一次插件。系统弹窗仍需本人确认；拍照、选文件、粘贴仅在使用时请求。</p>
+      <p>笔记仍按原有规则同步。共享库里若只想自己安装，请先确认 Obsidian Sync 不同步第三方插件的安装列表、启用列表和插件设置。</p>
+    </details>
+  </main>
+  <footer>当前 BRAT 和加密配对需要 Obsidian 1.11.4 或更高版本。电脑手动安装 Hub 最低为 1.8.7。下载和查看在线指南需要联网。</footer>
+  <script>
+    const copy = document.getElementById('copy');
+    const repo = document.getElementById('repo-id');
+    const status = document.getElementById('copy-status');
+    copy.hidden = false;
+    copy.addEventListener('click', async () => {
+      if (copy.hasAttribute('aria-disabled')) return;
+      copy.setAttribute('aria-disabled', 'true');
+      status.textContent = '';
+      try {
+        await navigator.clipboard.writeText(repo.textContent);
+        status.textContent = '已复制仓库地址。';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(repo);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        status.textContent = '浏览器未能复制。请长按地址选择「复制」，或按 Ctrl+C / ⌘C。';
+      } finally {
+        copy.removeAttribute('aria-disabled');
+      }
+    });
+  </script>
+</body>
+</html>

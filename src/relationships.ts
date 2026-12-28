@@ -1,6 +1,6 @@
 import type { App } from "obsidian";
 import type { VaultIndexEngine } from "./indexEngine";
-import { cleanCompanyDisplay, makeCompanyKey } from "./normalizer";
+import { cleanCompanyDisplay, makeCompanyKey, personFields, personName, scalarNames } from "./normalizer";
 import { isNoteTemplate } from "./noteTemplates";
 import type { CompanyEntity, NoteRecord } from "./types";
 import type { VaultProfile } from "./vaultProfile";
@@ -42,25 +42,12 @@ export function overviewNodes(graph: RelationshipGraph): RelationNode[] {
 // owners, industry classifications and links never count as a supply claim.
 const fields = new Map<string, string>();
 for (const [label, names] of Object.entries({
-  参与人: "参与者 参与人员 参会人 参会者 参会人员 与会人 与会人员 participant participants attendee attendees",
-  联系人: "对接人 contact contacts contactperson contactpersons",
+  ...personFields,
   上游: "上游企业 上游公司 上游厂商 upstream upstreamcompany upstreamcompanies",
   下游: "下游企业 下游公司 下游厂商 downstream downstreamcompany downstreamcompanies",
   供应商: "上游供应商 主要供应商 核心供应商 供应商名单 supplier suppliers vendor vendors keysuppliers upstreamsupplier upstreamsuppliers",
   客户: "下游客户 主要客户 核心客户 客户名单 client clients customer customers keyclients keycustomers downstreamclient downstreamclients downstreamcustomer downstreamcustomers",
 })) for (const name of [label, ...names.split(" ")]) fields.set(name, label);
-
-// A list item is already a name; keep its punctuation. In scalar lists,
-// commas inside wikilinks (and before legal suffixes) belong to the name.
-function* scalarNames(text: string): Generator<string> {
-  let start = 0;
-  for (const part of text.matchAll(/\[\[[^\]\n]*\]\]|[,，、;；\n]/g)) {
-    if (part[0].length > 1 || (part[0] === "," && /^\s*(?:Inc|Ltd|LLC|Corp|Co)\b/i.test(text.slice(part.index! + 1)))) continue;
-    yield text.slice(start, part.index);
-    start = part.index! + 1;
-  }
-  yield text.slice(start);
-}
 
 const MAX_NOTES = 512;
 const MAX_EVIDENCE = 32;
@@ -121,10 +108,9 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
   };
   const property = (source: NoteRecord, field: string, label: string, value: string) => {
     const raw = value.trim();
-    const wiki = raw.match(/^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]$/);
-    const link = wiki?.[1].trim();
-    const name = (wiki?.[2] || link?.split("/").pop()?.replace(/\.md$/i, "") || raw).trim().replace(/^#/, "");
-    if (!name || /^(?:-|无|暂无|未知|待定|待补充|不详|null|none|unknown|n\/a|tbd|\[\])$|SET-ME|\{\{|\[object Object\]/i.test(name)) return;
+    const parsed = personName(raw);
+    if (!parsed) return;
+    const { link, name } = parsed;
     const proof = { source, reason: `${field}：${raw}` };
     if (label === "参与人" || label === "联系人") {
       add("people", (link || name).toLowerCase(), label, name, proof);
@@ -150,7 +136,8 @@ export function* buildRelationships(app: App, engine: Pick<VaultIndexEngine, "ge
     own.set(source.path, source);
     graph.network.addFile(source);
     add("notes", source.path, "项目笔记", source.title, { source, reason: `所属项目：${project.name}` });
-    const fm: Record<string, unknown> = app.metadataCache.getFileCache(file)?.frontmatter ?? { participants: source.participants };
+    const fm: Record<string, unknown> = app.metadataCache.getFileCache(file)?.frontmatter ??
+      { participants: source.participants, contacts: source.contacts };
     let count = 0;
     for (const field in fm) {
       if (++count > 128 || values >= 8192) { graph.limited = true; break; }

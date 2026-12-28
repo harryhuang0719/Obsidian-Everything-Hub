@@ -1,4 +1,5 @@
 import { Menu, Modal, Notice, setIcon, type TFile } from "obsidian";
+import { kitFile, ProjectKitModal, toggleMaterial } from "./projectKit";
 import type CdhDealHubPlugin from "./main";
 import type { DealHubView, TabId } from "./HubView";
 import type { NamedScene, WorkScene } from "./workScenes";
@@ -118,6 +119,16 @@ function actionsFor(plugin: CdhDealHubPlugin, ctx: NavContext, doc: Document): C
   add(plugin.hasWorkspace(key) ? "回到项目工作区" : "打开项目工作区", "columns-2", () => void plugin.openProjectWorkspace(key, path), true, true);
   add(file ? "查看关联笔记图" : "查看关系图", "network", () => plugin.showRelationships(key, path), true, true);
   add(file ? "新建关联笔记" : "新建笔记", "file-plus-2", () => plugin.newProjectNote(key, { source: path }), true, true);
+  if (path && kitFile(plugin, key, path)) {
+    const pinned = plugin.work.kitPaths(key).includes(path);
+    add(pinned ? "移出项目资料包" : "加入项目资料包", pinned ? "bookmark-minus" : "bookmark-plus", () => {
+      try {
+        toggleMaterial(plugin, key, path, pinned);
+        new Notice(pinned ? "已移出资料包，原件保留。" : "已加入项目资料包。");
+      } catch (error) { new Notice((error as Error).message); }
+    }, true);
+  }
+  if (!file) add("项目资料包", "folder-heart", () => new ProjectKitModal(plugin, key).open());
   if (!file) {
     add("添加行动", "list-plus", () => new ActionComposer(plugin, { key }).open());
     const focus = focusCommand(plugin, { key });

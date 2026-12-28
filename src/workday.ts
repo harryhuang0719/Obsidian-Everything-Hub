@@ -1,8 +1,8 @@
 import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
 import type { BoardStage, CompanyEntity } from "./types";
-import { getStageMeta } from "./types";
-import { changeSummary, compareActions, type FollowUp } from "./workflow";
+import { collectReview, projectProgress, reviewMarkdown, type PeriodReview, type ReviewWindow } from "./periodReview";
+import { changeSummary, compareActions, dueLabel, nextDay, type FollowUp } from "./workflow";
 import type { ActionState, FocusRef } from "./dayPlan";
 import { followUpDays, quietProjects } from "./board";
 import { pendingMeeting } from "./meetingArchive";
@@ -142,75 +142,173 @@ export function weekStart(now: Date): number {
   return monday.getTime();
 }
 
-interface WeekItem { time: number; title: string; detail: string; run: () => void }
+const periods = { week: "本周", today: "今天", lastWeek: "上周" };
+export type ReviewPeriod = keyof typeof periods;
 
-/** Construct only on expansion. Keep this device's history separate from other
- * devices' receipt times. Nothing here reads bodies or writes a weekly note. */
+export function reviewWindow(period: ReviewPeriod, now = new Date()): ReviewWindow {
+  const today = localDay(now);
+  const start = period === "today" ? new Date(now) : new Date(weekStart(now));
+  let end = now.getTime();
+  if (period === "today") start.setHours(0, 0, 0, 0);
+  if (period === "lastWeek") {
+    end = start.getTime() - 1;
+    start.setDate(start.getDate() - 7);
+  }
+  return { label: periods[period], start: start.getTime(), end, today, through: nextDay(today, 6) };
+}
+
+function reviewPreview(host: HTMLElement, plugin: CdhDealHubPlugin, review: PeriodReview) {
+  const box = host.createEl("details", { cls: "cdh-week-group cdh-week-export" });
+  box.createEl("summary", { text: "预览并复制 Markdown" });
+  const panel = box.createDiv({ cls: "cdh-week-preview" });
+  box.addEventListener("toggle", () => {
+    if (!box.open) { panel.empty(); return; }
+    if (panel.childElementCount) return;
+    panel.createDiv({ cls: "cdh-week-caption", text: "含项目名和行动，会议只列数量。每类最多 24 条。请核对后复制。" });
+    const label = panel.createEl("label", { cls: "cdh-week-links" });
+    const links = label.createEl("input", { type: "checkbox" });
+    label.createSpan({ text: "附来源链接（仅可单独定位的文件名）" });
+    const preview = panel.createEl("textarea", { attr: { "aria-label": "Markdown 预览", rows: "9" } });
+    preview.readOnly = true;
+    preview.spellcheck = false;
+    const controls = panel.createDiv({ cls: "cdh-week-controls" });
+    const copy = controls.createEl("button", { cls: "cdh-cc-btn", text: "复制 Markdown" });
+    const select = controls.createEl("button", { cls: "cdh-ghost-btn", text: "全选文本" });
+    const status = panel.createDiv({ cls: "cdh-week-caption", attr: { role: "status" } });
+    const linkName = (path: string) => {
+      const file = plugin.app.vault.getFileByPath(path);
+      if (file && !plugin.isSyncFile(path)) return plugin.app.metadataCache.fileToLinktext(file, "", true);
+    };
+    const draw = () => {
+      preview.value = reviewMarkdown(review, links.checked ? linkName : undefined);
+      preview.scrollTop = 0;
+      status.setText("");
+    };
+    links.addEventListener("change", draw);
+    draw();
+    const selectText = () => {
+      preview.focus();
+      preview.select();
+    };
+    select.addEventListener("click", selectText);
+    copy.addEventListener("click", async () => {
+      copy.disabled = links.disabled = true;
+      status.setText("正在复制…");
+      try {
+        await preview.ownerDocument.defaultView!.navigator.clipboard.writeText(preview.value);
+        status.setText("已复制 Markdown。");
+      } catch {
+        if (box.open && preview.isConnected) {
+          selectText();
+          status.setText("无法访问剪贴板。请长按选区或使用系统复制快捷键。");
+        }
+      } finally {
+        copy.disabled = links.disabled = false;
+      }
+    });
+  });
+}
+
+/** Only mounted by the expanded review. Switching periods drops old pages and any opt-in preview. */
 export function renderWeek(host: HTMLElement, plugin: CdhDealHubPlugin, options: {
   project(key: string): void;
   meeting(event: CalendarEventItem): void;
   open(path: string): void;
+  action(key: string, id: string): void;
+  period: ReviewPeriod;
+  changePeriod(period: ReviewPeriod): void;
 }) {
-  const now = new Date(), end = now.getTime(), start = weekStart(now);
-  const inWeek = (t: number) => t >= start && t <= end;
-  const mode = plugin.getVaultMode();
-  const section = (title: string, rows: WeekItem[], empty: string) => {
-    const box = host.createEl("details", { cls: "cdh-week-group" });
-    box.createEl("summary", { text: `${title} · ${rows.length}` });
-    const list = box.createDiv();
-    box.addEventListener("toggle", () => {
-      if (!box.open) { list.empty(); return; }
-      if (list.childElementCount) return;
-      if (!rows.length) { list.createDiv({ cls: "cdh-day-clear", text: empty }); return; }
-      rows.sort((a, b) => b.time - a.time);
-      renderBatch(list, rows, 6, item => {
-        const row = list.createEl("button", { cls: "cdh-week-item" });
-        row.createSpan({ text: localDay(new Date(item.time)).slice(5), cls: "cdh-note-date" });
-        const body = row.createSpan();
-        body.createSpan({ text: item.title, cls: "cdh-fr-name" });
-        body.createSpan({ text: item.detail, cls: "cdh-muted-text" });
-        row.addEventListener("click", item.run);
+  const controls = host.createDiv({ cls: "cdh-week-controls", attr: { role: "group", "aria-label": "回顾时段" } });
+  const caption = host.createDiv({ cls: "cdh-week-caption", attr: { role: "status" } });
+  const body = host.createDiv({ cls: "cdh-week-body" });
+  const buttons = new Map<ReviewPeriod, HTMLButtonElement>();
+  const draw = (period: ReviewPeriod) => {
+    for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(id === period));
+    body.empty();
+    const window = reviewWindow(period);
+    const review = collectReview(plugin, window);
+    caption.setText(`${review.range} · 仅本库。阶段按本机调整或接收时间，资料按本机文件创建时间。`);
+    reviewPreview(body, plugin, review);
+
+    const section = <T>(title: string, rows: readonly T[], empty: string, render: (list: HTMLElement, item: T) => void, expanded = false) => {
+      const box = body.createEl("details", { cls: "cdh-week-group" });
+      box.createEl("summary", { text: `${title} · ${rows.length}` });
+      const list = box.createDiv();
+      const populate = () => {
+        if (!box.open) { list.empty(); return; }
+        if (list.childElementCount) return;
+        if (!rows.length) { list.createDiv({ cls: "cdh-day-clear", text: empty }); return; }
+        renderBatch(list, rows, expanded ? 4 : 6, item => render(list, item));
+      };
+      box.addEventListener("toggle", populate);
+      if (expanded && rows.length) { box.open = true; populate(); }
+    };
+    const date = (time: number) => {
+      const value = new Date(time);
+      return period === "today" ? value.toTimeString().slice(0, 5) : localDay(value).slice(5);
+    };
+    const item = (list: HTMLElement, when: string, title: string, detail: string, run: () => void, path?: string) => {
+      const line = path ? list.createDiv({ cls: "cdh-week-line" }) : list;
+      const row = line.createEl("button", { cls: "cdh-week-item" });
+      row.createSpan({ text: when, cls: "cdh-note-date" });
+      const text = row.createSpan();
+      text.createSpan({ text: title, cls: "cdh-fr-name" });
+      text.createSpan({ text: detail, cls: "cdh-muted-text" });
+      row.addEventListener("click", run);
+      if (path && !plugin.isSyncFile(path) && plugin.app.vault.getFileByPath(path)) {
+        const source = line.createEl("button", { cls: "cdh-link-btn", text: "来源", attr: { "aria-label": `打开来源：${title}` } });
+        source.addEventListener("click", () => options.open(path));
+      }
+    };
+    const task = (list: HTMLElement, { key, action, path }: PeriodReview["done"][number]) => {
+      const overdue = !action.completedAt && action.due && action.due < window.today;
+      const when = action.completedAt ? date(action.completedAt) : overdue ? "已逾期" : dueLabel(action.due, window.today);
+      const detail = overdue ? `${action.project} · ${action.due} 到期` : action.project;
+      item(list, when, action.text, detail, () => {
+        options.action(key, action.id);
+      }, path);
+    };
+    section("项目进展", review.projects, "这段时间没有已归属项目的阶段变化、完成行动或新增资料。", (list, row) => {
+      const sample = row.latest ? `最新资料：${row.latest.title}` : row.latestAction ? `最近完成：${row.latestAction.text}` : "";
+      const progress = projectProgress(row);
+      item(list, date(row.time), row.name, sample ? `${progress} · ${sample}` : progress, () => options.project(row.key), row.latest?.path);
+    }, true);
+    section("阶段变化", review.moves, "这段时间没有记录到阶段变化。", (list, row) => {
+      item(list, date(row.time), row.project, row.detail, () => options.project(row.key));
+    });
+    section("完成行动", review.done, "这段时间没有已完成的行动。", task);
+    section("新增资料", review.materials, "这段时间没有新增资料。", (list, row) => {
+      item(list, date(row.time), row.title, row.detail, () => options.open(row.path));
+    });
+    if (review.calendar) section("会议待办", review.meetings, "已载入的日程中没有待归档会议。", (list, row) => {
+      const resolve = () => {
+        if (!plugin.feed.available || plugin.calendarData.error) return;
+        return plugin.calendarData.events.find(e => e.id === row.id && e.startMs === row.time && pendingMeeting(e));
+      };
+      const title = resolve()?.summary;
+      if (title === undefined) { list.createDiv({ cls: "cdh-week-caption", text: "日程已变化，请重新打开回顾。" }); return; }
+      item(list, date(row.time), title || "无标题日程", row.candidate ? "有待核对纪要" : "待归档", () => {
+        const event = resolve();
+        if (event) options.meeting(event);
+        else draw(period);
       });
     });
+    body.createDiv({ cls: "cdh-week-caption", text: review.calendarNote });
+    body.createEl("h4", { cls: "cdh-week-current", text: `当前待跟进 · ${window.today}` });
+    body.createDiv({ cls: "cdh-week-caption", text: `按本机当前状态。近期下一步列出其余已逾期和截至 ${window.through} 到期的行动。` });
+    section("待决策", review.decision, "没有待决策的行动。", task);
+    section("等回复", review.waiting, "没有等待回复的行动。", task);
+    section("近期下一步", review.next, "没有其他逾期或近期到期的行动。", task);
   };
-  const first = localDay(new Date(start));
-  host.createDiv({ cls: "cdh-week-caption", text: `${first.slice(5)} 至今天 · 仅本库，阶段按本机操作或接收时间统计` });
-  const moves: WeekItem[] = [], done: WeekItem[] = [], materials: WeekItem[] = [], meetings: WeekItem[] = [];
-  for (const item of plugin.work.state.stages) {
-    if (!inWeek(item.at)) continue;
-    const company = plugin.engine.getCompany(item.key);
-    if (!company) continue;
-    const from = getStageMeta(mode, item.from).shortLabel, to = getStageMeta(mode, item.to).shortLabel;
-    moves.push({ time: item.at, title: company.name, detail: `${from} → ${to}${item.received ? " · 收到变动" : ""}`,
-      run: () => options.project(item.key) });
+  for (const period of Object.keys(periods) as ReviewPeriod[]) {
+    const button = controls.createEl("button", { cls: "cdh-ghost-btn", text: periods[period] });
+    buttons.set(period, button);
+    button.addEventListener("click", () => {
+      options.changePeriod(period);
+      draw(period);
+    });
   }
-  for (const [key, actions] of Object.entries(plugin.settings.followUps)) {
-    for (const action of actions) {
-      if (inWeek(action.completedAt)) done.push({ time: action.completedAt, title: action.text, detail: action.project,
-        run: () => options.project(key) });
-    }
-  }
-  if (plugin.feed.available && !plugin.calendarData.error) {
-    for (const e of plugin.calendarData.events) {
-      if (inWeek(e.startMs) && pendingMeeting(e)) meetings.push({ time: e.startMs, title: e.summary,
-        detail: e.review?.state === "candidate" ? "有待核对纪要" : "待归档", run: () => options.meeting(e) });
-    }
-  }
-  // ctime can be later than a preserved mtime after an import. Read metadata only.
-  const collect = (path: string, title: string, detail: string) => {
-    const file = plugin.app.vault.getFileByPath(path);
-    if (!file || !inWeek(file.stat.ctime)) return;
-    materials.push({ time: file.stat.ctime, title, detail, run: () => options.open(path) });
-  };
-  for (const note of plugin.engine.getAllNotes()) {
-    if (!note.isIndexOrUtility) collect(note.path, note.title, note.company || note.member);
-  }
-  for (const file of plugin.engine.getAllAttachments()) collect(file.path, file.name, file.companyDisplay || file.ext);
-  section("阶段变化", moves, "本周还没有记录到阶段变化。");
-  section("完成行动", done, "本周没有已完成的行动。");
-  section("新增资料", materials, "按本机文件创建时间，本周没有新增资料。");
-  if (plugin.feed.available && !plugin.calendarData.error) section("会议待办", meetings, "本周没有待归档的会议。");
-  else host.createDiv({ cls: "cdh-week-caption", text: "本机日程不可用，未统计会议。" });
+  draw(options.period);
 }
 
 export function focusMeeting(events: readonly CalendarEventItem[], now: number) {

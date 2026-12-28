@@ -45,9 +45,9 @@ export class WorkspaceTools extends Modal {
     if ("preset" in tools) {
       const description = (value: BoardPreset) => {
         const f = value.filters;
-        return [value.mode === "sectors" ? "热力图" : f.stage ? getStageMeta(work.mode, f.stage).shortLabel : "看板",
+        return [value.mode === "sectors" ? "热力图" : value.mode === "list" ? "清单" : f.stage ? getStageMeta(work.mode, f.stage).shortLabel : "看板",
           SCOPE_LABELS[f.scope], f.query, f.member !== "all" && f.member, f.sector !== "all" && f.sector,
-          f.space !== "all" && f.space, value.mode === "kanban" && SORT_LABELS[value.sort]].filter(Boolean).join(" · ");
+          f.space !== "all" && f.space, value.mode !== "sectors" && SORT_LABELS[value.sort]].filter(Boolean).join(" · ");
       };
       const render = () => {
         list.empty();

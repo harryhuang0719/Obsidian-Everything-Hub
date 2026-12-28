@@ -5,10 +5,14 @@ import { BUCKET_META, CompanyEntity, DOC_TYPE_LABELS, NoteRecord, getStageMeta }
 import type { DealHubView } from "./HubView";
 import { watchMobileEditing } from "./mobileEditing";
 import { matchRank, navigateChoices } from "./ui";
+import { workSearch, type WorkHit, type WorkKind } from "./workSearch";
+
+const workLabels: Record<WorkKind, string> = { meeting: "会议", action: "行动", file: "附件", person: "人物" };
 
 type QuickItem =
   | { kind: "company"; company: CompanyEntity; score: number }
-  | { kind: "note"; note: NoteRecord; snippet: string; score: number };
+  | { kind: "note"; note: NoteRecord; snippet: string; score: number }
+  | WorkHit;
 
 export class QuickEntityModal extends SuggestModal<QuickItem> {
   private plugin: CdhDealHubPlugin;
@@ -16,11 +20,12 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
   constructor(plugin: CdhDealHubPlugin) {
     super(plugin.app);
     this.plugin = plugin;
-    this.setPlaceholder(plugin.getVaultMode() === "general" ? "搜索项目、工作流或笔记…" : "搜索公司、赛道、参会人或笔记…");
+    const project = plugin.getVaultMode() === "general" ? "项目" : "公司";
+    this.setPlaceholder(`搜索${project}、笔记、行动、会议、附件或人物…`);
     this.setInstructions([
       { command: "↑↓", purpose: "选择" },
-      { command: "↵", purpose: "打开档案或笔记" },
-      { command: `${modKey} + ↵`, purpose: "新标签打开最新笔记" },
+      { command: "↵", purpose: "打开" },
+      { command: `${modKey} + ↵`, purpose: "新标签打开文件" },
       { command: "ESC", purpose: "关闭" },
     ]);
   }
@@ -45,7 +50,7 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
   getSuggestions(query: string): QuickItem[] {
     const engine = this.plugin.engine;
     const q = query.trim();
-    const includeBody = this.plugin.settings.enableFullTextIndex;
+    const includeBody = !mobile && this.plugin.settings.enableFullTextIndex;
     engine.setSearchUsage(this, q, includeBody);
     if (!q) {
       const companies = engine.getAllCompanies();
@@ -74,25 +79,21 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
       groupByCompany: true,
       includeBody,
     };
-    const hits = engine.searchNotes(baseFilter, false, Infinity);
-    const compHits: QuickItem[] = [];
-    const seen = new Set<string>();
-    for (const { note, score } of hits) {
-      if (!note.companyKey || seen.has(note.companyKey)) continue;
-      const company = engine.getCompany(note.companyKey);
-      if (!company) continue;
-      seen.add(company.key);
-      compHits.push({ kind: "company", company, score });
-      if (compHits.length === 12) break;
+    const { projects, notes } = engine.searchOverview(baseFilter, false, 12);
+    const work = workSearch(this.plugin, baseFilter, 3);
+    const groups = [work.action, work.meeting, work.file, work.person];
+    // MiniSearch and metadata scores have different scales. Give each kind
+    // one slot per round without disturbing its own relevance order.
+    const items: QuickItem[] = [];
+    for (let i = 0; i < 12; i++) {
+      const project = projects.items[i], note = notes.items[i];
+      if (project) items.push({ kind: "company", company: project.company, score: project.score });
+      if (note && i < 10) items.push({ kind: "note", note: note.note, snippet: note.snippet, score: note.score });
+      for (const group of groups) {
+        if (group.items[i]) items.push(group.items[i]);
+      }
     }
-    const noteHits = hits.slice(0, 10).map((h) => ({
-      kind: "note" as const,
-      note: h.note,
-      snippet: h.snippet,
-      score: h.score,
-    }));
-
-    return [...compHits, ...noteHits];
+    return items;
   }
 
   renderSuggestion(item: QuickItem, el: HTMLElement): void {
@@ -113,7 +114,7 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
       sub.setText(
         `${c.members.join(" / ")} · ${c.noteCount} 篇${c.attachmentCount ? ` · ${c.attachmentCount} 附件` : ""} · ${c.latestDate}${memo ? ` · ${memo.slice(0, 50)}` : c.stageNote ? ` · ${c.stageNote.slice(0, 50)}` : ""}`
       );
-    } else {
+    } else if (item.kind === "note") {
       const n = item.note;
       const top = el.createDiv({ cls: "cdh-qi-top" });
       top.createSpan({ text: DOC_TYPE_LABELS[n.docType], cls: "cdh-qi-kind is-note" });
@@ -123,14 +124,18 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
       sub.setText(
         `${n.member} · ${BUCKET_META[n.bucket].shortLabel} · ${n.date || "无日期"}${item.snippet ? ` · ${item.snippet.slice(0, 70)}` : ""}`
       );
+    } else {
+      const top = el.createDiv({ cls: "cdh-qi-top" });
+      top.createSpan({ text: workLabels[item.kind], cls: `cdh-qi-kind is-${item.kind}` });
+      top.createSpan({ text: item.title, cls: "cdh-qi-title" });
+      el.createDiv({ cls: "cdh-qi-sub", text: item.detail });
     }
   }
 
   async onChooseSuggestion(item: QuickItem, evt: MouseEvent | KeyboardEvent): Promise<void> {
-    const openLatestDirectly = evt.metaKey || evt.ctrlKey;
-
+    const newTab = evt.metaKey || evt.ctrlKey;
     if (item.kind === "company") {
-      if (openLatestDirectly && item.company.notes[0]) {
+      if (newTab && item.company.notes[0]) {
         const f = this.app.vault.getAbstractFileByPath(item.company.notes[0].path);
         if (f instanceof TFile) {
           await this.app.workspace.getLeaf("tab").openFile(f);
@@ -139,12 +144,15 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
       }
       const view = await this.plugin.activateHubView();
       view?.openCompanyDrawer(item.company.key);
-    } else {
+    } else if (item.kind === "note") {
       const f = this.app.vault.getAbstractFileByPath(item.note.path);
       if (f instanceof TFile) {
-        if (mobile) await this.plugin.openMobileNote(f, openLatestDirectly);
-        else await this.app.workspace.getLeaf(openLatestDirectly ? "tab" : false).openFile(f);
+        if (mobile) await this.plugin.openMobileNote(f, newTab);
+        else await this.app.workspace.getLeaf(newTab ? "tab" : false).openFile(f);
       }
+    } else {
+      const view = await this.plugin.activateHubView();
+      view?.openWorkHit(item, newTab);
     }
   }
 }

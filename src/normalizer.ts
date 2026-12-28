@@ -177,6 +177,58 @@ function extractStringArray(v: unknown): string[] {
   return [];
 }
 
+// Only explicitly named properties are evidence. Owners, tags and free text
+// are not people, and contacts do not count as meeting attendees.
+export const personFields = {
+  参与人: "参与者 参与人员 参会人 参会者 参会人员 与会人 与会人员 participant participants attendee attendees",
+  联系人: "对接人 contact contacts contactperson contactpersons",
+};
+const personLabels = new Map<string, string>();
+for (const [label, aliases] of Object.entries(personFields)) {
+  for (const name of [label, ...aliases.split(" ")]) personLabels.set(name, label);
+}
+
+// A list item is already a name; keep its punctuation. In scalar lists,
+// commas inside wikilinks (and before legal suffixes) belong to the name.
+export function* scalarNames(text: string): Generator<string> {
+  let start = 0;
+  for (const part of text.matchAll(/\[\[[^\]\n]*\]\]|[,，、;；\n]/g)) {
+    if (part[0].length > 1 || (part[0] === "," && /^\s*(?:Inc|Ltd|LLC|Corp|Co)\b/i.test(text.slice(part.index! + 1)))) continue;
+    yield text.slice(start, part.index);
+    start = part.index! + 1;
+  }
+  yield text.slice(start);
+}
+
+export function personName(value: string) {
+  const raw = value.trim();
+  const wiki = raw.match(/^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]$/);
+  const link = wiki?.[1].trim();
+  const name = (wiki?.[2] || link?.split("/").pop()?.replace(/\.md$/i, "") || raw).trim().replace(/^#/, "");
+  if (!name || /^(?:-|无|暂无|未知|待定|待补充|不详|null|none|unknown|n\/a|tbd|\[\])$|SET-ME|\{\{|\[object Object\]/i.test(name)) return;
+  return { name, link };
+}
+
+function peopleMetadata(fm?: Record<string, unknown>) {
+  const participants: string[] = [];
+  let contacts: string[] | undefined;
+  if (fm) for (const field in fm) {
+    const label = personLabels.get(field.toLowerCase().replace(/[\s_-]/g, ""));
+    if (!label) continue;
+    const input = fm[field];
+    if (typeof input === "string" && input.length > 4096) continue;
+    const names = typeof input === "string" ? scalarNames(input) : Array.isArray(input) ? input : [];
+    for (const value of names) {
+      if (typeof value !== "string" || value.length > 512) continue;
+      const person = personName(value);
+      if (!person) continue;
+      const list = label === "参与人" ? participants : (contacts ??= []);
+      if (!list.includes(person.name)) list.push(person.name);
+    }
+  }
+  return { participants, contacts };
+}
+
 export function cleanCompanyDisplay(raw: string): string {
   let s = raw.trim();
   if (!s) return "";
@@ -526,7 +578,7 @@ export function parseNoteRecord(file: TFile, cache: CachedMetadata | null, profi
   const rawSubsector = cleanString(fm?.subsector);
   const reviewStatus = cleanString(fm?.review_status);
   const stageNote = cleanString(fm?.stage) || cleanString(fm?.status) || cleanString(fm?.regime);
-  const participants = extractStringArray(fm?.participants);
+  const { participants, contacts } = peopleMetadata(fm);
   const title = cleanString(fm?.title) || basename;
 
   const isIndexOrUtility =
@@ -583,6 +635,7 @@ export function parseNoteRecord(file: TFile, cache: CachedMetadata | null, profi
     hasExplicitDate,
     mtime: file.stat.mtime,
     participants,
+    contacts,
     tags,
     stageNote: stageNote.length > 140 ? stageNote.slice(0, 140) + "…" : stageNote,
     reviewStatus,

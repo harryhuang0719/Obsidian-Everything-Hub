@@ -4,7 +4,7 @@ import type { ActionEntry } from "./workday";
 import { localDay } from "./ui";
 import { nextDay } from "./workflow";
 
-export type AgendaScope = "all" | "upcoming" | "pending" | "unbound" | "actions";
+export type AgendaScope = "all" | "week" | "upcoming" | "pending" | "unbound" | "actions";
 interface Timing { start: number; end: number; conflict: boolean }
 export type AgendaItem = Timing & ({ event: CalendarEventItem } | { task: ActionEntry });
 export interface FreeSlot { start: string; end: string }

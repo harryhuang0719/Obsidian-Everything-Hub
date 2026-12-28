@@ -1,4 +1,5 @@
 import { Notice } from "obsidian";
+import { kitSelections, ProjectKitModal } from "./projectKit";
 import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
 import { ActionComposer, type FollowUpView } from "./FollowUpView";
@@ -59,6 +60,17 @@ function preview(host: HTMLElement, event: Meeting, plugin: CdhDealHubPlugin, ro
   };
   if (linked) file("本次纪要", linked, plugin.engine.getNote(linked)?.title ?? "查看原件");
   if (previous) file("上次纪要", previous.note.path, previous.note.title);
+  const kit = kitSelections(plugin, key);
+  if (kit.length) {
+    tools.createEl("button", { cls: "cdh-link-btn cdh-kit-agenda", text: `资料包 ${kit.length}` })
+      .addEventListener("click", () => new ProjectKitModal(plugin, key).open());
+    let shown = 0;
+    for (const item of kit) {
+      if (files.has(item.path)) continue;
+      file("会前资料", item.path, item.title);
+      if (++shown === 3) break;
+    }
+  }
   const plan = plugin.work.plan;
   let count = 0;
   for (const item of plugin.settings.followUps[key] ?? []) {

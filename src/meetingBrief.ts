@@ -1,4 +1,5 @@
 import { Modal, TFile } from "obsidian";
+import { kitSelections, ProjectKitModal } from "./projectKit";
 import { canPreview } from "./filePreview";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
@@ -67,6 +68,13 @@ class MeetingBriefModal extends Modal {
   private stopEditing?: () => void;
   private transition?: number;
   private choice?: string;
+  private shownKey?: string;
+  private readonly refreshKit = (key: string) => {
+    if (this.shownKey !== key) return;
+    const top = this.contentEl.scrollTop;
+    this.render();
+    this.contentEl.scrollTop = top;
+  };
 
   constructor(private plugin: CdhDealHubPlugin, private event: CalendarEventItem, private actions: BriefActions) {
     super(plugin.app);
@@ -77,10 +85,12 @@ class MeetingBriefModal extends Modal {
     this.setTitle("会议简报");
     this.contentEl.addClass("cdh-intake-modal", "cdh-meeting-brief");
     this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    this.plugin.engine.on("kit-updated", this.refreshKit);
     this.render();
   }
 
   onClose(): void {
+    this.plugin.engine.off("kit-updated", this.refreshKit);
     this.stopEditing?.();
     window.clearTimeout(this.transition);
     this.contentEl.empty();
@@ -101,6 +111,7 @@ class MeetingBriefModal extends Modal {
     const phase = meetingPhase(event, now);
     const review = phase === "after" || event.review?.state === "linked" ? event.review : null;
     const { company, source } = meetingProject(plugin.engine, event, this.choice);
+    this.shownKey = company?.key;
     const linked = review?.state === "linked" && review.path ? plugin.engine.getNote(review.path) : undefined;
     const timing = event.archived ? "历史记录" : phase === "before" ? "会前" : phase === "during" ? "进行中" : "已结束";
     const endDay = localDay(new Date(event.endMs - (event.allDay ? 1 : 0)));
@@ -306,6 +317,23 @@ class MeetingBriefModal extends Modal {
     if (inferred) {
       exclude.add(inferred.path);
       this.fileRow(history, inferred, `仅供参考 · 同项目未确认 · ${inferred.date}`, feedback);
+    }
+    const selections = kitSelections(plugin, company.key);
+    if (selections.length) {
+      const kit = root.createDiv({ cls: "cdh-meeting-section cdh-brief-kit" });
+      const head = kit.createDiv({ cls: "cdh-fb-head" });
+      head.createSpan({ cls: "cdh-fb-title", text: "项目资料包" });
+      head.createEl("button", { cls: "cdh-link-btn", text: "管理与对照" }).addEventListener("click", () => {
+        new ProjectKitModal(plugin, company.key).open();
+      });
+      for (const { path } of selections) {
+        if (exclude.has(path)) continue;
+        const item = plugin.engine.getNote(path) ?? plugin.engine.getAttachment(path);
+        if (!item) continue;
+        exclude.add(path);
+        this.fileRow(kit, item, "会前资料", feedback);
+      }
+      if (kit.childElementCount === 1) kit.createDiv({ cls: "cdh-muted-text", text: "资料已在纪要中列出。" });
     }
     const updates = root.createDiv({ cls: "cdh-meeting-section" });
     updates.createDiv({ cls: "cdh-fb-title", text: "项目最近更新" });

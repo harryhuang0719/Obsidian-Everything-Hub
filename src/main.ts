@@ -208,6 +208,12 @@ export default class CdhDealHubPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "open-cdh-list",
+      name: "打开跨阶段项目清单",
+      callback: async () => { (await this.activateHubView())?.openList(); },
+    });
+
+    this.addCommand({
       id: "open-cdh-agenda",
       name: "打开日程与今日待办",
       callback: async () => {

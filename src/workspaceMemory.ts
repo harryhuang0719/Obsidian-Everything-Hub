@@ -6,6 +6,8 @@ import { WorkScenes } from "./workScenes";
 import { ActionLocations } from "./actionSource";
 import type { AgendaScope } from "./calendarDay";
 import { DayPlan } from "./dayPlan";
+import type { WorkKind } from "./workSearch";
+import { shouldIgnorePath } from "./normalizer";
 
 export interface BoardPosition {
   left: number;
@@ -14,7 +16,8 @@ export interface BoardPosition {
 
 interface BoardResume extends BoardPosition {
   filters: BoardFilters;
-  mode: "kanban" | "sectors";
+  mode: "kanban" | "sectors" | "list";
+  listPage?: number;
   eigenRecent: boolean;
   sector: string | null;
   subsector: string;
@@ -46,6 +49,8 @@ export interface MobilePlace {
   activity: boolean;
   agenda: AgendaScope;
   date: string | null;
+  agendaFocus?: string;
+  actionFilter?: import("./workday").ActionFilter;
   sheet?: { key: string; tab: DetailTab; top: number; desk: boolean; note?: string };
 }
 
@@ -70,12 +75,24 @@ export function todayLayout(mode: VaultMode, saved?: TodayLayout): TodayLayout {
   return { order, hidden };
 }
 
+export type SearchScope = "all" | "company" | "note" | WorkKind;
+export interface SavedSearch { name: string; scope: SearchScope; filter: SearchFilter }
+
+const EMPTY_KIT: readonly string[] = [];
+export const KIT_LIMIT = 8;
+function validReference(path: string): boolean {
+  return !!path && !/[\\:\x00-\x1f]/.test(path) && !shouldIgnorePath(path) &&
+    !path.split("/").some(part => !part || part.startsWith("."));
+}
+
 interface WorkspaceState {
   today: TodayLayout;
   home?: "today" | "board";
   mobilePlace?: MobilePlace;
   board?: BoardResume;
-  search?: { filter: SearchFilter; page: number; top: number };
+  search?: { filter: SearchFilter; page: number; top: number; scope?: SearchScope };
+  searches: SavedSearch[];
+  kits: { key: string; paths: string[] }[];
   recent: Array<{ kind: "project" | "note"; id: string; at: number }>;
   stages: Array<{ key: string; from: BoardStage; to: BoardStage; at: number; received?: boolean }>;
   favorites: string[];
@@ -105,6 +122,8 @@ export class WorkspaceMemory {
     this.state.favorites ??= [];
     this.state.edited ??= [];
     this.state.views ??= [];
+    this.state.searches ??= [];
+    this.state.kits ??= [];
     this.state.today = todayLayout(mode, this.state.today);
   }
 
@@ -121,6 +140,37 @@ export class WorkspaceMemory {
   }
 
   get today(): TodayLayout { return this.state.today; }
+
+  saveSearch(name: string, scope: SearchScope, filter: SearchFilter): void {
+    const title = name.trim();
+    const searches = this.state.searches;
+    if (!title || title.length > 28) throw new Error("请输入 1 到 28 个字的名称。");
+    if (filter.query.length > 256) throw new Error("检索词过长，请缩短至 256 字再保存。");
+    if (searches.some(s => s.name === title)) throw new Error("已有同名检索，请换个名称。");
+    if (searches.length >= 10) throw new Error("已有 10 个常用检索，请先移除一个。");
+    searches.unshift({ name: title, scope, filter: { ...filter, query: filter.query.trim() } });
+    this.schedule();
+  }
+
+  removeSearch(item: SavedSearch): void {
+    const index = this.state.searches.indexOf(item);
+    if (index >= 0) { this.state.searches.splice(index, 1); this.schedule(); }
+  }
+
+  kitPaths(key: string): readonly string[] {
+    return this.state.kits.find(item => item.key === key)?.paths ?? EMPTY_KIT;
+  }
+
+  setKit(key: string, paths: readonly string[]): void {
+    if (paths.length > KIT_LIMIT) throw new Error(`每个项目最多选 ${KIT_LIMIT} 份资料，请先移出一份。`);
+    if (!key || new Set(paths).size !== paths.length || !paths.every(validReference)) throw new Error("项目或资料路径无效，请重新选择。");
+    const kits = this.state.kits;
+    const at = kits.findIndex(item => item.key === key);
+    if (!paths.length) { if (at >= 0) kits.splice(at, 1); }
+    else if (at >= 0) kits[at].paths = [...paths];
+    else kits.push({ key, paths: [...paths] });
+    this.schedule();
+  }
 
   setToday(layout: TodayLayout): void {
     this.state.today = todayLayout(this.mode, layout);
@@ -162,6 +212,19 @@ export class WorkspaceMemory {
     const { favorites, edited, recent } = this.state;
     let changed = false;
     const sheet = this.state.mobilePlace?.sheet;
+    // An Obsidian folder move does not necessarily deliver child rename events.
+    for (let i = this.state.kits.length - 1; i >= 0; i--) {
+      const kit = this.state.kits[i];
+      if (!kit.paths.some(path => path === from || path.startsWith(`${from}/`))) continue;
+      const result = new Set<string>();
+      for (const path of kit.paths) {
+        const dest = path === from || path.startsWith(`${from}/`) ? to && to + path.slice(from.length) : path;
+        if (dest && validReference(dest)) result.add(dest);
+      }
+      if (result.size) kit.paths = [...result];
+      else this.state.kits.splice(i, 1);
+      changed = true;
+    }
     if (sheet?.note === from) { sheet.note = to; changed = true; }
     for (const paths of [favorites, edited]) {
       const i = paths.indexOf(from);

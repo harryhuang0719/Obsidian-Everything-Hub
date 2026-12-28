@@ -67,6 +67,11 @@ export class RelationshipModal extends Modal {
   private layouts = new Map<Scope, { net: NoteNetwork; positions: Float32Array }>();
   private capture?: () => GraphPlace;
   private restoreMap?: (place: GraphPlace) => void;
+  private pathMode?: {
+    origin: GraphPlace;
+    choose: (id: number, locate: boolean) => boolean;
+    remove: () => void;
+  };
   private profile: CdhDealHubPlugin["profile"];
 
   constructor(private plugin: CdhDealHubPlugin, key: string, private actions: Actions, start?: string | GraphPlace) {
@@ -118,6 +123,7 @@ export class RelationshipModal extends Modal {
 
   onHistoryBack(): void {
     if (this.peek.dismiss()) return;
+    if (this.pathMode) { this.returnToOrigin(); return; }
     if (this.trail.peek(-1)) this.travel(-1);
     else this.close();
   }
@@ -236,6 +242,7 @@ export class RelationshipModal extends Modal {
   }
 
   private stopMap(): void {
+    this.pathMode = undefined;
     if (this.timer !== undefined) window.clearTimeout(this.timer);
     this.timer = undefined;
     this.map?.destroy();
@@ -308,9 +315,16 @@ export class RelationshipModal extends Modal {
     // Mobile WebViews synthesize mouse events after touchend. Dismissing the
     // keyboard on mousedown would move the result before its click arrives.
     info.addEventListener("mousedown", event => {
-      if (event.button === 0 && query.ownerDocument.activeElement === query && (event.target as Element).closest("button")) {
+      const editing = query.ownerDocument.activeElement;
+      if (event.button === 0 && editing?.matches(".cdh-net-search") && side.contains(editing) && (event.target as Element).closest("button")) {
         event.preventDefault();
       }
+    });
+    shell.addEventListener("keydown", event => {
+      if (!this.pathMode || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.returnToOrigin();
     });
     const degrees = new Uint16Array(points.length);
     for (const edge of net.edges) if (edge.kind === "link") { degrees[edge.from]++; degrees[edge.to]++; }
@@ -329,6 +343,7 @@ export class RelationshipModal extends Modal {
         if (point.kind === "project") { this.openProject(project.key); return; }
       }
       if (!restore && (id !== active || query.value || category || action === "reset")) this.trail.push(this.snapshot());
+      this.pathMode?.remove();
       active = id;
       markCategory();
       facet = restore?.facet;
@@ -343,7 +358,7 @@ export class RelationshipModal extends Modal {
       // A phone stacks details below the map. Keep the selected actions in
       // reach without scrolling the underlying note, even after IME dismissal.
       if (id >= 0 || locate) this.contentEl.ownerDocument.defaultView!.requestAnimationFrame(() => {
-        if (this.map !== map || active !== id || !info.isConnected || this.contentEl.clientWidth >= 660) return;
+        if (this.map !== map || this.pathMode || active !== id || !info.isConnected || this.contentEl.clientWidth >= 660) return;
         const target = info.querySelector<HTMLElement>(".cdh-net-facets") ??
           info.querySelector<HTMLElement>(".cdh-net-actions,.cdh-net-summary") ?? info.firstElementChild!;
         const delta = target.getBoundingClientRect().bottom - this.contentEl.getBoundingClientRect().bottom + 10;
@@ -351,7 +366,10 @@ export class RelationshipModal extends Modal {
       });
       else this.contentEl.scrollTop = 0;
     };
-    const map = this.map = new NetworkCanvas(plot, net, positions, show, this.peek);
+    const map = this.map = new NetworkCanvas(plot, net, positions, (id, locate, action) => {
+      if (!action && this.pathMode?.choose(id, locate)) return;
+      show(id, locate, action);
+    }, this.peek);
     tools.appendChild(plot.querySelector(".cdh-net-controls")!);
     const describe = (id: number) => {
       info.empty();
@@ -367,6 +385,11 @@ export class RelationshipModal extends Modal {
       };
       if (point) {
         title.setText(point.name);
+        if (point.file) {
+          heading.createEl("button", { cls: "cdh-link-btn cdh-trace-start", text: "找路径",
+            attr: { "aria-label": `从「${point.name}」找路径` } })
+            .addEventListener("click", () => this.startPath(net, id, order, partial || net.limited, query, info, map));
+        }
         back();
         const key = point.kind === "project" ? project.key : point.relation?.projectKey ?? point.file?.companyKey;
         if (point.file) {
@@ -388,6 +411,7 @@ export class RelationshipModal extends Modal {
           const relation = point.relation;
           if (relation) {
             info.createDiv({ cls: "cdh-net-path", text: `属性来源 · ${relation.evidence[0].reason}` });
+            if (relation.group === "people") this.personButton(info, relation.name);
             info.createEl("button", { cls: "cdh-link-btn cdh-related-actions", text: "来源与操作" })
               .addEventListener("click", () => this.navigate(relation));
           }
@@ -452,6 +476,7 @@ export class RelationshipModal extends Modal {
     };
     const search = (initialPage = 1, filter?: NetworkPoint["kind"]) => {
       this.peek.dismiss();
+      this.pathMode?.remove();
       active = -1;
       facet = undefined;
       markCategory(filter);
@@ -487,6 +512,8 @@ export class RelationshipModal extends Modal {
       }
     });
     this.capture = () => {
+      // A path is a temporary inspection, never a saved search or graph scene.
+      if (this.pathMode) return this.pathMode.origin;
       const point = points[active];
       const label = point?.name ?? (category ? names[category] : query.value ? `搜索：${query.value}` : net.vault ? scopes.vault : project.name);
       return { key: project.key, scope: net.vault ? "vault" : "project", label,
@@ -510,6 +537,178 @@ export class RelationshipModal extends Modal {
       }
     };
     this.restoreMap(this.place);
+  }
+
+  private returnToOrigin(): void {
+    if (!this.pathMode) return;
+    this.restoreMap?.(this.pathMode.origin);
+    this.panel.querySelector<HTMLButtonElement>(".cdh-trace-start")?.focus({ preventScroll: true });
+  }
+
+  private startPath(net: NoteNetwork, start: number, order: number[], partial: boolean,
+    query: HTMLInputElement, info: HTMLElement, map: NetworkCanvas): void {
+    this.peek.dismiss();
+    const origin = this.snapshot();
+    const { points } = net;
+    const bar = query.parentElement!.createDiv({ cls: "cdh-rel-line cdh-trace-bar" });
+    query.replaceWith(bar);
+    const clear = () => {
+      this.peek.dismiss();
+      bar.empty();
+      info.empty();
+      info.scrollTop = 0;
+      map.focus(start, false);
+      if (origin.camera) map.restore(origin.camera);
+    };
+    const warn = () => {
+      if (partial) info.createDiv({ cls: "cdh-net-summary cdh-trace-warning", text: "图谱不完整，结果仅限已显示的链接。" });
+    };
+    const back = (text: string) => {
+      const button = bar.createEl("button", { cls: "cdh-link-btn cdh-trace-clear", text, attr: { title: "返回起点笔记" } });
+      button.addEventListener("click", () => this.returnToOrigin());
+    };
+    let picking = true, current = start;
+    let nodes: number[] | undefined;
+    const select = (id: number, locate: boolean) => {
+      this.peek.dismiss();
+      current = id;
+      map.focus(id, locate, true);
+      info.querySelector("[aria-current]")?.removeAttribute("aria-current");
+      info.querySelector(`[data-step-id="${id}"]`)?.setAttribute("aria-current", "step");
+    };
+    this.pathMode = {
+      origin,
+      choose: (id, locate) => {
+        if (picking && points[id]?.file && id !== start) result(id);
+        else if (nodes?.includes(id)) select(id, locate);
+        else return false;
+        return true;
+      },
+      remove: () => { bar.replaceWith(query); this.pathMode = undefined; },
+    };
+    const pick = () => {
+      clear();
+      picking = true;
+      nodes = undefined;
+      const input = bar.createEl("input", { cls: "cdh-text-input cdh-net-search cdh-trace-search", type: "search",
+        placeholder: "终点：标题、项目或路径", attr: { "aria-label": "查找终点笔记", autocomplete: "off",
+          autocapitalize: "off", enterkeyhint: "search", spellcheck: "false" } });
+      back("取消");
+      info.createDiv({ cls: "cdh-net-heading", text: `起点：${points[start].name}` });
+      warn();
+      const status = info.createDiv({ cls: "cdh-net-summary", attr: { role: "status" } });
+      const rows = info.createDiv({ cls: "cdh-net-rows cdh-trace-options" });
+      const normalize = (value: string) => value.normalize("NFKC").toLowerCase();
+      const projectName = (file: NoteRecord) => {
+        if (!file.companyKey) return "";
+        return this.plugin.engine.getCompany(file.companyKey)?.name ?? file.companyKey;
+      };
+      const draw = () => {
+        this.peek.dismiss();
+        rows.empty();
+        info.scrollTop = 0;
+        const term = normalize(input.value.trim());
+        const exact: number[] = [], others: number[] = [];
+        for (const id of order) {
+          const file = points[id].file;
+          if (!file || id === start) continue;
+          if (!term) { others.push(id); continue; }
+          const title = normalize(file.title);
+          if (title === term) exact.push(id);
+          else if (title.includes(term) || normalize(file.path).includes(term) ||
+            normalize(file.companyKey ?? "").includes(term) || normalize(projectName(file)).includes(term)) others.push(id);
+        }
+        const found = exact.length ? exact.concat(others) : others;
+        status.setText(found.length ? `${found.length} 篇可选 · 只沿笔记链接查找，可逆向` :
+          term ? "没有匹配的笔记，试试项目名或文件路径。" : "当前图中没有其他笔记。");
+        renderBatch(rows, found, 8, id => {
+          const file = points[id].file!;
+          const row = rows.createEl("button", { cls: `cdh-net-row cdh-trace-note is-${points[id].kind}`, attr: { title: file.path } });
+          row.createSpan({ cls: "cdh-net-row-name", text: file.title });
+          const company = projectName(file);
+          row.createSpan({ cls: "cdh-net-row-meta", text: company ? `${company} · ${file.path}` : file.path });
+          row.addEventListener("click", () => result(id));
+        }, () => { info.scrollTop = 0; }, 1);
+      };
+      input.addEventListener("input", e => { if (!(e as InputEvent).isComposing) draw(); });
+      const keys = (event: KeyboardEvent) => {
+        if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
+        if (event.key === "Escape" && input.value) {
+          event.preventDefault(); event.stopPropagation();
+          input.value = ""; draw(); input.focus();
+        } else if (event.key === "Enter" && event.target === input) {
+          event.preventDefault();
+          rows.querySelector<HTMLButtonElement>(".cdh-trace-note")?.click();
+        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          const options = rows.querySelectorAll<HTMLButtonElement>(".cdh-trace-note");
+          const at = Array.prototype.indexOf.call(options, event.target);
+          const next = event.key === "ArrowDown" ? at + 1 : at < 0 ? options.length - 1 : at - 1;
+          event.preventDefault();
+          (options[next] ?? input).focus();
+        }
+      };
+      input.addEventListener("keydown", keys);
+      rows.addEventListener("keydown", keys);
+      draw();
+      input.focus();
+    };
+    const result = (end: number) => {
+      picking = false;
+      current = start;
+      nodes = net.citationPath(start, end);
+      clear();
+      const title = bar.createEl("h3", { text: nodes ? `最短路径 · ${nodes.length - 1} 步` : "未找到路径",
+        attr: { tabindex: "-1", role: "status" } });
+      bar.createEl("button", { cls: "cdh-ghost-btn", text: "换终点" }).addEventListener("click", pick);
+      back("清除路径");
+      warn();
+      if (nodes) map.trace(nodes);
+      else info.createDiv({ cls: "cdh-net-summary", text: "当前图中没有连接这两篇笔记的引用链。请换个终点。" });
+      const rows = info.createDiv({ cls: "cdh-net-rows cdh-trace-steps" });
+      renderBatch(rows, nodes ?? [start, end], 10, (id, index) => {
+        const file = points[id].file!;
+        const line = rows.createDiv({ cls: "cdh-net-item cdh-trace-step" });
+        const row = line.createEl("button", { cls: `cdh-net-row cdh-trace-note is-${points[id].kind}`,
+          attr: { title: file.path, "data-step-id": String(id) } });
+        if (id === current) row.setAttribute("aria-current", "step");
+        const position = id === start ? "起点" : id === end ? "终点" : `第 ${index} 步`;
+        row.createSpan({ cls: "cdh-net-row-name", text: `${position} · ${file.title}` });
+        if (nodes && index > 0) {
+          const prev = nodes[index - 1];
+          let outgoing = false, incoming = false;
+          for (const edge of points[prev].edges) {
+            const { kind, from, to } = net.edges[edge];
+            if (kind !== "link") continue;
+            if (from === prev && to === id) outgoing = true;
+            if (from === id && to === prev) incoming = true;
+          }
+          const proof = outgoing && incoming ? `与「${points[prev].name}」互引` :
+            outgoing ? `被「${points[prev].name}」引用` : `引用「${points[prev].name}」`;
+          row.createSpan({ cls: "cdh-trace-proof", text: proof });
+        }
+        row.createSpan({ cls: "cdh-net-row-meta", text: file.path });
+        this.peek.bind(row, points[id]);
+        row.addEventListener("click", event => {
+          if (event.ctrlKey || event.metaKey) this.fileAction(file, "open");
+          else select(id, true);
+        });
+        const preview = line.createEl("button", { cls: "cdh-net-peek", attr: { title: "预览笔记", "aria-label": `预览：${file.title}` } });
+        setIcon(preview, "file-search");
+        preview.addEventListener("click", () => this.fileAction(file, "preview"));
+      }, () => { this.peek.dismiss(); info.scrollTop = 0; }, 1);
+      title.focus();
+    };
+    pick();
+  }
+
+  private personButton(host: HTMLElement, name: string): void {
+    host.createEl("button", { cls: "cdh-link-btn cdh-net-person", text: "全库查同名",
+      attr: { "aria-label": `在当前库查找「${name}」的同名记录` } }).addEventListener("click", () => {
+      const { plugin, profile } = this;
+      if (this.dismissed || plugin.profile !== profile || !plugin.engine.isMetadataReady) { new Notice(stale); return; }
+      this.close();
+      void plugin.activateHubView().then(view => { if (plugin.profile === profile) view?.findPerson(name); });
+    });
   }
 
   private followProject(key: string, path?: string): void {
@@ -665,6 +864,7 @@ export class RelationshipModal extends Modal {
       this.graphButton(host, key, node.note?.path);
       this.projectButton(host, key);
     }
+    if (node.group === "people") this.personButton(header, node.name);
     const note = node.note;
     if (note) {
       host.createEl("button", { cls: "cdh-btn-secondary cdh-rel-locate", text: "图上定位" })

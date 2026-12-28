@@ -177,6 +177,31 @@ function compareCompanies(a: CompanyEntity, b: CompanyEntity): number {
   return b.latestDateMs - a.latestDateMs || b.noteCount - a.noteCount;
 }
 
+// Cheap top windows for the quick switcher and the all-types overview. A
+// preliminary low-ranked note must not displace a better note from its project.
+function offerNote(rows: SearchNoteHit[], limit: number, byScore: boolean, note: NoteRecord,
+  score: number, terms?: string[]) {
+  let at = rows.length;
+  if (Number.isFinite(limit)) {
+    while (at > 0) {
+      const prior = rows[at - 1];
+      const diff = score - prior.score || (byScore ? note.dateMs - prior.note.dateMs : note.mtime - prior.note.mtime);
+      if (diff <= 0) break;
+      at--;
+    }
+    if (at >= limit) return;
+    if (rows.length === limit) rows.pop();
+  }
+  const item = { note, score, snippet: note.stageNote, matchedTerms: terms ?? [] };
+  if (at === rows.length) rows.push(item);
+  else rows.splice(at, 0, item);
+}
+
+function companyOrder(a: SearchCompanyHit, b: SearchCompanyHit): number {
+  return b.score - a.score || b.company.latestDateMs - a.company.latestDateMs ||
+    (b.matchingNotes[0]?.note.dateMs ?? 0) - (a.matchingNotes[0]?.note.dateMs ?? 0);
+}
+
 /** Apply edits against one clock snapshot. Only a window boundary or a clock
  * rollback requires a recount; reading the dashboard never advances a timer. */
 class IndexCounts {
@@ -764,6 +789,10 @@ export class VaultIndexEngine extends Events {
     this.sortedCompanies = sorted;
   }
 
+  public noteValues(): Iterable<NoteRecord> { return this.notesByPath.values(); }
+  public attachmentValues(): Iterable<AttachmentRecord> { return this.attachmentsByPath.values(); }
+  public getAttachment(path: string): AttachmentRecord | undefined { return this.attachmentsByPath.get(path); }
+
   public getAllNotes(): NoteRecord[] {
     return Array.from(this.notesByPath.values());
   }
@@ -844,16 +873,9 @@ export class VaultIndexEngine extends Events {
     };
   }
 
-  private visitMatches(
-    filter: SearchFilter,
-    includeUtility: boolean,
-    emit: (note: NoteRecord, score: number, terms?: string[]) => void
-  ): void {
-    const q = filter.query.trim();
-    const now = Date.now();
-    const cutoff = filter.days > 0 ? now - filter.days * 86400_000 : 0;
-
-    const matchesFilter = (n: NoteRecord): boolean => {
+  private noteFilter(filter: SearchFilter, includeUtility: boolean) {
+    const cutoff = filter.days > 0 ? Date.now() - filter.days * 86400_000 : 0;
+    return (n: NoteRecord): boolean => {
       if (!includeUtility && n.isIndexOrUtility) return false;
       if (filter.bucket !== "all" && n.bucket !== filter.bucket) return false;
       if (filter.member === "cross") {
@@ -877,6 +899,26 @@ export class VaultIndexEngine extends Events {
       if (filter.onlyNeedsReview && !n.needsReview) return false;
       return true;
     };
+  }
+
+  private directNames(filter: SearchFilter, offer: (company: CompanyEntity, score: number) => void): void {
+    const query = filter.query.normalize("NFKC").toLowerCase().trim();
+    if (!query) return;
+    const match = this.noteFilter(filter, false);
+    for (const c of this.companiesByKey.values()) {
+      const exact = c.name.normalize("NFKC").toLowerCase() === query;
+      if (!exact && !c.aliases.some(alias => alias.normalize("NFKC").toLowerCase() === query)) continue;
+      if (c.notes.some(match)) offer(c, exact ? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER - 1);
+    }
+  }
+
+  private visitMatches(
+    filter: SearchFilter,
+    includeUtility: boolean,
+    emit: (note: NoteRecord, score: number, terms?: string[]) => void
+  ): void {
+    const q = filter.query.trim();
+    const matchesFilter = this.noteFilter(filter, includeUtility);
 
     if (!q) {
       for (const n of this.notesByPath.values()) {
@@ -948,18 +990,53 @@ export class VaultIndexEngine extends Events {
     }
   }
 
-  public searchNotes(
-    filter: SearchFilter,
-    includeUtility = false,
-    limit = 150
-  ): SearchNoteHit[] {
-    const hits: SearchNoteHit[] = [];
-    this.visitMatches(filter, includeUtility, (note, score, matchedTerms = []) => {
-      hits.push({ note, score, snippet: note.stageNote, matchedTerms });
+  public searchOverview(filter: SearchFilter, includeUtility = false, limit = 4) {
+    const terms = !!filter.query.trim();
+    const projects: SearchCompanyHit[] = [], notes: SearchNoteHit[] = [];
+    const seen = new Set<string>();
+    let count = 0;
+    const offer = (company: CompanyEntity, score: number, note?: NoteRecord) => {
+      seen.add(company.key);
+      if (limit <= 0) return;
+      const last = projects[limit - 1];
+      if (last && last.score > score) return;
+      const prev = projects.findIndex(p => p.company.key === company.key);
+      if (prev >= 0) {
+        const existing = projects[prev];
+        const best = existing.matchingNotes[0];
+        if (note && !best) {
+          offerNote(existing.matchingNotes, 1, terms, note, score);
+          return;
+        }
+        if (existing.score > score || (existing.score === score && (best?.note.dateMs ?? 0) >= (note?.dateMs ?? 0))) return;
+        projects.splice(prev, 1);
+      }
+      const row: SearchCompanyHit = { company, score, matchingNotes: [] };
+      if (note) offerNote(row.matchingNotes, 1, terms, note, score);
+      let at = projects.length;
+      while (at && companyOrder(row, projects[at - 1]) < 0) at--;
+      if (at >= limit) return;
+      if (projects.length === limit) projects.pop();
+      projects.splice(at, 0, row);
+    };
+    if (terms) this.directNames(filter, offer);
+    this.visitMatches(filter, includeUtility, (note, score, matched) => {
+      count++;
+      offerNote(notes, limit, terms, note, score, matched);
+      if (!note.companyKey || note.isIndexOrUtility) return;
+      const company = this.companiesByKey.get(note.companyKey);
+      if (company) offer(company, score, note);
     });
+    return { projects: { items: projects, total: seen.size }, notes: { items: notes, total: count } };
+  }
+
+  public searchNotes(filter: SearchFilter, includeUtility = false, limit = 150): SearchNoteHit[] {
+    const hits: SearchNoteHit[] = [];
     const byScore = !!filter.query.trim();
-    hits.sort((a, b) => b.score - a.score || (byScore ? b.note.dateMs - a.note.dateMs : b.note.mtime - a.note.mtime));
-    if (hits.length > limit) hits.length = limit;
+    this.visitMatches(filter, includeUtility, (note, score, terms) => offerNote(hits, limit, byScore, note, score, terms));
+    if (!Number.isFinite(limit)) {
+      hits.sort((a, b) => b.score - a.score || (byScore ? b.note.dateMs - a.note.dateMs : b.note.mtime - a.note.mtime));
+    }
     return hits;
   }
 
@@ -990,10 +1067,14 @@ export class VaultIndexEngine extends Events {
       if (!pos) entry.score = score;
     });
 
+    if (byScore) this.directNames(filter, (company, score) => {
+      const hit = grouped.get(company.key);
+      if (hit) hit.score = score;
+      else grouped.set(company.key, { company, score, matchingNotes: [] });
+    });
     const list = Array.from(grouped.values());
     if (byScore) {
-      list.sort((a, b) => b.score - a.score || b.company.latestDateMs - a.company.latestDateMs ||
-        b.matchingNotes[0].note.dateMs - a.matchingNotes[0].note.dateMs);
+      list.sort(companyOrder);
     } else {
       list.sort((a, b) => compareCompanies(a.company, b.company) || b.score - a.score ||
         b.matchingNotes[0].note.mtime - a.matchingNotes[0].note.mtime);

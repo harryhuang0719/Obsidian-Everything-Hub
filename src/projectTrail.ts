@@ -19,6 +19,7 @@ interface Actions {
   open(path: string, newTab: boolean): void;
   preview(path: string): void;
   meeting(event: CalendarEventItem): void;
+  material(host: HTMLElement, path: string, title: string): void;
   followUp(id: string): void;
   source(action: FollowUp): void;
 }
@@ -140,6 +141,7 @@ function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: s
     open.setAttribute("title", path);
     open.setAttribute("aria-label", `打开原件：${name}`);
     open.addEventListener("click", e => actions.open(path, e.metaKey || e.ctrlKey));
+    actions.material(meta, path, name);
     if (canPreview(path)) {
       row.createEl("button", { cls: "cdh-link-btn cdh-trail-preview", text: "预览",
         attr: { "aria-label": `预览：${name}`, "aria-haspopup": "dialog" } })

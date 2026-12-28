@@ -27,6 +27,7 @@ export class NetworkCanvas {
   private selected = -1;
   private matches?: Set<number>;
   private subset?: Set<number>;
+  private route?: { nodes: number[]; steps: Map<number, number> };
   private points: { x: number; y: number; r: number; text: string; width: number }[];
   private labels: Label[] = [];
   private occupied = new Uint8Array(0);
@@ -99,7 +100,7 @@ export class NetworkCanvas {
       else if (key === "+" || key === "=") this.scale(1.4);
       else if (key === "-") this.scale(1 / 1.4);
       else if (key.startsWith("Arrow")) {
-        const items = this.matches ? Array.from(this.matches) : this.order;
+        const items = this.route?.nodes ?? (this.matches ? Array.from(this.matches) : this.order);
         if (!items.length) return;
         const index = items.indexOf(this.selected);
         const step = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
@@ -121,6 +122,7 @@ export class NetworkCanvas {
   }
 
   filter(ids?: Set<number>): void {
+    this.route = undefined;
     this.matches = ids;
     this.subset = undefined;
     this.hovered = this.selected = -1;
@@ -129,6 +131,18 @@ export class NetworkCanvas {
 
   highlight(ids?: number[]): void {
     this.subset = ids ? new Set(ids) : undefined;
+    this.fitGroup(ids);
+  }
+
+  trace(nodes: number[]): void {
+    const steps = new Map<number, number>();
+    nodes.forEach((id, index) => steps.set(id, index));
+    this.route = { nodes, steps };
+    this.subset = undefined;
+    this.fitGroup(nodes);
+  }
+
+  private fitGroup(ids?: number[]): void {
     if (ids?.length && this.selected >= 0 && (this.width || this.measure())) {
       // Filtering down a dense map should not leave the chosen neighbors
       // beyond the viewport. Keep the same zoom if they already fit.
@@ -150,7 +164,8 @@ export class NetworkCanvas {
     this.schedule();
   }
 
-  focus(id: number, locate: boolean): void {
+  focus(id: number, locate: boolean, keepRoute = false): void {
+    if (!keepRoute) this.route = undefined;
     this.matches = undefined;
     this.subset = undefined;
     this.hovered = -1;
@@ -331,7 +346,7 @@ export class NetworkCanvas {
 
   private draw(): void {
     if (!this.measure()) return;
-    const { ctx, width, height, zoom, points, net, matches } = this;
+    const { ctx, width, height, zoom, points, net, matches, route } = this;
     this.panX = clamp(this.panX, -width * zoom / 2, width * zoom / 2);
     this.panY = clamp(this.panY, -height * zoom / 2, height * zoom / 2);
     if (this.minus.disabled !== (zoom <= 0.6)) this.minus.disabled = zoom <= 0.6;
@@ -340,13 +355,13 @@ export class NetworkCanvas {
     const color = (key: string) => style.getPropertyValue(`--cdh-${key}`).trim();
     const palette = { project: color("action"), note: color("ink-1"), linked: color("blue"), people: color("pb"), chain: color("green") };
     const bg = color("canvas-bg"), ink = color("ink-1"), line = color("ink-3"), active = color("accent");
-    const focus = this.hovered >= 0 ? this.hovered : this.selected;
-    if (focus !== this.highlighted) {
+    const focus = this.hovered >= 0 && (!route || route.steps.has(this.hovered)) ? this.hovered : this.selected;
+    if (!route && focus !== this.highlighted) {
       this.highlighted = focus;
       this.neighbors = focus < 0 ? undefined : net.neighborhood(focus);
     }
     const neighbors = focus === this.selected && this.subset ? this.subset : this.neighbors;
-    const muted = (i: number) => neighbors ? i !== focus && !neighbors.has(i) : !!matches && !matches.has(i);
+    const muted = (i: number) => route ? !route.steps.has(i) : neighbors ? i !== focus && !neighbors.has(i) : !!matches && !matches.has(i);
     const size = clamp(Math.sqrt(width * height / points.length) / 75, 0.32, 0.98) * clamp(Math.sqrt(zoom), 0.8, 1.7);
     ctx.fillStyle = bg; ctx.fillRect(0, 0, width, height);
     for (let i = 0; i < points.length; i++) {
@@ -356,9 +371,12 @@ export class NetworkCanvas {
     const stroke = (links: boolean, selected: boolean) => {
       ctx.beginPath();
       for (const { from, to, kind } of net.edges) {
-        const incident = (from === focus || to === focus) && (!this.subset || focus !== this.selected ||
-          this.subset.has(from === focus ? to : from));
-        if (selected !== incident || links !== (kind === "link")) continue;
+        if (links !== (kind === "link")) continue;
+        const incident = route
+          ? links && Math.abs((route.steps.get(from) ?? NaN) - (route.steps.get(to) ?? NaN)) === 1
+          : (from === focus || to === focus) && (!this.subset || focus !== this.selected ||
+            this.subset.has(from === focus ? to : from));
+        if (selected !== incident) continue;
         const a = points[from], b = points[to];
         ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
         if (selected && kind === "link") {
@@ -372,14 +390,14 @@ export class NetworkCanvas {
       }
       ctx.strokeStyle = selected ? active : line;
       ctx.globalAlpha = selected ? 0.9 : focus >= 0 || matches ? 0.08 : points.length <= 18 ? 0.55 : links ? 0.35 : 0.26;
-      ctx.lineWidth = selected ? 1.65 : points.length <= 18 ? 1.25 : 1;
+      ctx.lineWidth = selected ? (route ? 2.5 : 1.65) : points.length <= 18 ? 1.25 : 1;
       ctx.setLineDash(links ? [] : [3, 4]);
       ctx.stroke();
     };
     if (!net.vault) stroke(false, false);
     stroke(true, false);
     if (focus >= 0) {
-      if (!net.vault) stroke(false, true);
+      if (!net.vault && !route) stroke(false, true);
       stroke(true, true);
     }
     ctx.globalAlpha = 1;
@@ -400,10 +418,12 @@ export class NetworkCanvas {
     for (let i = points.length - 1; i >= 0; i--) {
       const { x, y, r } = points[i];
       const root = net.points[i].kind === "project";
-      const radius = Math.max(root ? 8 : i === focus ? 5 : 0, r * size);
       if (x < -12 || y < -12 || x > width + 12 || y > height + 12) continue;
-      const emphasis = matches?.has(i);
-      ctx.globalAlpha = muted(i) ? 0.22 : 1;
+      const dim = muted(i);
+      const onRoute = route && !dim;
+      const radius = Math.max(root ? 8 : i === focus || onRoute ? 5 : 0, r * size);
+      const emphasis = onRoute || matches?.has(i);
+      ctx.globalAlpha = dim ? 0.22 : 1;
       ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
       ctx.fillStyle = emphasis ? palette.project : palette[net.points[i].kind];
       ctx.fill(); ctx.strokeStyle = bg; ctx.lineWidth = Math.min(1, radius / 4); ctx.stroke();
@@ -411,7 +431,7 @@ export class NetworkCanvas {
         ctx.beginPath(); ctx.arc(x, y, radius + 3, 0, Math.PI * 2);
         ctx.strokeStyle = i === focus ? palette.project : active; ctx.lineWidth = i === focus ? 2.5 : 1.5; ctx.stroke();
       }
-      if (!muted(i)) box(x - radius, y - radius, radius * 2, radius * 2, true);
+      if (!dim) box(x - radius, y - radius, radius * 2, radius * 2, true);
     }
     ctx.globalAlpha = 1;
     ctx.strokeStyle = bg; ctx.lineWidth = 3.5;
@@ -434,7 +454,7 @@ export class NetworkCanvas {
       }
     };
     if (focus >= 0) label(focus);
-    for (const id of this.order) {
+    for (const id of route?.nodes ?? this.order) {
       if (this.labels.length >= budget) break;
       if (id !== focus && !muted(id)) label(id);
     }

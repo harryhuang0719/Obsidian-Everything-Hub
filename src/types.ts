@@ -50,6 +50,7 @@ export interface NoteRecord {
   hasExplicitDate: boolean;
   mtime: number;
   participants: string[];
+  contacts?: string[];
   tags: string[];
   stageNote: string;
   reviewStatus: string;

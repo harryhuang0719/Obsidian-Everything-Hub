@@ -11,7 +11,8 @@ const component = buildSync({
   stdin: {
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "calendarChannel", "calendarDay", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "dayPlan", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
-      "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal"]
+      "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal",
+      "workSearch", "indexEngine", "periodReview", "weekAgenda", "projectKit"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -1965,4 +1966,167 @@ test("project photos can be previewed but never extend desktop move plans or cap
   assert.equal(parseAttachmentRecord({ ...image, path: "Screenshots/Shot.jpg" }, profile), null);
   assert.deepEqual(buildCompanyMovePlan({ vault: { getAbstractFileByPath: () => image } },
     { name: "Solar", attachments: [item], notes: [] }, "portfolio", profile), []);
+});
+
+function searchFilter(query) {
+  return { query, bucket: "all", member: "all", space: "all", sector: "all", subsector: "all",
+    docType: "all", days: 0, onlyNeedsReview: false, groupByCompany: true, includeBody: false };
+}
+
+test("overview matches aliases without inventing evidence, limits hits but not counts and respects note facets on iOS", () => {
+  const { api, app, project } = notebook({ team: false });
+  const first = project("松林", ["研究/交付.md", "研究/验证.md"]), second = project("小溪", ["研究/验证记录.md"]);
+  first.aliases = ["Pine Labs"]; second.aliases = [];
+  const engine = new api.VaultIndexEngine(app);
+  engine.getSearchIndex = () => assert.fail("mobile queries must not allocate a full-text index");
+  for (const p of [first, second]) {
+    engine.companiesByKey.set(p.key, p);
+    for (const note of p.notes) engine.notesByPath.set(note.path, note);
+  }
+  const alias = searchFilter("pine labs");
+  assert.equal(engine.searchOverview(alias).projects.items[0].company, first);
+  assert.deepEqual(engine.searchCompanies(alias, 1)[0].matchingNotes, []);
+  assert.equal(engine.searchOverview({ ...alias, member: "absent" }).projects.total, 0);
+  const overview = engine.searchOverview(searchFilter("验证"), false, 1);
+  assert.equal(overview.notes.total, 2);
+  assert.equal(overview.projects.total, 2);
+  assert.deepEqual(overview.notes.items.map(n => n.note), [first.notes[1]]);
+  assert.equal(overview.projects.items[0].company, first);
+  assert.equal(engine.searchOverview(searchFilter(""), false, 0).notes.total, 3);
+});
+
+test("one work query resolves visible meetings, actions, files and independent same-name sources but not invitations", () => {
+  const { api, app, profile, project, add } = notebook({ team: false });
+  const p = project("青松", ["项目/概况.md"]);
+  Object.assign(p, { aliases: ["青松实验"], members: ["Lin"], spaces: ["Eigen"], attachmentCount: 1 });
+  const notes = ["源一", "源二"].map((title, i) => {
+    const f = add(`项目/${title}.md`);
+    const n = api.parseNoteRecord(f, { frontmatter: { project: p.name, participants: i ? [] : ["青松"], 联系人: "青松" } }, profile);
+    return { ...n, member: "Lin", dateMs: 5 + i };
+  });
+  const one = { path: "项目/预算.pdf", ext: "pdf", name: "预算.pdf", companyKey: p.key, mtime: 20, size: 45, member: "Lin" };
+  const files = [one, { ...one, path: "20-Lin/Hub Mobile/附件.pdf" }, { ...one, path: "00-System/私有.pdf" }];
+  const action = { text: "核对单价", project: p.name, id: "1", due: "", completedAt: 0 };
+  const event = { id: "meeting", summary: "进度核对 https://office.invalid/secret", meetingUrl: "https://office.invalid/token",
+    dateStr: "2031-01-01", isWorkMeeting: true, matchedCompany: p, startMs: Date.now() + 60000, endMs: Date.now() + 7200000 };
+  const data = { events: [event, { ...event, isWorkMeeting: false }, { ...event, archived: true }, { ...event, isHoliday: true }] };
+  const work = new api.WorkspaceMemory(app, "general");
+  const plugin = { app, work, calendarData: data, settings: { followUps: { [p.key]: [action, { ...action, id: "2", text: "核对交付" }] } },
+    feed: { available: true }, engine: { getCompany: key => key === p.key ? p : undefined,
+      noteValues: () => [...notes, { ...notes[0], isIndexOrUtility: true }], attachmentValues: () => files } };
+  const hits = api.workSearch(plugin, searchFilter("青松"), 1);
+  assert.deepEqual([hits.meeting.total, hits.action.total, hits.file.total, hits.person.total], [1, 2, 1, 1]);
+  assert.equal(hits.action.items.length, 1);
+  assert.equal(hits.file.items[0].file, one);
+  assert.equal(hits.meeting.items[0].title, "进度核对");
+  assert.deepEqual(hits.person.items[0].sources, [notes[1], notes[0]]);
+  assert.equal(api.workSearch(plugin, searchFilter("青松 核对"), Infinity, "action").action.total, 2);
+  for (const q of ["secret", "token"]) assert.equal(api.workSearch(plugin, searchFilter(q), 4).meeting.total, 0);
+  assert.equal(api.workSearch(plugin, { ...searchFilter("青松"), member: "Mei" }, 4).person.total, 0);
+  data.error = "disconnected";
+  assert.equal(api.workSearch(plugin, searchFilter("青松"), 4).meeting.total, 0);
+  delete data.error; plugin.feed.available = false;
+  assert.equal(api.workSearch(plugin, searchFilter(""), Infinity, "meeting").meeting.total, 0);
+});
+
+test("saved queries and selected files survive older local state and folder moves, not vault mode changes or removal", () => {
+  const { WorkspaceMemory } = load(component, ios);
+  const local = new Map([["cdh-deal-hub:workspace:general:v1", { recent: [], stages: [], favorites: ["私用.md"] }]]);
+  const app = { loadLocalStorage: k => structuredClone(local.get(k)), saveLocalStorage: (k,v) => local.set(k, structuredClone(v)) };
+  const open = (mode = "general") => new WorkspaceMemory(app, mode);
+  const old = globalThis.window; globalThis.window = globalThis;
+  try {
+    const w = open(), filter = searchFilter("  供应 核对  ");
+    w.saveSearch(" 会前 ", "action", filter);
+    filter.query = "changed";
+    assert.throws(() => w.saveSearch("会前", "meeting", filter), /同名/);
+    for (let i = 1; i < 10; i++) w.saveSearch(`范围${i}`, "all", filter);
+    assert.throws(() => w.saveSearch("多出的", "company", filter), /10/);
+    w.removeSearch(w.state.searches[0]);
+    const kit = ["材料/简报.md", "材料/模型.xlsx", "材料二/合同.pdf"];
+    w.setKit("p", kit); kit.reverse();
+    for (const bad of [["../越界.md"], [".obsidian/data.json"], ["00-System/calendar.json"], ["20-Lin/Hub Mobile/file.md"], ["a.md", "a.md"]]) {
+      assert.throws(() => w.setKit("p", bad));
+    }
+    assert.throws(() => w.setKit("p", Array.from({ length: 9 }, (_, i) => `${i}.md`)), /8/);
+    w.movePath("材料", "会议/已核"); w.clearRecent(); w.flush();
+    const restored = open();
+    assert.deepEqual(restored.kitPaths("p"), ["会议/已核/简报.md", "会议/已核/模型.xlsx", "材料二/合同.pdf"]);
+    assert.deepEqual(restored.state.searches.at(-1), { name: "会前", scope: "action", filter: searchFilter("供应 核对") });
+    assert.deepEqual(restored.state.favorites, ["私用.md"]);
+    assert.deepEqual(open("cdh").kitPaths("p"), []);
+    assert.deepEqual(open("cdh").state.searches, []);
+    restored.movePath("会议"); restored.flush();
+    assert.deepEqual(open().kitPaths("p"), ["材料二/合同.pdf"]);
+  } finally { if (old === undefined) delete globalThis.window; else globalThis.window = old; }
+});
+
+test("the shortest citation path may follow a reverse link but never crosses a shared project node", () => {
+  const { NoteNetwork } = load(component, win);
+  const net = new NoteNetwork({ name: "设计", key: "p" });
+  const [a,b,c,d,e] = ["报告", "确认", "底稿", "另一稿", "孤立"].map(title => ({ title, path: title + ".md", companyKey: "p" }));
+  net.link(a,b); net.link(b,a); net.link(b,d); net.link(d,c); net.link(c,b);
+  const ids = [a,b,c,d,e].map(file => net.addFile(file));
+  assert.deepEqual(net.citationPath(ids[0], ids[2]), ids.slice(0,3));
+  assert.deepEqual(net.citationPath(ids[2], ids[0]), ids.slice(0,3).reverse());
+  assert.deepEqual(net.citationPath(ids[2], ids[2]), [ids[2]]);
+  assert.equal(net.citationPath(0, ids[1]), undefined);
+  assert.equal(net.citationPath(ids[0], ids[4]), undefined);
+});
+
+test("cross-stage list sorts global pins once, selects the matching non-first task and excludes stale or unlinked meetings", () => {
+  const api = load(component, win), now = Date.now();
+  const data = ["A", "B", "C"].map((key,i) => ({ key, name: key, latestDateMs: now-i, noteCount: 1,
+    stage: i ? "dd" : "active", aliases: [], primaryBucket: "active" }));
+  const [a,b,c] = data;
+  const first = { id: "1", due: "2031-04-30", completedAt: 0 }, waiting = { id: "2", due: "2031-04-02", completedAt: 0 };
+  const past = { isWorkMeeting: true, startMs: now-7200000, endMs: now-3600000, matchedCompany: a };
+  const call = { ...past, startMs: now-120000, endMs: now+3600000, matchedCompany: b };
+  const future = { ...past, startMs: now+7200000, endMs: now+10800000, matchedCompany: c };
+  const events = [past, { ...future, matchedCompany: b }, { ...call, archived: true, matchedCompany: a }, call, future,
+    { ...future, matchedCompany: undefined }, { ...future, matchedCompany: a, startMs: now+9*86400000, endMs: now+10*86400000 }];
+  const plugin = { engine: { getAllCompanies: () => data }, devices: {}, settings: { pinnedCompanies: ["C"], followUps: { A: [first,waiting], B: [first] } },
+    getEffectiveStage: c => c.stage, feed: { available: true }, calendarData: { events },
+    work: { plan: { state: (_,id) => id === "2" ? "waiting" : "doing", focus: () => [{ key: "A", id: "2" }, { key: "B", id: "gone" }] } } };
+  const board = scope => api.buildBoard(plugin, "general", { ...api.clearFilters(), scope }, "recent");
+  assert.deepEqual(api.boardListData(plugin, board("all"), "name").items, [c,a,b]);
+  assert.equal(board("waiting").selectedActions.get("A"), waiting);
+  assert.equal(board("focus").count, 1);
+  assert.equal(board("decision").count, 0);
+  plugin.settings.pinnedCompanies = [];
+  const meetings = api.boardListData(plugin, board("meetings"), "meeting");
+  assert.deepEqual(meetings.items, [b,c]);
+  assert.equal(meetings.meetings.get("B"), call);
+  plugin.calendarData.error = "stale";
+  assert.equal(board("meetings").count, 0);
+});
+
+test("local weeks cross New Year, history stops at midnight and Markdown does not export invitations or source passages", () => {
+  const api = load(component, ios), now = new Date(2027, 0, 4, 10, 0);
+  const last = api.reviewWindow("lastWeek", now), current = api.reviewWindow("week", now);
+  assert.deepEqual(api.weekDates("2027-01-03"), ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02", "2027-01-03"]);
+  assert.equal(last.end + 1, current.start);
+  assert.equal(current.start, api.reviewWindow("today", now).start);
+  const project = { name: "示例", key: "example" }, note = { path: "内部/产品.md", companyKey: project.key, title: "未公开产品摘要" };
+  const event = { startMs: last.start, summary: "保密会议", id: "private-id", review: { state: "candidate" }, meetingUrl: "https://secret.invalid" };
+  const action = { project: project.name, text: "隐私片段", completedAt: last.end, source: { path: note.path }, id: "1" };
+  const plugin = { engine: { getCompany: () => project, noteValues: () => [note], attachmentValues: () => [] },
+    settings: { followUps: { example: [action, { ...action, id: "2", completedAt: current.start },
+      { project: project.name, text: "密码 12345", id: "3", due: "2027-01-04" }] } },
+    app: { vault: { getFileByPath: () => ({ stat: { ctime: last.start, mtime: current.start } }) } },
+    feed: { available: true }, calendarData: { events: [event] }, getVaultMode: () => "general",
+    work: { state: { stages: [] }, plan: { state: () => "decision", meeting: () => false }, locations: { get: () => undefined } } };
+  const review = api.collectReview(plugin, last);
+  assert.equal(review.done[0].action, action);
+  assert.equal(review.projects[0].done, 1);
+  assert.equal(review.projects[0].materials, 1);
+  assert.equal(review.decision.length, 1);
+  assert.equal(api.collectReview(plugin, current).materials.length, 0);
+  const md = api.reviewMarkdown(review);
+  assert.match(md, /会议待办 1 场/);
+  assert.doesNotMatch(md, /保密会议|secret|private-id|隐私片段|内部|密码|12345|未公开产品摘要|\[\[/);
+  assert.match(api.reviewMarkdown(review, () => "产品"), /\[\[产品\]\]/);
+  assert.doesNotMatch(api.reviewMarkdown(review, () => "内部/产品"), /\[\[/);
+  plugin.feed.available = false;
+  assert.equal(api.collectReview(plugin, last).meetings.length, 0);
 });

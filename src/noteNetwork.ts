@@ -80,6 +80,33 @@ export class NoteNetwork {
     }
   }
 
+  /** Shortest sequence of note IDs, including both endpoints. Walk links
+   * either way; the original directed edges remain the source of proof. */
+  citationPath(start: number, end: number): number[] | undefined {
+    if (!this.points[start]?.file || !this.points[end]?.file) return;
+    if (start === end) return [start];
+    const previous = new Int32Array(this.points.length).fill(-1);
+    previous[start] = start;
+    const queue = [start];
+    for (let head = 0; head < queue.length; head++) {
+      const id = queue[head];
+      for (const index of this.points[id].edges) {
+        const { kind, from, to } = this.edges[index];
+        if (kind !== "link") continue;
+        const next = from === id ? to : from;
+        if (previous[next] !== -1) continue;
+        previous[next] = id;
+        if (next === end) {
+          const path = [end];
+          for (let at = id; at !== start; at = previous[at]) path.push(at);
+          path.push(start);
+          return path.reverse();
+        }
+        queue.push(next);
+      }
+    }
+  }
+
   /** A reciprocal citation is one neighbor in All and is reachable from
    * either direction. Project membership never counts as a citation. */
   groups(id: number): Record<NeighborGroup, number[]> {

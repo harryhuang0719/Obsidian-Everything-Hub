@@ -58,14 +58,24 @@ export class VaultProfile {
   get teamDir(): string { return this.ownerRoot ? `${this.ownerRoot}/Hub Mobile` : ""; }
   get current(): boolean { return this.app.vault.getName() === this.name; }
 
+  // A delayed click must still refer to the same vault, ownership and folder.
+  matchesSetup(member = ""): boolean {
+    const live = new VaultProfile(this.app);
+    return live.name === this.name && live.team === this.team && live.personal === this.personal &&
+      live.preferredOwner === this.preferredOwner && live.owner === this.owner && live.ownerRoot === this.ownerRoot &&
+      (!member || (this.folders.has(member) && live.folders.get(member) === this.folders.get(member)));
+  }
+
   authorizePrivate(): void {
-    if (this.team || !this.current || memberFolders(this.app.vault.getRoot()).size >= 2) throw new Error("共享库不能开启个人同步。");
+    if (this.team || !this.matchesSetup()) throw new Error("库已变化或属于共享库，不能开启个人同步。");
     this.app.saveLocalStorage(PRIVATE_KEY, this.name);
+    if (this.app.loadLocalStorage(PRIVATE_KEY) !== this.name) throw new Error("个人库确认未保存，请检查本机存储空间。");
   }
 
   selectOwner(member: string): void {
-    if (!this.folders.has(member)) throw new Error("未找到对应的成员目录。");
+    if (!this.team || !this.matchesSetup(member) || !member) throw new Error("成员目录已变化，请重新加载插件。");
     this.app.saveLocalStorage(MEMBER_KEY, member);
+    if (this.app.loadLocalStorage(MEMBER_KEY) !== member) throw new Error("成员目录未保存，请检查本机存储空间。");
   }
 
   member(path: string, value?: unknown): string {

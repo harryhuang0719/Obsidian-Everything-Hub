@@ -115,6 +115,8 @@ export class ProjectActivity {
     this.markers = app.loadLocalStorage?.(STATUS_KEY) ?? Object.create(null);
   }
 
+  get hasBaseline(): boolean { return !this.initializing; }
+
   refresh(companies: readonly CompanyEntity[]): void {
     this.changes.clear();
     this.later.clear();

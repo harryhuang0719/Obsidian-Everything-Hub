@@ -12,7 +12,7 @@ const component = buildSync({
     contents: ["runtime", "vaultProfile", "calendarSnapshot", "calendarFeed", "calendarChannel", "calendarDay", "sharedState", "deviceSync", "mobileEditing", "normalizer", "types",
       "workspaceMemory", "workScenes", "workflow", "passage", "actionSource", "FollowUpView", "calendarService", "dayPlan", "workday", "board", "eigen", "meetingBrief", "meetingArchive", "intakeDraft",
       "filePreview", "readerTools", "readerFind", "previewLinks", "reading", "visitTrail", "folderMover", "projectNotes", "noteTemplates", "noteAssignment", "relationships", "noteNetwork", "projectDesk", "mobileHome", "laneLayout", "QuickModal",
-      "workSearch", "indexEngine", "periodReview", "weekAgenda", "projectKit"]
+      "workSearch", "indexEngine", "periodReview", "weekAgenda", "projectKit", "setup"]
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
@@ -896,7 +896,7 @@ test("offline delete and edit retain both versions; old deliveries cannot resurr
   assert.throws(() => resolveReplica(resolved, [resolved, deleted], conflict, b.actor), /冲突/);
 });
 
-function pairedVault(Platform, disk) {
+function pairedVault(Platform, disk, confirm = true) {
   const app = vault("Shared", ["10-A", "20-B"]);
   const { DeviceSync, VaultProfile } = load(component, Platform);
   const prefs = new Map();
@@ -911,6 +911,7 @@ function pairedVault(Platform, disk) {
   app.vault.getAbstractFileByPath = p => disk.has(p) ? new FileEntry(p) : getRoot(p);
   app.vault.create = async (path, data) => { disk.set(path, data); };
   app.vault.modify = async (file, data) => { disk.set(file.path, data); };
+  if (confirm) new VaultProfile(app).selectOwner("B");
   const open = () => new DeviceSync(app, new VaultProfile(app));
   return { app, sync: open(), open, data: {
     stageOverrides: {}, pinnedCompanies: [], companyMemos: {}, followUps: {},
@@ -986,9 +987,7 @@ test("concurrent moves keep both choices; a selected stage supersedes both versi
 });
 
 function calendarPeer(platform, disk, confirm = true) {
-  const api = load(component, platform), { app, sync, data } = pairedVault(platform, disk);
-  const profile = new api.VaultProfile(app);
-  if (confirm) profile.selectOwner(profile.owner);
+  const api = load(component, platform), { app, sync, data } = pairedVault(platform, disk, confirm);
   const reopen = () => new api.CalendarFeed(app, new api.VaultProfile(app));
   return { api, app, sync, data, reopen, feed: reopen() };
 }
@@ -1000,6 +999,225 @@ function workFeed(at, summary = "投前讨论", key = "Orchid") {
   return { fetchedAt: at, error: null, events: [one, { ...one, id: "personal:2", summary: "private errand", isWorkMeeting: false },
     { ...one, id: "holiday:3", isHoliday: true }, { ...one, id: "daily:4", allDay: true }] };
 }
+
+function setupDevice(platform, app = vault("Personal", [])) {
+  const api = load(component, platform);
+  const profile = new api.VaultProfile(app);
+  const feed = new api.CalendarFeed(app, profile);
+  const devices = new api.DeviceSync(app, profile);
+  const plugin = { app, profile, feed, devices, activity: new api.ProjectActivity(app),
+    calendarData: { fetchedAt: 0, error: null, events: [] },
+    async refreshCalendar() { this.calendarData = workFeed(Date.now()); } };
+  return { ...api, plugin, app, plan: new api.SetupPlan(plugin, () => true) };
+}
+
+test("setup is optional and per device: old workspaces, activity, settings and dismissal suppress first-use hints", async () => {
+  const { setupInvite, SETUP_KEY, plugin, plan, app } = setupDevice(ios);
+  assert.equal(setupInvite(plugin, false), "first");
+  assert.equal(setupInvite(plugin, true), "");
+  assert.match((await plan.apply({})).message, /未选择/);
+  assert.equal(app.loadLocalStorage(SETUP_KEY), null);
+  assert.equal(plugin.feed.available, false);
+  assert.equal(plugin.devices.enabled, false);
+  app.saveLocalStorage(SETUP_KEY, "done");
+  assert.equal(setupInvite(plugin, false), "");
+  const other = setupDevice(ios);
+  assert.equal(setupInvite(other.plugin, false), "first");
+  other.app.saveLocalStorage("cdh-deal-hub:workspace:cdh:v1", {});
+  assert.equal(setupInvite(other.plugin, false), "");
+  const existing = vault("Existing", []);
+  existing.saveLocalStorage("cdh-deal-hub:seen-files:v1", {});
+  assert.equal(setupInvite(setupDevice(mac, existing).plugin, false), "");
+});
+
+test("one Mac apply can grant local reading and confirm a private vault; restart does not silently publish", async () => {
+  const { app, plan, plugin, SETUP_KEY } = setupDevice(mac);
+  const files = new Map();
+  app.vault.adapter = { exists: async () => true, write: async (path, data) => files.set(path, data) };
+  const result = await plan.apply({ read: true, personal: true });
+  assert.equal(result.reload, true);
+  assert.equal(result.warning, false);
+  assert.equal(plugin.feed.readsMac, true);
+  assert.equal(plugin.profile.personal, false);
+  assert.equal(plugin.devices.enabled, false);
+  assert.equal(app.loadLocalStorage(SETUP_KEY), "resume");
+  const restarted = setupDevice(mac, app);
+  assert.equal(restarted.setupInvite(restarted.plugin, true), "resume");
+  assert.equal(restarted.plugin.profile.personal, true);
+  assert.equal(restarted.plugin.feed.publishing, false);
+  assert.equal(files.size, 0);
+  const published = await restarted.plan.apply({ publish: true });
+  assert.equal(published.warning, false);
+  const snapshot = files.get("00-System/DealHub/calendar.json");
+  assert.match(snapshot, /投前讨论/);
+  assert.doesNotMatch(snapshot, /private description|private errand|private room/);
+  assert.equal((await restarted.plan.apply({ publish: true })).warning, true);
+  assert.equal(files.get("00-System/DealHub/calendar.json"), snapshot);
+});
+
+test("new private Mac can explicitly choose connection, local read and publication together; no permission is inferred", async () => {
+  const { app, plugin, plan } = setupDevice(mac);
+  const writes = [];
+  app.vault.adapter = { exists: async () => true, write: async (path, data) => writes.push({ path, data }) };
+  assert.equal((await plan.apply({ personal: true, publish: true })).warning, true);
+  assert.equal((await plan.apply({ read: true, publish: true })).warning, true);
+  assert.equal(plugin.feed.readsMac, false);
+  assert.equal(setupDevice(mac, app).plugin.profile.personal, false);
+  const result = await plan.apply({ personal: true, read: true, publish: true });
+  assert.equal(result.warning, false);
+  assert.equal(result.reload, true);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].path, "00-System/DealHub/calendar.json");
+  assert.match(writes[0].data, /投前讨论/);
+  assert.doesNotMatch(writes[0].data, /private description|private room|private errand/);
+  assert.equal(setupDevice(mac, app).plugin.feed.publishing, true);
+  assert.equal((await plan.apply({ personal: true, read: true, publish: true })).warning, true);
+  assert.equal(writes.length, 1);
+  for (const reason of ["identity", "denied", "replicas"]) {
+    const t = setupDevice(mac);
+    t.app.vault.adapter = app.vault.adapter;
+    const store = t.app.saveLocalStorage;
+    if (reason === "identity") t.app.saveLocalStorage = (key, value) => {
+      if (!key.endsWith(":private-vault")) store(key, value);
+    };
+    if (reason === "denied") t.plugin.refreshCalendar = async () => { t.plugin.calendarData = { ...workFeed(Date.now()), error: "denied" }; };
+    if (reason === "replicas") t.plugin.refreshCalendar = async () => {
+      t.plugin.calendarData = workFeed(Date.now());
+      store("cdh-deal-hub:replicas-v1", { channel: "existing" });
+    };
+    assert.equal((await t.plan.apply({ read: true, personal: true, publish: true })).warning, true);
+    assert.equal(setupDevice(mac, t.app).plugin.feed.publishing, false);
+    assert.equal(writes.length, 1);
+  }
+});
+
+test("Mac refusal is not success: keep the chosen identity and read consent, never grant publication on failed refresh", async () => {
+  const { plugin, app, plan } = setupDevice(mac);
+  const refuse = async function () { this.calendarData = { events: [], fetchedAt: Date.now(), error: "denied" }; };
+  plugin.refreshCalendar = refuse;
+  const result = await plan.apply({ personal: true, read: true });
+  assert.equal(result.reload, true);
+  assert.equal(result.warning, true);
+  assert.match(result.message, /已保存本机读取授权.*未能读取/);
+  assert.equal(plugin.feed.readsMac, true);
+  const retry = setupDevice(mac, app);
+  retry.plugin.refreshCalendar = refuse;
+  assert.match((await retry.plan.apply({ publish: true })).message, /未开启日程发布/);
+  assert.equal(setupDevice(mac, app).plugin.feed.publishing, false);
+});
+
+test("publication requires a fresh source, survives failed writes truthfully and does not hide a failed local save", async () => {
+  const { app, VaultProfile } = setupDevice(mac);
+  new VaultProfile(app).authorizePrivate();
+  const first = setupDevice(mac, app);
+  assert.equal((await first.plan.apply({ publish: true })).warning, true);
+  assert.equal(first.plugin.feed.readsMac, false);
+  app.vault.adapter = { exists: async () => true, write: async () => { throw new Error("private path"); } };
+  const failed = await first.plan.apply({ read: true, publish: true });
+  assert.equal(failed.warning, true);
+  assert.match(failed.message, /已允许发布.*未写入/);
+  assert.doesNotMatch(failed.message, /private path/);
+  assert.equal(setupDevice(mac, app).plugin.feed.publishing, true);
+  const denied = setupDevice(mac);
+  denied.app.saveLocalStorage = () => {};
+  const unavailable = await denied.plan.apply({ read: true, personal: true });
+  assert.equal(unavailable.warning, true);
+  assert.equal(unavailable.reload, false);
+  assert.equal(denied.plugin.feed.readsMac, false);
+  assert.equal(setupDevice(mac, denied.app).plugin.profile.personal, false);
+});
+
+test("a team marker arriving while preparing a personal calendar directory prevents a plaintext write", async () => {
+  const { app, VaultProfile } = setupDevice(mac);
+  new VaultProfile(app).authorizePrivate();
+  const { plan } = setupDevice(mac, app);
+  const files = new Map();
+  app.vault.adapter = {
+    exists: async path => {
+      if (path === "00-System/DealHub") app.vault.getRoot().children.push(new Folder("06-团队工作首页"));
+      return true;
+    },
+    write: async (path, data) => files.set(path, data),
+  };
+  const first = plan.apply({ read: true, publish: true });
+  assert.equal((await plan.apply({ read: true, publish: true })).warning, true);
+  assert.equal((await first).warning, true);
+  assert.equal(files.size, 0);
+  assert.equal(setupDevice(mac, app).plugin.feed.personal, false);
+});
+
+test("a changed vault, closed sheet or intervening consent change blocks further grants during a calendar refresh", async () => {
+  for (const reason of ["closed", "changed", "revoked", "superseded"]) {
+    const { app, plugin, SetupPlan } = setupDevice(mac);
+    let active = true;
+    const plan = new SetupPlan(plugin, () => active);
+    plugin.refreshCalendar = async () => {
+      if (reason === "closed") active = false;
+      if (reason === "changed") app.vault.getRoot().children.push(new Folder("06-团队工作首页"));
+      if (reason === "revoked") await setupDevice(mac, app).plugin.feed.setLocalSource(false, plugin.calendarData);
+      if (reason === "superseded") plugin.feed = setupDevice(mac, app).plugin.feed;
+      plugin.calendarData = workFeed(Date.now());
+    };
+    assert.equal((await plan.apply({ read: true, personal: true })).warning, true);
+    assert.equal(app.loadLocalStorage("cdh-deal-hub:private-vault"), null);
+    assert.equal(setupDevice(mac, app).plugin.feed.publishing, false);
+  }
+  const { app, plan } = setupDevice(mac);
+  app.vault.getRoot().children.push(new Folder("06-团队工作首页"));
+  assert.equal((await plan.apply({ personal: true, read: true })).warning, true);
+  assert.equal(app.loadLocalStorage("cdh-deal-hub:calendar-permissions"), null);
+});
+
+test("Windows and iPad cannot grant Mac access; a team identity requires a live explicit selection and fresh bind", async () => {
+  for (const platform of [win, ios, { ...ios, isTablet: true }]) {
+    const disk = new Map();
+    const { app, sync, data } = pairedVault(platform, disk, false);
+    const { plan, plugin } = setupDevice(platform, app);
+    assert.equal(plan.confirmed, false);
+    assert.equal((await plan.apply({ read: true, owner: "A" })).warning, true);
+    assert.equal((await plan.apply({ personal: true })).warning, true);
+    assert.equal((await plan.apply({ owner: "missing" })).warning, true);
+    assert.equal(app.loadLocalStorage("cdh-deal-hub:my-folder"), null);
+    await assert.rejects(sync.pair(data), /确认自己的成员目录/);
+    assert.equal((await plan.apply({ owner: "A" })).reload, true);
+    assert.equal(plugin.profile.preferredOwner, "");
+    assert.equal(plugin.feed.channel.supported, false);
+    const resumed = setupDevice(platform, app);
+    assert.equal(resumed.plugin.profile.ownerRoot, "10-A");
+    assert.equal(resumed.plugin.feed.channel.supported, true);
+    assert.equal(resumed.plugin.feed.available, false);
+    assert.equal(resumed.plugin.devices.enabled, false);
+    assert.equal(disk.size, 0);
+  }
+  const old = setupDevice(win, vault("Shared", ["10-A", "20-B", "30-C"]));
+  old.app.vault.getRoot().children[0] = new Folder("40-A");
+  assert.equal((await old.plan.apply({ owner: "A" })).warning, true);
+  assert.equal(old.app.loadLocalStorage("cdh-deal-hub:my-folder"), null);
+});
+
+test("a stage device cannot silently create a replacement key, widen scope, or commit an in-flight pairing after ownership changes", async () => {
+  const files = new Map();
+  const a = pairedVault(mac, files), b = pairedVault(ios, files);
+  await a.sync.pair(a.data);
+  const before = a.sync.code;
+  await assert.rejects(a.open().pair(a.data), /已有配对记录/);
+  const current = setupDevice(mac, a.app);
+  await current.plugin.devices.load(a.data);
+  for (const choice of [{ owner: "A" }, { personal: true }, { read: true, publish: true }]) {
+    assert.equal((await new current.SetupPlan(current.plugin, () => true).apply(choice)).warning, true);
+  }
+  assert.equal(current.plugin.devices.stageOnly, true);
+  assert.equal(a.sync.code, before);
+  const read = b.app.vault.adapter.read;
+  b.app.vault.adapter.read = async path => {
+    b.app.saveLocalStorage("cdh-deal-hub:my-folder", "A");
+    return read(path);
+  };
+  await assert.rejects(b.sync.pair(b.data, before), /成员目录/);
+  assert.equal(b.sync.enabled, false);
+  assert.equal(b.sync.code, "");
+  assert.equal(files.size, 1);
+});
 
 test("an unconfirmed folder, missing consent or a board code cannot authorize the calendar", async () => {
   const disk = new Map(), at = Date.now();

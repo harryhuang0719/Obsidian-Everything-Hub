@@ -3435,6 +3435,68 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
 .cdh-minutes-preview:not([hidden]) { flex: 1 1 100%; width: 100%; overflow: auto; max-height: 20dvh; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cdh-note-meeting-options:not([hidden]) { align-items: flex-start; flex-direction: column; }
 .cdh-note-meeting-options .cdh-note-check { font-size: 13px; margin: 0; }
+/* Quick setup lives in the native modal; the invitation scrolls away with the board. */
+.cdh-setup-invite {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px;
+  padding: 7px 12px; border-radius: var(--r-card); background: var(--cdh-tint);
+  color: var(--cdh-ink-2); font-size: 13px;
+}
+.cdh-setup-invite > span { flex: 1 0 min(100%, 17em); }
+.cdh-body[data-tab="today"] > .cdh-setup-invite { margin-bottom: 10px; }
+.cdh-setup-sheet .cdh-setup {
+  display: flex; flex-direction: column; gap: 9px; min-height: 0;
+  overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
+  line-height: 1.55; font-size: 14px; padding: 3px;
+}
+.cdh-setup > * { flex-shrink: 0; }
+.cdh-setup-intro, .cdh-setup-folder, .cdh-setup-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+}
+.cdh-setup-intro > div { flex: 1; min-width: 0; }
+.cdh-setup strong { color: var(--cdh-ink-1); font-weight: 620; }
+.cdh-setup-intro strong { display: block; font-size: 17px; }
+.cdh-setup-icon { display: flex; color: var(--cdh-accent); }
+.cdh-setup-icon svg { width: 25px; height: 25px; }
+.cdh-setup-intro div span, .cdh-setup-choice span span {
+  display: block; font-size: 13px; color: var(--cdh-ink-2);
+}
+.cdh-setup-state { font-size: 13px; color: var(--cdh-accent); }
+.cdh-setup-result { color: var(--cdh-green); font-weight: 550; }
+.cdh-setup-result.is-warning { color: var(--cdh-warn); }
+.cdh-setup-folder, .cdh-setup-choice { border-top: 1px solid var(--cdh-hairline); padding-top: 11px; }
+.cdh-setup-folder { justify-content: space-between; }
+.cdh-setup-choice { display: flex; align-items: flex-start; gap: 11px; cursor: pointer; }
+.cdh-setup-choice:has(:disabled) { cursor: default; }
+.cdh-setup-choice:has(:disabled) strong { color: var(--cdh-ink-3); }
+.cdh-setup-choice:has(:checked) strong { color: var(--cdh-accent); }
+.cdh-setup-choice input[type="checkbox"] {
+  flex: none; margin: 2px 0 0; width: 18px; height: 18px; accent-color: var(--cdh-accent);
+  --checkbox-color: var(--cdh-accent); --checkbox-color-hover: var(--cdh-accent); --checkbox-marker-color: var(--cdh-card-bg);
+}
+.cdh-setup-actions:empty { display: none; }
+.cdh-setup-footer { padding-block: 12px 2px; border-top: 1px solid var(--cdh-hairline); align-items: center; }
+.cdh-setup-hint { order: -1; margin-inline-end: auto; font-size: 13px; color: var(--cdh-ink-3); }
+.is-mobile .cdh-setup-hint { flex-basis: 100%; }
+.cdh-setup .cdh-setup-footer button { font-size: 14px; min-height: 38px; }
+.cdh-setup:not([aria-busy]) button:disabled { cursor: not-allowed; }
+.cdh-setup[aria-busy] { opacity: .78; }
+.cdh-stage-pairing { overflow-wrap: anywhere; }
+.cdh-stage-pairing input { min-width: 0; }
+.is-mobile .cdh-setup :is(.cdh-setup-footer,.cdh-setup-actions) button,
+.is-mobile .cdh-hub-container .cdh-setup-invite button { min-height: 44px; font-size: 14px; }
+.is-mobile .cdh-setup select.cdh-select { min-height: 44px; font-size: 16px; }
+.is-mobile .cdh-setup :is(.cdh-access-note,.cdh-setup-choice span span,.cdh-setup-state) { font-size: 14px; }
+.is-mobile .cdh-setup-choice { min-height: 44px; }
+.is-mobile .cdh-setup-footer button { flex: 1 1 auto; }
+.is-mobile .cdh-setup-sheet .cdh-setup { padding: 3px 16px max(15px, var(--safe-area-inset-bottom, 0px)); }
+.is-mobile .cdh-setup .cdh-setup-folder select { max-width: 100%; min-width: 0; }
+.is-mobile .cdh-setup .cdh-setup-actions { gap: 6px; }
+.is-mobile .cdh-setup .cdh-setup-actions button { flex: 1; }
+.is-mobile .cdh-edit-dialog.is-typing .cdh-stage-pairing > :not(.cdh-pair-entry) { display: none; }
+.is-mobile .cdh-edit-dialog.cdh-tight-edit .cdh-stage-pairing .cdh-pair-entry { padding-inline-end: 50px; }
+@container hub (max-width: 520px) {
+  .cdh-setup-invite > span { flex-basis: 100%; }
+}
 .cdh-calendar-access { line-height: 1.5; overflow-wrap: anywhere; }
 .cdh-access-sheet .cdh-calendar-access { display: flex; flex-direction: column; align-items: stretch; gap: 9px; min-height: 0; }
 .cdh-access-note, .cdh-calendar-receipts { color: var(--cdh-ink-2); font-size: 13px; line-height: 1.55; }

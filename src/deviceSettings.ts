@@ -14,6 +14,10 @@ function describe(plugin: CdhDealHubPlugin, conflict: Conflict, value: Conflict[
   return value === true ? "置顶" : String(value);
 }
 
+export const devicePlatform = Platform.isIosApp ? Platform.isTablet ? "iPadOS" : "iOS" :
+  Platform.isAndroidApp ? "Android" : mobile ? "移动端" : Platform.isWin ? "Windows" :
+  macCalendar ? "macOS" : Platform.isLinux ? "Linux" : "桌面端";
+
 export class DevicePanel extends Modal {
   private cleanup?: () => void;
   constructor(private plugin: CdhDealHubPlugin) { super(plugin.app); }
@@ -23,12 +27,9 @@ export class DevicePanel extends Modal {
     const { engine, manifest } = this.plugin;
     const el = this.contentEl;
     el.addClass("cdh-device-panel");
-    const platform = Platform.isIosApp ? Platform.isTablet ? "iPadOS" : "iOS" :
-      Platform.isAndroidApp ? "Android" : mobile ? "移动端" : Platform.isWin ? "Windows" :
-      macCalendar ? "macOS" : Platform.isLinux ? "Linux" : "桌面端";
     const info = el.createDiv({ cls: "cdh-device-summary" });
     const vault = info.createEl("strong");
-    info.createSpan({ text: `本机 ${platform} · v${manifest.version}` });
+    info.createSpan({ text: `本机 ${devicePlatform} · v${manifest.version}` });
     const state = info.createDiv({ cls: "cdh-device-state", attr: { role: "status" } });
     const checked = info.createDiv();
     const calendar = info.createDiv();
@@ -86,7 +87,7 @@ export class DevicePanel extends Modal {
       updateSummary();
       updateIndex();
       settings.empty();
-      deviceSettings(this.plugin, settings, render);
+      deviceSettings(this.plugin, settings, render, () => this.close());
     };
     const refresh = () => {
       if (settings.querySelector("input:focus,select:focus,.cdh-pair-code:not(:placeholder-shown),.cdh-paste:disabled,input[readonly]")) {
@@ -124,17 +125,28 @@ export class DevicePanel extends Modal {
   }
 }
 
-export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerender: () => void): void {
-  const sync = plugin.devices;
+async function runSetting(rerender: () => void, work: () => Promise<void>, button?: HTMLButtonElement) {
+  if (button) button.disabled = true;
+  try { await work(); rerender(); }
+  catch (error) {
+    new Notice(error instanceof Error ? error.message : "未能更新同步设置，请重试。");
+    if (button) button.disabled = false;
+  }
+}
 
-  const run = async (work: () => Promise<void>, button?: HTMLButtonElement) => {
-    if (button) button.disabled = true;
-    try { await work(); rerender(); }
-    catch (error) {
-      new Notice(error instanceof Error ? error.message : "未能更新同步设置，请重试。");
-      if (button) button.disabled = false;
-    }
-  };
+export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerender: () => void, leavePanel?: () => void): void {
+  const sync = plugin.devices;
+  const run = runSetting.bind(null, rerender);
+  new Setting(el).setName("快速设置与权限")
+    .setDesc("本机可直接使用。按需连接自己的设备或查看工作日程。")
+    .addButton(button => button.setButtonText("快速设置与权限").onClick(() => {
+      leavePanel?.();
+      plugin.openQuickSetup(leavePanel ? undefined : () => { if (el.isConnected) rerender(); });
+    }));
+  if (!plugin.profile.matchesSetup()) {
+    el.createEl("p", { text: "库或成员目录已变更。请保存草稿，关闭再开启 CDH Deal Hub。" });
+    return;
+  }
   plugin.mobileHome?.settings(el);
   el.createEl("h3", { text: "跨设备" });
   new Setting(el).setName("日程来源与配对")
@@ -149,12 +161,15 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
         plugin.engine.trigger("calendar-updated", true);
       })));
   }
-  if (sync.team && plugin.profile.folders.size && !sync.enabled) {
+  if (sync.team && plugin.profile.folders.size && !sync.enabled && !plugin.feed.channel.enabled) {
     new Setting(el).setName("我的成员目录").setDesc("两台设备需选择同一目录。改动后请重载插件。")
       .addDropdown(d => {
+        d.addOption("", "请选择自己的目录");
         for (const [member, root] of plugin.profile.folders) d.addOption(member, root);
-        d.setValue(plugin.profile.owner).onChange(member => {
-          plugin.profile.selectOwner(member);
+        d.setValue(plugin.profile.folders.has(plugin.profile.preferredOwner) ? plugin.profile.preferredOwner : "").onChange(member => {
+          if (!member) return;
+          try { plugin.profile.selectOwner(member); }
+          catch { new Notice("未保存目录，请检查当前库及本机存储。"); rerender(); return; }
           new Notice("已保存本机目录。请关闭再开启插件后再配对。");
           el.empty();
           el.createEl("p", { text: "请重新加载工作台插件以应用成员目录。" });
@@ -168,7 +183,8 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       let armed = false;
       b.setButtonText("连接个人库").onClick(() => {
         if (!armed) { armed = true; b.setButtonText("确认仅本人使用"); return; }
-        plugin.profile.authorizePrivate();
+        try { plugin.profile.authorizePrivate(); }
+        catch { new Notice("未能确认个人库，请检查库类型及本机存储。"); rerender(); return; }
         b.setButtonText("请重新加载插件").setDisabled(true);
         new Notice("已授权当前个人库。请关闭再开启插件以连接。");
       });
@@ -212,6 +228,29 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       }
     }
   }
+  if (sync.team) boardPairing(plugin, el, rerender);
+  if (sync.personal && plugin.feed.readsMac) {
+    new Setting(el).setName("在个人库发布工作日程")
+      .setDesc("供 Windows、手机和 iPad 查看近 7 天与未来 14 天的工作会议。只含标题、时间、项目标识和受信任的入会链接，不含备注、地点或参会人列表。关闭会清空快照。")
+      .addToggle(t => t.setValue(plugin.feed.publishing).onChange(async value => {
+        try {
+          await plugin.feed.setPublished(value, plugin.calendarData);
+          if (value && plugin.calendarData.error) await plugin.refreshCalendar(true);
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : "未能更新日程快照。");
+          rerender();
+        }
+      }));
+  }
+}
+
+function boardPairing(plugin: CdhDealHubPlugin, el: HTMLElement, rerender: () => void, stagesOnly = false): void {
+  const sync = plugin.devices;
+  const run = runSetting.bind(null, rerender);
+  if (!sync.enabled && plugin.profile.owner !== plugin.profile.preferredOwner) {
+    el.createEl("p", { text: "请先在「快速设置与权限」确认自己的成员目录，再配对设备。" });
+    return;
+  }
   if (sync.team && !sync.canPair) {
     new Setting(el).setName("设备配对不可用").setDesc(plugin.profile.teamDir ? "请升级至 Obsidian 1.11.4 或以上，并使用支持 Web Crypto 的设备。记录仅保存在本机。" : "等待成员目录下载，再重新加载插件。记录仅保存在本机。");
   } else if (sync.team && !sync.paired) {
@@ -219,10 +258,12 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       .setDesc(`配对后，团队能看到 ${sync.dir} 下的加密文件名。个人日历不同步。请私下传递配对码，不要写入库中。`);
     if (!mobile && !sync.enabled) {
       setup.addButton(b => b.setButtonText("仅配对看板阶段").onClick(() => run(() => plugin.pairDevice(), b.buttonEl)));
-      const more = el.createEl("details");
-      more.createEl("summary", { text: "其他同步范围" });
-      new Setting(more).setName("完整记录").setDesc("包括看板阶段、行动、备忘和置顶。只在确实需要这些内容时选用。")
-        .addButton(b => b.setButtonText("创建完整配对码").onClick(() => run(() => plugin.pairDevice(undefined, "all"), b.buttonEl)));
+      if (!stagesOnly) {
+        const more = el.createEl("details");
+        more.createEl("summary", { text: "其他同步范围" });
+        new Setting(more).setName("完整记录").setDesc("包括看板阶段、行动、备忘和置顶。只在确实需要这些内容时选用。")
+          .addButton(b => b.setButtonText("创建完整配对码").onClick(() => run(() => plugin.pairDevice(undefined, "all"), b.buttonEl)));
+      }
     }
     let code: HTMLInputElement;
     let confirmAll = false;
@@ -259,6 +300,10 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
         if (!value) return;
         if (mobile) code.blur();
         const all = value.startsWith("hub1.");
+        if (stagesOnly && !value.startsWith("board1.")) {
+          new Notice("这里只接受阶段配对码。请从已配对的电脑复制原阶段码。");
+          return;
+        }
         if (all && !confirmAll) {
           confirmAll = true;
           b.setButtonText("确认同步完整记录");
@@ -290,17 +335,38 @@ export function deviceSettings(plugin: CdhDealHubPlugin, el: HTMLElement, rerend
       }
     }));
   }
-  if (sync.personal && plugin.feed.readsMac) {
-    new Setting(el).setName("在个人库发布工作日程")
-      .setDesc("供 Windows、手机和 iPad 查看近 7 天与未来 14 天的工作会议。只含标题、时间、项目标识和受信任的入会链接，不含备注、地点或参会人列表。关闭会清空快照。")
-      .addToggle(t => t.setValue(plugin.feed.publishing).onChange(async value => {
-        try {
-          await plugin.feed.setPublished(value, plugin.calendarData);
-          if (value && plugin.calendarData.error) await plugin.refreshCalendar(true);
-        } catch (error) {
-          new Notice(error instanceof Error ? error.message : "未能更新日程快照。");
-          rerender();
-        }
-      }));
+}
+
+export class StagePairing extends Modal {
+  private closed = false;
+  private stopEditing?: () => void;
+  constructor(private plugin: CdhDealHubPlugin, private done: () => void) { super(plugin.app); }
+
+  onOpen(): void {
+    this.setTitle("阶段配对");
+    this.contentEl.addClass("cdh-device-panel", "cdh-stage-pairing");
+    this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
+    const render = () => {
+      const { contentEl: el, plugin } = this;
+      if (this.closed) return;
+      el.empty();
+      const { devices, profile } = plugin;
+      if (!profile.matchesSetup() || !profile.team || profile.owner !== profile.preferredOwner || (devices.enabled && !devices.stageOnly)) {
+        el.createEl("p", { text: "当前配对或目录已变化。请关闭后重新检查。" });
+      } else {
+        el.createEl("p", { text: devices.boardStatus || "仅限自己的设备。只同步看板阶段和回执，不含行动、备忘、置顶或日程。已有配对请使用原码。" });
+        boardPairing(plugin, el, render, true);
+      }
+      el.createEl("button", { text: "完成" }).addEventListener("click", () => this.close());
+    };
+    render();
+  }
+
+  onClose(): void {
+    this.closed = true;
+    this.stopEditing?.();
+    this.contentEl.querySelectorAll("input").forEach(field => { field.value = ""; });
+    this.contentEl.empty();
+    this.done();
   }
 }

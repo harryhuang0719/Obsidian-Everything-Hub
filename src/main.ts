@@ -5,6 +5,8 @@ import { CalendarFeed } from "./calendarFeed";
 import { DeviceSync, sharedFields } from "./deviceSync";
 import type { SyncScope } from "./deviceSync";
 import { DevicePanel, deviceSettings } from "./deviceSettings";
+import { QuickSetup } from "./QuickSetup";
+import { SETUP_KEY, setupInvite, type SetupInvite } from "./setup";
 import { CalendarAccess } from "./calendarAccess";
 import { watchMobileEditing } from "./mobileEditing";
 import { MobileHome } from "./mobileHome";
@@ -79,6 +81,10 @@ export default class CdhDealHubPlugin extends Plugin {
   private calendarRequest = 0;
   private saveQueue: Promise<void> = Promise.resolve();
   private hubStatusLabel?: HTMLElement;
+  private setup?: QuickSetup;
+  private setupReady = false;
+  private requestedSetup?: string;
+  public invitation: SetupInvite = "";
 
   private bindVault(): void {
     this.profile = new VaultProfile(this.app);
@@ -87,7 +93,7 @@ export default class CdhDealHubPlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
-    await this.loadSettings();
+    const hasSettings = await this.loadSettings();
     this.closed = false;
     this.original = sharedFields(this.settings);
     // Restored leaves can open before the vault tree exists. A provisional
@@ -142,7 +148,14 @@ export default class CdhDealHubPlugin extends Plugin {
     // URI Protocol handler: obsidian://cdh-deal-hub  &  obsidian://cdh-deal-hub?action=intake
     this.registerObsidianProtocolHandler("cdh-deal-hub", async (params) => {
       const action = params.action || "hub";
-      if (action === "intake") {
+      if (action === "setup") {
+        // The URI is navigation only. Never bind controls to URL values.
+        if (params.vault !== undefined && params.vault !== this.app.vault.getName()) {
+          new Notice("请在目标库中打开快速设置。");
+          return;
+        }
+        this.openQuickSetup();
+      } else if (action === "intake") {
         this.openIntakeModal({
           company: params.company,
           date: params.date,
@@ -228,6 +241,7 @@ export default class CdhDealHubPlugin extends Plugin {
       callback: () => void this.refreshHub(),
     });
 
+    this.addCommand({ id: "hub-quick-setup", name: "快速设置与权限", icon: "sliders-horizontal", callback: () => this.openQuickSetup() });
     this.addCommand({ id: "hub-device-status", name: "设备与同步", callback: () => this.openDevicePanel() });
     this.addCommand({ id: "hub-calendar-access", name: "日程来源与配对", icon: "calendar-days", callback: () => new CalendarAccess(this).open() });
     this.addSettingTab(new CdhDealHubSettingTab(this.app, this));
@@ -240,6 +254,10 @@ export default class CdhDealHubPlugin extends Plugin {
         await this.devices.load(this.settings);
         if (this.closed) return;
       }
+      this.invitation = setupInvite(this, hasSettings);
+      this.setupReady = true;
+      if (this.requestedSetup === this.profile.name) this.openQuickSetup();
+      this.requestedSetup = undefined;
       this.mobileHome?.start();
       this.updateHubLabel();
       void this.reindexAll();
@@ -403,6 +421,8 @@ export default class CdhDealHubPlugin extends Plugin {
     this.mobileHome?.dispose();
     if (this.flushTimer) window.clearTimeout(this.flushTimer);
     this.closed = true;
+    this.setupReady = false;
+    this.setup?.close();
     this.pendingFiles.clear();
     this.removedPaths.clear();
     this.preview = undefined;
@@ -992,6 +1012,30 @@ export default class CdhDealHubPlugin extends Plugin {
     }));
   }
 
+  public dismissSetup(): void {
+    if (!this.invitation) return;
+    this.invitation = "";
+    this.engine.trigger("setup-dismissed");
+    try { this.app.saveLocalStorage(SETUP_KEY, "done"); }
+    catch { new Notice("本次已收起提示。未能保存到本机，请检查存储空间。"); }
+  }
+
+  public openQuickSetup(returnToSettings?: () => void): void {
+    if (this.closed || this.setup) return;
+    if (!this.setupReady) { this.requestedSetup = this.app.vault.getName(); return; }
+    this.setup = new QuickSetup(this, reload => {
+      this.setup = undefined;
+      if (this.closed) return;
+      if (!reload) this.dismissSetup();
+      else {
+        this.invitation = "";
+        this.engine.trigger("setup-dismissed");
+      }
+      returnToSettings?.();
+    }, !!returnToSettings);
+    this.setup.open();
+  }
+
   public openDevicePanel(): void {
     new DevicePanel(this).open();
   }
@@ -1043,7 +1087,7 @@ export default class CdhDealHubPlugin extends Plugin {
     if (!macCalendar) return "cdh-deal-hub:desktop-settings";
   }
 
-  async loadSettings(): Promise<void> {
+  async loadSettings(): Promise<boolean> {
     const loaded = (this.devicePrefs ? this.app.loadLocalStorage(this.devicePrefs) : await this.loadData()) || {};
     this.settings = {
       ...DEFAULT_SETTINGS,
@@ -1054,6 +1098,7 @@ export default class CdhDealHubPlugin extends Plugin {
       companyMemos: { ...(loaded.companyMemos || {}) },
       followUps: { ...(loaded.followUps || {}) },
     };
+    return Object.keys(loaded).length > 0;
   }
 
   // Remote merges and user writes must observe each other, even when a blur
@@ -1111,8 +1156,10 @@ export default class CdhDealHubPlugin extends Plugin {
 
   pairDevice(code?: string, scope: SyncScope = "stages"): Promise<void> {
     return this.enqueue(async () => {
-      await this.devices.pair(this.settings, code, scope);
+      await this.devices.pair(this.settings, code, scope, () => !this.closed);
+      if (this.closed) return;
       this.engine.trigger("device-updated");
+      this.engine.trigger("device-status");
     });
   }
 

@@ -228,8 +228,15 @@ export class DeviceSync {
 
   /** Creation is explicit. A joining device authenticates a peer before it
    * publishes anything, including its own pre-pairing local edits. */
-  async pair(settings: SharedState, supplied?: string, requested: SyncScope = "stages"): Promise<void> {
-    if (!this.canPair || this.key) throw new Error("此设备不支持新配对或已连接。");
+  async pair(settings: SharedState, supplied?: string, requested: SyncScope = "stages", active = () => true): Promise<void> {
+    const check = () => {
+      if (!active() || !this.canPair || this.key || !this.profile.matchesSetup()) throw new Error("配对状态或成员目录已变化，请重新检查。");
+      if (!this.cache && this.profile.owner !== this.profile.preferredOwner) throw new Error("请先确认自己的成员目录。");
+      if (!this.cache && (this.app.loadLocalStorage(STORE) || (this.code && this.code !== supplied?.trim()))) {
+        throw new Error("本机已有配对记录，请检查原配对码，不要重复创建。");
+      }
+    };
+    check();
     if (this.cache && supplied === undefined) throw new Error("请使用最初的配对码恢复此设备。");
     const code = supplied === undefined ? `${protocol(requested)}.${uniqueId()}.${toBase64(crypto.getRandomValues(new Uint8Array(32)))}` : supplied.trim();
     const { channel, key, scope } = await pairing(code);
@@ -241,6 +248,7 @@ export class DeviceSync {
       if (packets.length < 2) throw new Error("尚未收到桌面端的配对文件。请先完成 Obsidian Sync，再重试。");
       cache = { ...cache, packets };
     }
+    check();
     this.app.secretStorage.setSecret(SECRET, code);
     if (this.code !== code) throw new Error("本机未能保存配对码，请检查设备安全存储。");
     this.install(acknowledge(cache), settings);

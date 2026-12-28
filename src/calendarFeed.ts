@@ -45,6 +45,13 @@ export class CalendarFeed {
     this.localSource = read;
     this.disabled = !publish;
   }
+  get permissionsCurrent(): boolean {
+    const saved = this.app.loadLocalStorage(PERMISSIONS);
+    const read = saved?.vault === this.profile.name && saved.read === true;
+    return this.localSource === read && this.disabled === (!read || saved.publish !== true) &&
+      (this.profile.personal || this.disabled);
+  }
+
   get personal() { return this.profile.current && this.profile.personal; }
   get readsMac() { return macCalendar && this.localSource && this.profile.current; }
   get available() { return this.readsMac || (!macCalendar && (this.personal || this.channel.receiving)); }
@@ -108,6 +115,11 @@ export class CalendarFeed {
       if (!explicit && payload === this.lastPayload && data.fetchedAt - this.lastPublished < 240_000) return;
       const fs = this.app.vault.adapter;
       await ensureSyncDir(fs, PERSONAL_DIR);
+      // A permissions change or a newly arrived team marker while waiting for
+      // storage must not turn an earlier personal preview into a shared file.
+      if (raw !== PAUSED && (!this.publishing || !this.permissionsCurrent || !this.profile.matchesSetup())) {
+        throw new Error("日程发布权限已变化。");
+      }
       await fs.write(FILE, raw);
       this.lastPublished = data.fetchedAt;
       this.lastPayload = payload;

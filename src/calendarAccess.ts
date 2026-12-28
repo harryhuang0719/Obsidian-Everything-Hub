@@ -21,7 +21,7 @@ export class CalendarAccess extends Modal {
   private stopEditing?: () => void;
   private busy = false;
   private closed = false;
-  constructor(private plugin: CdhDealHubPlugin) { super(plugin.app); }
+  constructor(private plugin: CdhDealHubPlugin, private done?: () => void) { super(plugin.app); }
 
   onOpen(): void {
     this.modalEl.addClass("cdh-note-sheet", "cdh-access-sheet");
@@ -36,6 +36,7 @@ export class CalendarAccess extends Modal {
     this.stopEditing?.();
     this.contentEl.querySelectorAll("input").forEach(input => { input.value = ""; });
     this.contentEl.empty();
+    this.done?.();
   }
 
   private render(): void {
@@ -53,7 +54,7 @@ export class CalendarAccess extends Modal {
       root.setAttribute("aria-busy", "true");
       let message = "";
       try {
-        if (plugin.feed !== feed || !profile.current) throw new Error("库已变化，请重新加载工作台。");
+        if (plugin.feed !== feed || !profile.matchesSetup() || !feed.permissionsCurrent) throw new Error("库或权限已变化，请重新加载工作台。");
         await work();
       } catch (e) { message = e instanceof Error ? e.message : "操作未完成，请检查本机存储和同步后重试。"; }
       finally {
@@ -120,6 +121,7 @@ export class CalendarAccess extends Modal {
           note("配对码可读取日程与入会信息。仅复制到自己的设备，不要发给他人。停止共享后原码作废，已保存的纪要和行动不会删除。");
           action("开启私人日程共享", async () => {
             await refresh();
+            if (this.closed || plugin.feed !== feed || !feed.permissionsCurrent) throw new Error("日历授权已变化，请重新检查。");
             await feed.enableChannel(plugin.calendarData);
           }, "cdh-btn-primary cdh-send-calendar", "确认仅向我的设备发布");
         }

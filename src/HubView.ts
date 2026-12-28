@@ -441,6 +441,7 @@ export class DealHubView extends ItemView {
     this.registerEvent(this.engine.on("recents-updated", () => {
       if (!this.desk && (!mobile || this.app.workspace.activeLeaf === this.leaf)) this.refreshRecents();
     }));
+    this.registerEvent(this.engine.on("setup-dismissed", () => this.bodyEl.querySelector(".cdh-setup-invite")?.remove()));
     this.registerEvent(this.engine.on("calendar-clock", () => this.refreshClock()));
     this.registerEvent(this.engine.on("calendar-status", () => this.refreshClock()));
     this.registerEvent(this.engine.on("day-changed", () => {
@@ -1357,6 +1358,15 @@ export class DealHubView extends ItemView {
     if (!sameTab || this.activeTab !== "archive") this.bodyEl.empty();
     this.searchInputEl = null;
 
+    if (this.plugin.invitation && (this.activeTab === "today" || this.activeTab === "board")) {
+      const resume = this.plugin.invitation === "resume";
+      const invite = this.bodyEl.createDiv({ cls: "cdh-setup-invite" });
+      invite.createSpan({ text: resume ? "身份已保存。按需继续配置同步和日程。" : "工作台已就绪。跨设备和日程可按需开启。" });
+      invite.createEl("button", { cls: "cdh-cc-btn is-primary", text: resume ? "继续设置" : "快速设置与权限", attr: { "aria-haspopup": "dialog" } })
+        .addEventListener("click", () => this.plugin.openQuickSetup());
+      invite.createEl("button", { cls: "cdh-link-btn", text: resume ? "完成" : "先用本机" })
+        .addEventListener("click", () => this.plugin.dismissSetup());
+    }
     if (!this.engine.isMetadataReady && this.activeTab !== "search" && this.activeTab !== "archive") {
       if (this.activeTab === "today") this.renderBoardCalendarStrip();
       this.bodyEl.createDiv({ cls: "cdh-day-clear", text: "正在整理项目和笔记…", attr: { role: "status" } });

@@ -220,7 +220,7 @@ export async function fetchMacCalendarEvents(
   });
   if (stdout === undefined) return {
     events: [], fetchedAt: Date.now(),
-    error: "未能读取 Mac 日历。如权限受限，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Obsidian。",
+    error: "未能读取 Mac 日历。请检查本机日历及「系统设置 → 隐私与安全性」后重试。不授予额外系统权限也可继续使用工作台。",
   };
 
   let rows: RawSqlRow[];

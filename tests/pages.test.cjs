@@ -1,0 +1,249 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { desk, task, dayFrom } = require("./desk.cjs");
+const { settle, wait } = require("./plugin.cjs");
+const { text, button } = require("./dom.cjs");
+
+const DAY = 86400_000;
+
+/** Panes the way the host keeps them: a split is new, empty and in front, a pane at work does not hear a second call, a link to another pane is
+ * a field of the pane and not part of its state, and a file without a view of its own opens in another app. A split opens in the window where
+ * the reader was last. A hub in a sidebar does not count for that, and has the main window as its own. */
+const inWindow = name => ({ getContainer: () => name });
+function panes(w) {
+  const beside = { name: "tabs beside the hub" }, open = [];
+  Object.assign(w.view.leaf, { parent: { name: "tabs of the hub" }, getRoot: () => "sidebar", ...inWindow("main") });
+  w.slow = 5;
+  w.last = inWindow("main");
+  w.app.workspace.getMostRecentLeaf = () => w.last;
+  w.app.workspace.getLeaf = kind => {
+    const leaf = w.last = { app: w.app, kind, parent: beside, view: {}, pinned: false, group: null, state: { type: "empty" }, getRoot: () => "root", ...inWindow(w.last.getContainer()),
+      getViewState: () => ({ ...leaf.state, ...(leaf.pinned && { pinned: true }) }),
+      async openFile(file, options) {
+        if (leaf.working) return;
+        leaf.working = true;
+        await wait(w.slow);
+        leaf.working = false;
+        leaf.options = options;
+        if (file.extension === "docx") return;
+        leaf.view = { file };
+        leaf.state = { type: file.extension === "md" ? "markdown" : file.extension };
+      },
+      detach() { open.splice(open.indexOf(leaf), 1); leaf.parent = null; leaf.view = {}; } };
+    open.push(leaf);
+    return leaf;
+  };
+  return open;
+}
+
+async function archive(t, names) {
+  const w = await desk(t, { ui: true, notes: Object.fromEntries(names.map(name => [`1. Inbox/${name}`, {}])) });
+  const root = await w.open("archive"), open = panes(w);
+  const row = name => [...root.querySelectorAll(".cdh-archive-left .cdh-fr-info")].find(el => text(el).includes(name));
+  const click = async (name, options = {}) => { row(name).dispatchEvent(new w.screen.window.MouseEvent("click", { bubbles: true, ...options })); await wait(20); };
+  return { w, open, click, shown: () => open.map(leaf => leaf.view.file?.name) };
+}
+
+test("notes open one after the other in the pane that the hub opened", async t => {
+  const { open, click, shown } = await archive(t, ["a.md", "b.md", "c.md"]);
+  await click("a.md");
+  await click("b.md");
+  assert.deepEqual(shown(), ["b.md"]);
+  assert.equal(open[0].kind, "split");
+  assert.equal(open[0].options.active, true, "it comes to the front like a new one");
+  await click("c.md", { metaKey: true });
+  assert.deepEqual(shown(), ["b.md", "c.md"]);
+  assert.equal(open[1].kind, "tab");
+  assert.equal(open[1].options, undefined, "whether a new tab comes to the front is a setting of the host");
+  await click("a.md");
+  assert.deepEqual(shown(), ["a.md", "c.md"], "a tab that was asked for stays");
+});
+
+test("a pane that the reader has taken over is left alone", async t => {
+  const taken = {
+    "pinned": leaf => { leaf.pinned = true; },
+    "linked to another": leaf => { leaf.group = "g1"; },
+    "used for another note": (leaf, w) => { leaf.view = { file: w.files.get("Active Deals/北辰光电/plan.md") }; },
+    "moved to other tabs or another window": leaf => { leaf.parent = { name: "other tabs" }; },
+    "joined by the hub, which a note would now cover": (leaf, w) => { w.view.leaf.parent = leaf.parent; },
+    "left behind when the reader went to another window": (leaf, w) => { w.last = inWindow("second"); },
+    "closed": leaf => leaf.detach(),
+  };
+  for (const [how, take] of Object.entries(taken)) {
+    const { w, open, click } = await archive(t, ["a.md", "b.md"]);
+    await click("a.md");
+    const [first] = open;
+    take(first, w);
+    const kept = first.view.file;
+    await click("b.md");
+    assert.notEqual(open.at(-1), first, how);
+    assert.equal(open.at(-1).view.file.name, "b.md", how);
+    assert.equal(first.view.file, kept, how);
+  }
+});
+
+test("a hub in a sidebar needs one pane only, in another window too", async t => {
+  const { w, click, shown } = await archive(t, ["a.md", "b.md"]);
+  w.last = inWindow("second");
+  await click("a.md");
+  await click("b.md");
+  assert.deepEqual(shown(), ["b.md"]);
+});
+
+test("a note that was renamed in the meantime does not cost the pane", async t => {
+  const { w, click, shown } = await archive(t, ["a.md", "b.md"]);
+  await click("a.md");
+  const file = w.files.get("1. Inbox/a.md");
+  Object.assign(file, { path: "1. Inbox/neu.md", name: "neu.md", basename: "neu" });
+  await click("b.md");
+  assert.deepEqual(shown(), ["b.md"]);
+});
+
+test("a file for another app leaves no empty pane and the hub's pane as it was", async t => {
+  const { click, shown } = await archive(t, ["a.md", "b.md", "合同.docx"]);
+  await click("合同.docx");
+  assert.deepEqual(shown(), []);
+  await click("a.md");
+  await click("合同.docx");
+  await click("b.md");
+  assert.deepEqual(shown(), ["b.md"]);
+});
+
+test("another note clicked while the pane is at work is shown all the same", async t => {
+  const { w, click, shown } = await archive(t, ["a.md", "b.md", "c.md"]);
+  await click("a.md");
+  w.slow = 40;
+  await click("b.md");
+  await click("c.md");
+  await wait(40);
+  assert.deepEqual(shown(), ["b.md", "c.md"]);
+  w.slow = 5;
+  await click("a.md");
+  assert.deepEqual(shown(), ["b.md", "a.md"], "one of them is the hub's pane again");
+});
+
+test("a pane that is ready late does not take the place of a newer one", async t => {
+  const { w, click, shown } = await archive(t, ["a.md", "b.md", "c.md", "合同.docx"]);
+  await click("a.md");
+  w.slow = 60;
+  await click("合同.docx"); // its app opens it, and the pane still shows a.md
+  w.slow = 5;
+  await click("b.md");
+  await wait(40);
+  await click("c.md");
+  assert.deepEqual(shown(), ["a.md", "c.md"]);
+});
+
+test("a double click opens one pane", async t => {
+  const { open, click, shown } = await archive(t, ["a.md"]);
+  await Promise.all([click("a.md", { detail: 1 }), click("a.md", { detail: 2 })]);
+  assert.deepEqual(shown(), ["a.md"]);
+  open[0].detach();
+  await click("a.md");
+  assert.deepEqual(shown(), ["a.md"], "a later click opens it again");
+});
+
+test("a double click opens one pane while another note is still opening", async t => {
+  const { w, click, shown } = await archive(t, ["a.md", "b.md"]);
+  w.slow = 30;
+  await click("a.md");
+  w.slow = 60;
+  await click("b.md"); // a.md is there before the second half comes
+  await click("b.md");
+  await wait(60);
+  assert.deepEqual(shown(), ["a.md", "b.md"]);
+});
+
+/** The day page with many unread notes: the newest first, and those of 北辰光电 merged into its actions. */
+async function feed(t) {
+  const notes = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`Active Deals/青禾/更新-${String(i).padStart(2, "0")}.md`, { fields: { project: "青禾" }, mtime: Date.now() - DAY - i * 1000, unseen: true }]));
+  const w = await desk(t, { ui: true, notes });
+  w.root = await w.open("today");
+  w.feed = () => w.root.querySelector(".cdh-feed-list");
+  w.rows = () => [...w.feed().querySelectorAll(".cdh-update-title")].map(text);
+  w.page = () => w.feed().querySelector(".cdh-page-number")?.value;
+  return w;
+}
+
+test("an update that did not open stays unread, with a double click too", async t => {
+  const w = await feed(t), [first] = w.rows();
+  const press = async () => {
+    const title = w.feed().querySelector(".cdh-update-title");
+    for (const detail of [1, 2]) title.dispatchEvent(new w.screen.window.MouseEvent("click", { bubbles: true, detail }));
+    await wait(20);
+    await settle();
+  };
+  w.app.workspace.getLeaf = () => ({ view: {}, getViewState: () => ({ type: "empty" }), detach() {}, openFile: async () => { await wait(5); throw new Error("not downloaded"); } });
+  await press();
+  assert.equal(w.rows()[0], first);
+  panes(w);
+  await press();
+  assert.notEqual(w.rows()[0], first);
+});
+
+test("the feed stays on its page while updates are read", async t => {
+  const w = await feed(t);
+  button(w.feed(), "下一页").click();
+  assert.equal(w.page(), "2");
+  const [first] = w.rows();
+  button([...w.feed().querySelectorAll(".cdh-update-row")][0], "已读").click();
+  await settle();
+  assert.equal(w.page(), "2");
+  assert.ok(!w.rows().includes(first));
+  button(w.root.querySelector(".cdh-feed-filters"), "已读").click();
+  button(w.root.querySelector(".cdh-feed-filters"), "未读").click();
+  assert.equal(w.page(), "2", "a look at another list does not lose the place");
+  w.view.openCompanyDrawer(w.key("青禾"), "updates");
+  assert.equal(w.root.querySelector(".cdh-drawer .cdh-page-number").value, "1", "the list of a project has a place of its own");
+  w.view.switchTab("agenda");
+  w.view.switchTab("today");
+  assert.equal(w.page(), "1", "a new visit starts at the top");
+});
+
+test("when the last pages of the feed have emptied, what is new is on the page that is left", async t => {
+  const w = await feed(t), rows = () => [...w.feed().querySelectorAll(".cdh-update-row")];
+  button(w.feed(), "下一页").click();
+  button(w.feed(), "下一页").click();
+  assert.equal(w.page(), "3");
+  while (w.page()) { button(rows()[0], "已读").click(); await wait(0); }
+  for (let i = 0; i < 9; i++) w.emit("create", w.put(`Active Deals/青禾/下午-${i}.md`, { fields: { project: "青禾" }, mtime: Date.now() - i * 1000 }));
+  await settle();
+  await settle();
+  assert.equal(w.page(), "1");
+  assert.equal(w.rows()[0], "下午-0");
+});
+
+test("merged updates stay open until the reader folds them, and only where something is merged", async t => {
+  const w = await feed(t), more = () => w.feed().querySelector(".cdh-merged-updates");
+  assert.match(text(more()), /已合并 1 条未读/);
+  more().click();
+  assert.match(text(more()), /收起/);
+  button([...w.feed().querySelectorAll(".cdh-update-row")][0], "已读").click();
+  await settle();
+  assert.match(text(more()), /收起/, "reading one does not fold the rest");
+  w.view.openCompanyDrawer(w.key("北辰光电"), "updates");
+  assert.equal(w.root.querySelector(".cdh-drawer .cdh-merged-updates"), null);
+  more().click();
+  assert.match(text(more()), /已合并 1 条未读/);
+  more().click();
+  while (!w.rows().includes("交流纪要")) button(w.feed(), "下一页").click();
+  button([...w.feed().querySelectorAll(".cdh-update-row")].find(row => /交流纪要/.test(text(row))), "已读").click();
+  await settle();
+  assert.equal(more(), null, "with nothing merged there is nothing to fold");
+});
+
+test("a long list of actions stays on its page, and the day page says how many there are", async t => {
+  const followUps = { 北辰光电: Array.from({ length: 30 }, (_, i) => task(`a${String(i).padStart(2, "0")}`, dayFrom(-3))) };
+  const w = await desk(t, { ui: true, followUps }), root = await w.open("today");
+  const all = root.querySelector('.cdh-day-shortcuts [data-filter="open"]');
+  assert.equal(text(all), "全部行动 30");
+  all.click();
+  const list = () => root.querySelector(".cdh-agenda-results"), page = () => list().querySelector(".cdh-page-number")?.value;
+  button(list(), "下一页").click();
+  assert.equal(page(), "2");
+  const rows = () => [...list().querySelectorAll(".cdh-action-row")], before = text(rows()[0]);
+  rows()[0].querySelector("input,button").click();
+  await settle();
+  assert.equal(page(), "2");
+  assert.notEqual(text(rows()[0]), before);
+});

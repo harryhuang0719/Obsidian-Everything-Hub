@@ -5,7 +5,7 @@ import { mobile, phone } from "./runtime";
 import type { CompanyEntity } from "./types";
 import { openFilePreview, readTextPreview } from "./filePreview";
 import { paintPreview } from "./previewLinks";
-import { projectHeading } from "./ui";
+import { holdsNote, projectHeading } from "./ui";
 import { ActionComposer, selectionButton } from "./FollowUpView";
 
 interface DeskActions {
@@ -72,8 +72,7 @@ export class ProjectDesk {
     const leaf = owned?.leaf.deref();
     if (!owned || !leaf || !this.plugin.app.workspace.getLeavesOfType("markdown").includes(leaf) ||
         this.plugin.engine.getCompanyForFile(owned.path)?.key !== this.key) return;
-    const state = leaf.getViewState();
-    if (!state.pinned && !state.group && state.state?.file === owned.path && leaf.getRoot() === this.hub.getRoot()) return leaf;
+    if (!holdsNote(leaf) && leaf.getViewState().state?.file === owned.path && leaf.getRoot() === this.hub.getRoot()) return leaf;
   }
 
   dispose(): void {

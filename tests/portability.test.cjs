@@ -701,9 +701,12 @@ test("the project workspace reuses only its own unchanged editor and leaves pinn
   await leaves[1].openFile(third);
   await session.open(fourth);
   assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth]);
+  leaves[2].group = "g1"; // linked to another pane, which the host keeps on the leaf
+  await session.open(b);
+  assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth, b]);
   session.dispose();
   await assert.rejects(session.open(a));
-  assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth]);
+  assert.deepEqual(leaves.map(l => l.view.file), [a, third, fourth, b]);
 });
 
 test("same-day newly written project notes outrank earlier undated files without promoting backfilled minutes", () => {

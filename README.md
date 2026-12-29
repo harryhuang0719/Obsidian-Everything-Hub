@@ -10,7 +10,7 @@
 
 Hub 把现有 Markdown 笔记、附件、会议和行动按项目串起来。继续使用 Obsidian 原生编辑器，无需先整理目录，也不需要 AI 账户。下方均为虚构项目的界面演示。
 
-**v3.1.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.1.0) · [English quick start](#english-quick-start)
+**v3.2.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.2.0) · [English quick start](#english-quick-start)
 
 ## 快速安装
 
@@ -100,7 +100,7 @@ suppliers: [远岸材料]
 - **日程**：「一周」看冲突，「时间轴」看当天。点会议打开简报和资料包；会后关联纪要，再安排跟进。空闲时段只预填本库行动，不创建系统日历事件。
 - **检索**：项目、笔记、会议、行动、文件、人物一起搜。点组名展开，常用条件可保存。人物按同名来源展示，不自动认定为同一个人。
 - **空间 / 团队**：个人库可看 Eigen 研究与产品进展；团队库可按成员和项目看动态。显示模式不会改变数据权限。
-- **归档**：收集文字、照片或附件，确认保存才写入收件箱。周报从「今日 → 工作回顾」开始，核对 Markdown 预览后再复制。
+- **归档**：收集文字、照片或附件，确认保存才写入收件箱。电脑上装了 Claudian 或 Codex Panel 时，积压的文件可以合成一份任务一次交给助手，由你核对后发送。[怎么用](docs/USAGE.md#收件箱一次交给助手) 周报从「今日 → 工作回顾」开始，核对 Markdown 预览后再复制。
 - **Mac 可选**：会前 10 分钟和工作日收尾提醒，默认关闭。[开启方法](docs/USAGE.md#mac-提醒)
 
 ### 核对原文，不用把笔记搬进另一套系统

@@ -109,7 +109,7 @@ function page({ width = 1280 } = {}) {
     }
   }
   class Menu { addItem() { return this; } addSeparator() { return this; } showAtPosition() {} showAtMouseEvent() {} }
-  const globals = { window, document, navigator: window.navigator, getComputedStyle: el => window.getComputedStyle(el), requestAnimationFrame: run => setTimeout(run, 0), cancelAnimationFrame: clearTimeout,
+  const globals = { window, document, activeDocument: document, navigator: window.navigator, getComputedStyle: el => window.getComputedStyle(el), requestAnimationFrame: run => setTimeout(run, 0), cancelAnimationFrame: clearTimeout,
     CSS: { escape: text => text }, createDiv: options => create("div", options), createSpan: options => create("span", options),
     createEl: create, createFragment: () => document.createDocumentFragment() };
   for (const name of ["HTMLElement", "HTMLInputElement", "HTMLButtonElement", "HTMLTextAreaElement", "HTMLSelectElement", "Element", "Node", "Event", "MouseEvent",

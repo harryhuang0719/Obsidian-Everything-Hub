@@ -1,8 +1,8 @@
-import { ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { FileView, ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, clearFilters, hasCriteria, quietProjects, followUpDays } from "./board";
 import { IntakeForm } from "./IntakeModal";
 import { FollowUpView } from "./FollowUpView";
-import { clearingCount, collectClearing } from "./clearing";
+import { clearingCount, collectClearing, handOver } from "./clearing";
 import { ActivityFeed } from "./ActivityFeed";
 import { eigenHeadline, eigenUpdates } from "./eigen";
 import { MeetingReviewModal, currentMeeting, owedMeeting, reviewLabel } from "./meetingArchive";
@@ -30,19 +30,18 @@ import type { WorkScene } from "./workScenes";
 import { openActionSource } from "./actionSource";
 import { LaneLayout } from "./laneLayout";
 import { changeSummary, dueLabel, type FollowUp } from "./workflow";
-import { actionable, formatFileSize, localDay, projectHeading, renderBatch } from "./ui";
+import { actionable, formatFileSize, holdsNote, ListPages, localDay, projectHeading, renderBatch } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
 import { CalendarEventItem } from "./calendarService";
 import { macCalendar, mobile, phone, modKey, shortcut } from "./runtime";
 import { safeMeetingUrl } from "./calendarSnapshot";
 import {
-  buildArchivalPrompt,
   buildCompanyBriefPrompt,
   buildMeetingPrepPrompt,
   openClaudianSidebar,
   sendPromptToAssistant,
 } from "./claudianBridge";
-import { VaultIndexEngine } from "./indexEngine";
+import { VaultIndexEngine, type PendingInboxItem } from "./indexEngine";
 import type CdhDealHubPlugin from "./main";
 import type { ActionBatch } from "./main";
 import {
@@ -303,6 +302,9 @@ export class DealHubView extends ItemView {
   private lastSheetTop = 0;
   private positionTimer?: number;
   private tabTops = new Map<TabId, number>();
+  private readonly pages = new ListPages();
+  private pane?: { leaf: WeakRef<WorkspaceLeaf>; parent: WorkspaceLeaf["parent"]; file: TFile };
+  private opening?: { file: TFile; done: Promise<boolean> };
   private agendaScope: AgendaScope = "all";
   private agendaFocus?: string;
   private inboxQuery = "";
@@ -343,10 +345,10 @@ export class DealHubView extends ItemView {
     super(leaf);
     this.plugin = plugin;
     this.engine = plugin.engine;
-    this.actions = new FollowUpView(plugin, (key, updates) => this.openCompanyDrawer(key, updates ? "updates" : "notes"),
+    this.actions = new FollowUpView(plugin, this.pages, (key, updates) => this.openCompanyDrawer(key, updates ? "updates" : "notes"),
       filter => this.openAgenda("actions", null, filter), (key, id) => this.openAction(key, id),
       path => void this.openNoteFile(path, !mobile), (event, key) => this.showBrief(event, key), (key, batch) => this.showActionToast(key, batch));
-    this.activityFeed = new ActivityFeed(plugin, key => this.openCompanyDrawer(key),
+    this.activityFeed = new ActivityFeed(plugin, this.pages, key => this.openCompanyDrawer(key),
       (path, newTab) => this.openNoteFile(path, newTab), (key, item) => {
         const started = this.actions.start(key, { path: item.path, label: item.label, mtime: item.mtime });
         this.openCompanyDrawer(key);
@@ -849,6 +851,7 @@ export class DealHubView extends ItemView {
     if (tab !== this.activeTab) {
       this.captureWorkspace();
       this.tabTops.set(this.activeTab, this.bodyEl.scrollTop);
+      this.pages.reset();
       if (tab === "board") this.pendingBoardRestore = !!this.plugin.work.state.board;
       if (tab !== "board") this.boardFocus = false;
     }
@@ -1691,7 +1694,7 @@ export class DealHubView extends ItemView {
         const head = section.createDiv({ cls: "cdh-fb-head" });
         head.createSpan({ cls: "cdh-block-title", text: "待核对纪要" });
         head.createEl("button", { cls: "cdh-link-btn", text: `全部 ${pending.length} 场` }).addEventListener("click", () => this.openAgenda("pending"));
-        renderBatch(section, queue.meetings, phone ? 2 : 4, group => this.actions.renderGroup(section, group, meeting));
+        this.pages.draw("meetings", section, queue.meetings, phone ? 2 : 4, group => this.actions.renderGroup(section, group, meeting));
       } else if (id === "inbox" && inbox.length) {
         const intake = left.createDiv({ cls: "cdh-day-section cdh-daily-inbox" });
         const head = intake.createDiv({ cls: "cdh-fb-head" });
@@ -3294,8 +3297,8 @@ export class DealHubView extends ItemView {
     const layout = this.bodyEl.createDiv({ cls: "cdh-agenda-layout" });
     const leftCol = layout.createDiv({ cls: "cdh-agenda-main" });
     const rightCol = layout.createDiv({ cls: "cdh-agenda-side" });
-    const show = (section: HTMLElement, rows: CalendarEventItem[]) => {
-      renderBatch(section, rows, phone ? 6 : 12, ev => this.renderAgendaEventCard(section, ev));
+    const show = (section: HTMLElement, rows: CalendarEventItem[], id: string) => {
+      this.pages.draw(`agenda:${id}`, section, rows, phone ? 6 : 12, ev => this.renderAgendaEventCard(section, ev));
     };
     if (actionScope) this.actions.renderAgenda(leftCol, entries, this.agendaSelectedDate, true);
     else if (scope === "all") {
@@ -3313,7 +3316,7 @@ export class DealHubView extends ItemView {
           const past = leftCol.createEl("details", { cls: "cdh-past-days" });
           past.createEl("summary", { text: `已结束 · ${earlier.length} 场` });
           past.addEventListener("toggle", () => {
-            if (past.open && past.childElementCount === 1) show(past.createDiv({ cls: "cdh-agenda-section" }), earlier);
+            if (past.open && past.childElementCount === 1) show(past.createDiv({ cls: "cdh-agenda-section" }), earlier, "past");
           });
         }
       }
@@ -3324,7 +3327,7 @@ export class DealHubView extends ItemView {
       const heading = pending ? "待归档会议" : scope === "unbound" ? "待关联项目的会议" : "进行中与即将开始";
       const section = leftCol.createDiv({ cls: "cdh-agenda-section" });
       section.createDiv({ cls: "cdh-block-title", text: `${heading} · ${items.length}` });
-      if (items.length) show(section, items);
+      if (items.length) show(section, items, scope);
       else {
         const empty = section.createDiv({ cls: "cdh-empty" });
         empty.createDiv({ cls: "cdh-empty-small", text: `暂无${heading}。` });
@@ -4099,17 +4102,28 @@ export class DealHubView extends ItemView {
       });
       if (search.value !== this.inboxQuery) search.value = this.inboxQuery;
       const queue = pendingBox.querySelector<HTMLElement>(".cdh-inbox-queue") ?? pendingBox.createDiv({ cls: "cdh-inbox-queue" });
+      const filed = this.plugin.inbox.filed();
+      const give = async (button: HTMLButtonElement, files: readonly PendingInboxItem[]) => {
+        button.disabled = true;
+        try { await handOver(this.plugin, files, intake.target); } finally { button.disabled = false; }
+      };
+      const all = header.querySelector<HTMLButtonElement>(".cdh-inbox-handover") ?? header.createEl("button", { cls: "cdh-cc-btn cdh-inbox-handover",
+        attr: { title: "把列出的文件合成一份任务，填入助手的输入框。已注明来源和已经交过的不算在内。" } });
       const showQueue = () => {
         queue.empty();
         const term = this.inboxQuery.trim().toLowerCase();
         const items = term ? pendingItems.filter(item => item.path.toLowerCase().includes(term)) : pendingItems;
+        const open = items.filter(item => !filed.has(item.path) && !this.plugin.inbox.handed(item));
         title.setText(`待归档 · ${term ? `${items.length} / ` : ""}${pendingItems.length}`);
+        all.hidden = mobile || open.length < 2;
+        all.setText(`交给助手 ${open.length} 件`);
+        all.onclick = () => void give(all, open);
         this.renderDismissed(queue);
         if (!items.length) {
           queue.createDiv({ text: term ? "没有匹配文件，试试其他关键词。" : "Inbox 和录音目录没有待整理文件。", cls: "cdh-empty-small" });
           return;
         }
-        renderBatch(queue, items, phone ? 8 : 15, item => {
+        this.pages.draw(`inbox:${term}`, queue, items, phone ? 8 : 15, item => {
           const row = queue.createDiv({ cls: "cdh-focus-row" });
           const info = row.createDiv({ cls: "cdh-fr-info is-clickable", attr: { title: item.path } });
           actionable(info);
@@ -4117,7 +4131,7 @@ export class DealHubView extends ItemView {
           const line = info.createDiv({ cls: "cdh-kh-left" });
           line.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
           line.createSpan({ text: item.name, cls: "cdh-fr-name" });
-          info.createDiv({ text: `${item.subfolder} · ${formatFileSize(item.size)} · ${formatTimeAgo(item.mtime)}`, cls: "cdh-muted-text" });
+          info.createDiv({ cls: "cdh-muted-text", text: [filed.get(item.path) ?? item.subfolder, formatFileSize(item.size), formatTimeAgo(item.mtime), this.plugin.inbox.handed(item)].filter(Boolean).join(" · ") });
           const preview = canPreview(item.path);
           if (preview || mobile) row.createEl("button", { cls: "cdh-link-btn", text: preview ? "预览" : "打开" })
             .addEventListener("click", () => preview ? this.preview(item.path) : void this.openNoteFile(item.path, false));
@@ -4128,11 +4142,7 @@ export class DealHubView extends ItemView {
           const btn = row.createEl("button", { cls: "cdh-cc-btn" });
           addSvgIcon(btn, "sparkles", "cdh-xs-svg");
           btn.createSpan({ text: "归档" });
-          btn.addEventListener("click", async () => {
-            const prompt = buildArchivalPrompt({ profile: this.plugin.profile, savedPaths: [item.path], date: localDay(new Date(item.mtime)), mode });
-            btn.disabled = true;
-            try { await sendPromptToAssistant(this.app, prompt, intake.target); } finally { btn.disabled = false; }
-          });
+          btn.addEventListener("click", () => void give(btn, [item]));
         });
       };
       search.oninput = () => { this.inboxQuery = search.value; showQueue(); };
@@ -4610,7 +4620,7 @@ export class DealHubView extends ItemView {
     addSvgIcon(summary, "chevron-down", "cdh-xs-svg");
     const list = section.createDiv();
     const show = () => {
-      if (!list.childElementCount) renderBatch(list, meetings, 3, ev => this.renderAgendaEventCard(list, ev, true));
+      if (!list.childElementCount) this.pages.draw(`meetings:${this.selectedCompanyKey}`, list, meetings, 3, ev => this.renderAgendaEventCard(list, ev, true));
     };
     if (section.open) show();
     section.addEventListener("toggle", () => {
@@ -5154,15 +5164,41 @@ export class DealHubView extends ItemView {
       new Notice(`找不到文件：${path}`);
       return false;
     }
+    if (!newTab && this.opening?.file === file) return this.opening.done; // the second half of a double click
     if (mobile) this.rememberMobilePlace();
     else this.captureWorkspace();
+    const opening = this.opening = { file, done: this.openIn(file, newTab) };
+    const done = await opening.done;
+    if (this.opening === opening) this.opening = undefined;
+    return done;
+  }
+
+  private async openIn(file: TFile, newTab: boolean): Promise<boolean> {
     try {
       if (mobile) await this.plugin.openMobileNote(file, newTab);
-      else await this.app.workspace.getLeaf(newTab ? "tab" : "split").openFile(file);
+      else if (newTab) await this.app.workspace.getLeaf("tab").openFile(file);
+      else await this.openBeside(file);
       return true;
     } catch {
       new Notice(`未能打开 ${file.name}，请确认文件已下载。`);
       return false;
     }
+  }
+
+  /** The pane that the hub opened last. Closed, moved, pinned, linked or used for something else, it is the reader's.
+   * Among the tabs of the hub a note would cover the hub, and away from the window where a new pane would open nobody would see it. */
+  private get ownPane(): WorkspaceLeaf | undefined {
+    const { pane, leaf: hub } = this, leaf = pane?.leaf.deref();
+    if (!pane || !leaf || leaf.parent !== pane.parent || (leaf.view as FileView).file !== pane.file || holdsNote(leaf)) return;
+    return leaf.parent !== hub.parent && leaf.getContainer() === this.app.workspace.getMostRecentLeaf()?.getContainer() ? leaf : undefined;
+  }
+
+  private async openBeside(file: TFile): Promise<void> {
+    const { pane } = this, own = this.ownPane, leaf = own ?? this.app.workspace.getLeaf("split");
+    this.pane = undefined; // the host does not hear a second call while a pane is loading
+    await leaf.openFile(file, own && { active: true });
+    if ((leaf.view as FileView).file === file) this.pane = { leaf: new WeakRef(leaf), parent: leaf.parent, file };
+    else if (own) this.pane ??= pane;
+    else if (leaf.getViewState().type === "empty") leaf.detach(); // it has opened in another app
   }
 }

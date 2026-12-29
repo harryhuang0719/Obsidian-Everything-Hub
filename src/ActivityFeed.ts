@@ -2,7 +2,7 @@ import { Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity, NoteRecord } from "./types";
 import type { ChangeStatus, ProjectChange } from "./workflow";
-import { localDay, renderBatch } from "./ui";
+import { localDay, type ListPages } from "./ui";
 import { noteActions } from "./navigation";
 
 type FeedItem = { company: CompanyEntity; item: ProjectChange };
@@ -13,9 +13,11 @@ const labels: Record<ChangeStatus, string> = { unread: "未读", later: "稍后"
 export class ActivityFeed {
   private daily: ChangeStatus = "unread";
   private sheet: ChangeStatus = "unread";
+  private unfolded = false;
 
   constructor(
     private plugin: CdhDealHubPlugin,
+    private pages: ListPages,
     private openProject: (key: string) => void,
     private openFile: (path: string, newTab: boolean) => Promise<boolean>,
     private startAction: (key: string, item: ProjectChange) => void,
@@ -34,7 +36,6 @@ export class ActivityFeed {
     const toggle = header.createDiv({ cls: "cdh-seg-group cdh-feed-filters" });
     const list = host.createDiv({ cls: "cdh-feed-list" });
     const status = () => company ? this.sheet : this.daily;
-    let showAll = false;
     const render = () => {
       list.empty();
       const state = status();
@@ -46,19 +47,21 @@ export class ActivityFeed {
       let merged = 0;
       for (const [key, group] of sources[state]) {
         if (company && key !== company.key) continue;
-        if (state === "unread" && !showAll && covered?.projects.has(key)) { merged += group.length; continue; }
         const project = this.plugin.engine.getCompany(key);
-        if (!project) continue;
         for (const item of group) {
-          if (state === "unread" && !showAll && covered?.paths.has(item.path)) { merged++; continue; }
+          if (state === "unread" && (covered?.projects.has(key) || covered?.paths.has(item.path))) {
+            merged++;
+            if (!this.unfolded) continue;
+          }
+          if (!project) continue;
           if (!term || `${item.label} ${item.member}`.toLowerCase().includes(term)) items.push({ company: project, item });
         }
       }
-      if (state === "unread" && (merged || showAll)) {
+      if (merged) {
         const more = list.createEl("button", { cls: "cdh-link-btn cdh-merged-updates",
-          text: showAll ? "收起已合并动态" : `已合并 ${merged} 条未读 · 展开全部`, attr: { "aria-expanded": String(showAll) } });
+          text: this.unfolded ? "收起已合并动态" : `已合并 ${merged} 条未读 · 展开全部`, attr: { "aria-expanded": String(this.unfolded) } });
         more.addEventListener("click", () => {
-          showAll = !showAll;
+          this.unfolded = !this.unfolded;
           render();
           list.querySelector<HTMLElement>(".cdh-merged-updates")?.focus({ preventScroll: true });
         });
@@ -71,7 +74,7 @@ export class ActivityFeed {
         return;
       }
       items.sort((a, b) => b.item.mtime - a.item.mtime);
-      renderBatch(list, items, company ? 10 : 6, entry => this.renderItem(list, entry, state, !!company));
+      this.pages.draw(`feed:${company?.key ?? ""}:${state}:${term}`, list, items, company ? 10 : 6, entry => this.renderItem(list, entry, state, !!company));
     };
     for (const kind of ["unread", "later", "read"] as const) {
       const groups = sources[kind];

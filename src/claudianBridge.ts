@@ -23,6 +23,11 @@ function getClaudianCommandId(app: App): string | null {
   return null;
 }
 
+/** Claudian, unless the Codex panel is the only one there. */
+export function installedAssistant(app: App): AiAssistantTarget {
+  return !getClaudianCommandId(app) && (app as InternalApp).plugins?.enabledPlugins?.has("codex-panel") ? "codex" : "claudian";
+}
+
 function findAssistantLeaf(app: App, target: AiAssistantTarget): WorkspaceLeaf | null {
   const typeCandidates =
     target === "claudian"
@@ -51,6 +56,15 @@ function onScreen<T extends HTMLElement>(root: HTMLElement, selector: string): T
     for (let e: HTMLElement | null = el; e && e !== root; e = e.parentElement) if (view.getComputedStyle(e).display === "none") return false;
     return true;
   });
+}
+
+/** Enter that is still down from the button would press the next one that gets the focus, or send what has just been filled in. */
+function ignoreHeldKey(doc: Document): void {
+  const seen = (event: KeyboardEvent) => {
+    if (event.repeat) { event.preventDefault(); event.stopImmediatePropagation(); }
+    else doc.removeEventListener("keydown", seen, true); // the reader has let go and presses a key anew
+  };
+  doc.addEventListener("keydown", seen, true);
 }
 
 /** Undefined while there is no input box yet. False when it must be left alone. */
@@ -102,6 +116,7 @@ export async function sendPromptToAssistant(
   target: AiAssistantTarget = "claudian"
 ): Promise<boolean> {
   if (mobile) return false;
+  ignoreHeldKey(activeDocument);
   const internal = app as InternalApp;
   const label = target === "claudian" ? "Claudian" : "Codex Panel";
 
@@ -130,7 +145,9 @@ export async function sendPromptToAssistant(
   for (const until = Date.now() + 1000; filled === undefined && Date.now() < until;) {
     await new Promise(done => setTimeout(done, 50));
     const leaf = findAssistantLeaf(app, target);
-    if (leaf) filled = tryInjectIntoLeaf(leaf, prompt);
+    if (!leaf) continue;
+    filled = tryInjectIntoLeaf(leaf, prompt);
+    if (filled) ignoreHeldKey(leaf.view.containerEl.ownerDocument); // it can be in another window
   }
   if (filled) {
     new Notice(`已将任务填入 ${label} 输入框（可直接按 Enter 发送）`);
@@ -158,6 +175,48 @@ export function openClaudianSidebar(app: App): void {
   }
 }
 
+const RECORDING = /\.(?:m4a|webm|mp3|wav|ogg|opus|aac|flac|mp4)$/i;
+interface Filing { profile: VaultProfile; mode?: VaultMode }
+
+/** How a file is put away in this vault. The path in `source` is how the inbox knows later what has been filed. */
+function filingRules({ profile: { owner, ownerRoot }, mode }: Filing, paths: readonly string[]): string[] {
+  const memberDir = ownerRoot ? `${ownerRoot}/` : "";
+  const originals = [
+    "- 先查库里是否已有用同一件原件整理的笔记；有就不要重复建档，把原件的完整路径补进那篇的 `source` 属性。那篇在同事目录或同步来的镜像（如 `CDH Team/`）里的，不要改动，汇报时写明。",
+    ...(paths.some(path => RECORDING.test(path)) ? ["- 录音先找库里已有的转写；没有就用本机工具转写，不要上传到外部服务。转写不了的说明原因，不要补写内容。"] : []),
+    "- 不要删除原件。录音、PDF 等留在原处的文件，在归档笔记的 `source` 属性里写明上面列出的完整路径；文字速记可以直接移到目标目录。",
+  ];
+  if (mode === "general") return [
+    "- 请先读取上述文件，判断属于 Eigen Partner (`0. Eigen Partner/`)、量化研究 (`0. Quant Everything/` 或 `OpenClaw/`)、投资项目 (`Active Deals/`、`Deal Pipeline/`、`Portfolio/`)、开发工具 (`0. Coding Everything/`) 还是日常事务 (`Daily Mundane/`)，并归入对应子目录。",
+    ...originals,
+    `- 补全规范 YAML Frontmatter：\`title\`、\`date\`、\`type\`、\`owner: ${owner}\`、\`sector\`、\`tags\`（若为公司/项目补充 \`company\`、\`participants\`）。`,
+    "- 正文结构清晰、保留关键数字与结论，不臆造事实；完成后汇报最终归档路径与核心摘要。",
+  ];
+  return [
+    `- 请先读取上述文件，再检查 \`${memberDir}\` 下是否已有该公司或同赛道目录（如存在请直接归入同目录并保持命名一致：\`【公司名】- YYYYMMDD - 简短主题.md\`）。`,
+    ...originals,
+    `- 补全标准 YAML Frontmatter：\`title\`、\`date\`、\`company\`、\`sector\`、\`subsector\`、\`type\`、\`owner: ${owner}\`、\`participants\`、\`tags\`、\`review_status\`。`,
+    "- 正文按投资纪要结构整理：核心结论 / 公司与团队 / 技术与产品 / 客户与订单 / 财务与融资估值 / 风险与下一步核实事项（数字和未核实口径明确标出，不臆造）。",
+    "- 归档完成后，顺手更新对应目录的 `索引.md`（若存在），并在最后汇报归档路径和核心摘要。",
+  ];
+}
+
+/** One task for files that have been waiting. Unlike an upload they need not belong together. */
+export function buildInboxPrompt({ files, ...filing }: Filing & { files: readonly { path: string; date: string }[] }): string {
+  const several = files.length > 1;
+  return [
+    `请把收件箱里的这${several ? ` ${files.length} ` : ""}件资料按当前${filing.mode === "general" ? "个人库" : "团队库"}规范整理并归档：`,
+    "",
+    "【待处理文件】",
+    ...files.map(({ path, date }) => `- \`${path}\`（${date}）`),
+    "",
+    "【归档要求】",
+    ...(several ? ["- 逐件处理，完成一件再开始下一件；同一场会议的录音、转写和要点合成一篇。没有正文的跳过。"] : []),
+    ...filingRules(filing, files.map(file => file.path)),
+    ...(several ? ["- 最后列出每件原件归档到哪里，没有完成的写明原因。"] : []),
+  ].join("\n");
+}
+
 export function buildArchivalPrompt(params: {
   profile: VaultProfile;
   savedPaths: string[];
@@ -168,7 +227,6 @@ export function buildArchivalPrompt(params: {
   extraInstruction?: string;
 }): string {
   const isGeneral = params.mode === "general";
-  const owner = params.profile.owner;
   const memberDir = params.profile.ownerRoot ? `${params.profile.ownerRoot}/` : "";
 
   const lines: string[] = [
@@ -192,20 +250,7 @@ export function buildArchivalPrompt(params: {
     );
   }
 
-  if (isGeneral) {
-    lines.push(
-      "- 请先读取上述文件，判断属于 Eigen Partner (`0. Eigen Partner/`)、量化研究 (`0. Quant Everything/` 或 `OpenClaw/`)、投资项目 (`Active Deals/`、`Deal Pipeline/`、`Portfolio/`)、开发工具 (`0. Coding Everything/`) 还是日常事务 (`Daily Mundane/`)，并归入对应子目录。",
-      `- 补全规范 YAML Frontmatter：\`title\`、\`date\`、\`type\`、\`owner: ${owner}\`、\`sector\`、\`tags\`（若为公司/项目补充 \`company\`、\`participants\`）。`,
-      "- 正文结构清晰、保留关键数字与结论，不臆造事实；完成后汇报最终归档路径与核心摘要。"
-    );
-  } else {
-    lines.push(
-      `- 请先读取上述文件，再检查 \`${memberDir}\` 下是否已有该公司或同赛道目录（如存在请直接归入同目录并保持命名一致：\`【公司名】- YYYYMMDD - 简短主题.md\`）。`,
-      `- 补全标准 YAML Frontmatter：\`title\`、\`date\`、\`company\`、\`sector\`、\`subsector\`、\`type\`、\`owner: ${owner}\`、\`participants\`、\`tags\`、\`review_status\`。`,
-      "- 正文按投资纪要结构整理：核心结论 / 公司与团队 / 技术与产品 / 客户与订单 / 财务与融资估值 / 风险与下一步核实事项（数字和未核实口径明确标出，不臆造）。",
-      "- 归档完成后，顺手更新对应目录的 `索引.md`（若存在），并在最后汇报归档路径和核心摘要。"
-    );
-  }
+  lines.push(...filingRules(params, params.savedPaths));
 
   if (params.extraInstruction?.trim()) {
     lines.push("", `【额外重点要求】\n${params.extraInstruction.trim()}`);

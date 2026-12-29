@@ -79,6 +79,9 @@ const SECTOR_MATCHERS: Array<[RegExp, string]> = [
   [/quantum|量子/i, "Quantum Computing"],
 ];
 
+/** What a field is called, as one expression for lower-case text. */
+export const FIELD_WORDS = SECTOR_MATCHERS.map(([words]) => words.source).join("|");
+
 export function shouldIgnorePath(path: string): boolean {
   if (TEAM_SYNC_PATH.test(path)) return true;
   for (const prefix of IGNORED_TOP_PREFIXES) {

@@ -44,7 +44,7 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
     write: async (path, raw) => void adapterFiles.set(path, { raw, at: Date.now() }),
   };
   const app = { ...store, workspace, fileManager: {}, secretStorage: undefined, plugins: { enabledPlugins: new Set() },
-    metadataCache: Object.assign(cacheEvents, { getFileCache: file => ({ frontmatter: meta.get(file.path) }), resolvedLinks: {} }),
+    metadataCache: Object.assign(cacheEvents, { getCache: path => ({ frontmatter: meta.get(path) }), getFileCache: file => ({ frontmatter: meta.get(file.path) }), getFirstLinkpathDest: link => files.get(link) ?? null, resolvedLinks: {} }),
     vault: Object.assign(vaultEvents, { adapter, getName: () => name, getRoot: () => folders.get(""), getFiles: () => [...files.values()],
       getMarkdownFiles: () => [...files.values()].filter(f => f.extension === "md"),
       getFileByPath: path => files.get(path) ?? null, getAbstractFileByPath: path => files.get(path) ?? folders.get(path) ?? null,
@@ -82,6 +82,8 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
     return view.containerEl;
   };
   const unread = () => [...hub.activity.changes.values()].flat().map(c => c.path).sort();
+  app.vault.createFolder = async path => folder(path);
+  app.vault.create = async (path, body) => { const file = put(path, { body, mtime: Date.now() }); vaultEvents.trigger("create", file); return file; };
   /** The host reports the same event for typing and for a note that is reloaded in its tab. */
   const typed = (file, { front = true } = {}) => {
     const tab = { file };
@@ -100,9 +102,9 @@ const eventRow = (event_id, start, extra = {}) => ({ event_id, occurrence: start
 
 /** The plugin on a Mac that may read the calendar. Rows are [title, days from now, extra]. */
 async function withCalendar(rows, { electron, ...options } = {}) {
-  const calendar = { fail: false, rows };
+  const calendar = { fail: false, rows }, begun = Math.floor(Date.now() / 1000) - APPLE; // a meeting does not move while a test runs
   const read = () => calendar.rows.map(([title, days, extra], i) =>
-    eventRow(i + 1, Math.floor(Date.now() / 1000) - APPLE + Math.round(days * 86400), { summary: title, location: "三楼", ...extra }));
+    eventRow(i + 1, begun + Math.round(days * 86400), { summary: title, location: "三楼", ...extra }));
   const execFile = (_bin, _args, _options, done) => calendar.fail ? done(new Error("denied"), "", "denied") : done(null, JSON.stringify(read()), "");
   const w = await plugin({ natives: { child_process: { execFile }, os: { homedir: () => "/home" }, path: require("node:path"), ...(electron && { electron }) }, ...options,
     stored: { "cdh-deal-hub:calendar-permissions": { vault: options.name ?? "Personal", read: true, publish: false }, ...options.stored } });

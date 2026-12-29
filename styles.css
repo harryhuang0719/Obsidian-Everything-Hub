@@ -137,6 +137,8 @@
   scrollbar-color: color-mix(in srgb, var(--cdh-ink-3) 38%, transparent) transparent;
 }
 
+/* The reset below gives every button a display of its own, which would bring back a hidden one. */
+:is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal) button[class*="cdh-"][hidden] { display: none; }
 /* Native buttons retain keyboard behavior; one scoped reset insulates all controls from vault themes. */
 :is(.cdh-hub-container, .cdh-radar-container, .cdh-move-modal, .cdh-intake-modal) button[class*="cdh-"] {
   --btn-bg: transparent;

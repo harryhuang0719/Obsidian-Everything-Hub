@@ -1,4 +1,5 @@
 import type { CalendarEventItem } from "./calendarService";
+import { FIELD_WORDS } from "./normalizer";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { nextDay } from "./workflow";
 
@@ -8,8 +9,16 @@ const WORKING = /^(?:CDH Team\/)?(?:1\. Inbox|Recording)\//;
 const MEETING_TITLE = /纪要|路演|交流|会议|访谈|拜访|复盘|meeting|minutes|interview|\bcall\b/i;
 // Preparation and raw material. An agenda or a checklist in the title can still be the record itself.
 const NOT_MINUTES = /问题清单|问题列表|（QL）|提纲|草稿|draft|申请|排期|逐字稿|演讲稿|ledger|evidence|索引/i;
-const GENERIC = /有限公司|公司|路演|交流|会议|访谈|拜访|投资|项目|纪要|复盘|电话|线上|线下|客户|专家|融资|沟通|创始人|管理层|老股|策略会|大会|行业|基金|资本|董事长|总经理|\b(?:cdh|ceo|cfo|cto|md|meeting|call|zoom|teams|interview|minutes|x)\b/g;
+const TALK = "有限公司|公司|路演|交流|会议|访谈|拜访|项目|纪要|复盘|电话|线上|线下|客户|专家|融资|沟通|创始人|管理层|老股|策略会|大会|行业|董事长|总经理|\\b(?:cdh|ceo|cfo|cto|md|meeting|call|zoom|teams|interview|minutes|x)\\b";
+const MONEY = "投资|基金|资本";
+const GENERIC = new RegExp(`${TALK}|${MONEY}`, "g"), APART = new RegExp(TALK, "g");
 const VERSION = /原整理稿|原文排版|录音转写/g;
+const FLIGHT = /航空|航班|起飞|登机/;
+const PLACE = /^(?:北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|台湾|深圳|广州|杭州|南京|苏州|无锡|常州|宁波|合肥|武汉|长沙|成都|西安|厦门|青岛|郑州|东莞|珠海|佛山|中山|惠州|汕头|大连|沈阳|长春|哈尔滨|济南|烟台|潍坊|淄博|福州|泉州|昆明|贵阳|南昌|南宁|太原|石家庄|唐山|保定|雄安|兰州|海口|三亚|昆山|嘉兴|绍兴|温州|台州|金华|湖州|南通|扬州|徐州|镇江|泰州|盐城|芜湖|滁州|洛阳|宜昌|襄阳|株洲|绵阳|宜宾|包头|银川|西宁|拉萨|乌鲁木齐|中关村|亦庄|浦东|张江|临港|前海|南山|华东|华南|华北|华中|东北|西北|西南|长三角|大湾区|中国|全国|美国|德国|法国|英国|日本|韩国|印度|越南|以色列|新加坡|欧洲|中东|东南亚)[省市]?$/;
+const HAN = /^\p{Script=Han}+/u;
+/** What stands behind the part of a company's name that people say: its trade and its legal form. */
+const TRADE = `${FIELD_WORDS}|科技|技术|高科|高新|智能|智造|制造|工业|实业|集团|控股|股份|有限|公司|系统|设备|装备|仪器|机械|机电|电气|光?电子|光电|光子|光学|光能|激光|集成|电路|传感|通信|信息|网络|互联|物联|软件|数据|计算|人工智能|控制|驱动|精密|新材|纳米|陶瓷|玻璃|石英|金属|气体|化学|锂业|能源|新能源|新能|动力|航空|空天|空间|宇航|热管理|环境|超导|视觉|显示|咨询|创新|微|重工|风电|交通|出行|安全|教育|食品|健康|生命科学|医学|药业|器械|诊断|基因|细胞`;
+const TAIL = new RegExp(`^(?:${TRADE})*$`), FIELD = new RegExp(`^(?:${TRADE}|${MONEY})+$`);
 
 export interface Suggestion { path: string; reason: string; score: number }
 export type MeetingAction = "link" | "skip" | "ask" | "wait";
@@ -51,6 +60,35 @@ export function commonNames(notes: () => Iterable<NoteRecord>): Common {
       known.set(name, common = projects.size === 3);
     }
     return common;
+  };
+}
+
+// The index replaces a project when its names change.
+const folded = new WeakMap<CompanyEntity, string[]>();
+function namesOf(company: CompanyEntity): string[] {
+  let names = folded.get(company);
+  if (!names) folded.set(company, names = [company.name, ...company.aliases].map(fold));
+  return names;
+}
+
+/** Titles often use the beginning of a project's name, 青禾 for 青禾生物科技. That counts when it stands alone, when only
+ * the trade is missing, and when it can mean nothing else: no second project, field, place or airport, and nothing that is in many titles. */
+export function shortNames(companies: readonly CompanyEntity[], common: Common): (title: string) => CompanyEntity | undefined {
+  const names = `\n${companies.flatMap(namesOf).join("\n")}`, fields = fold([...new Set(companies.flatMap(c => [c.sector, c.subsector]))].join("\n"));
+  const known = new Map<string, CompanyEntity | undefined>();
+  const owner = (word: string) => {
+    if (known.has(word)) return known.get(word);
+    const clear = names.includes(`\n${word}`) && !fields.includes(word) && !FIELD.test(word) && !PLACE.test(word) && !common(word);
+    const [own, other] = clear ? companies.filter(c => namesOf(c).some(name => name.includes(word))) : [];
+    // A foreign name, a round or a city can follow: 海若机器人 Hairuo, 青禾科技（B 轮）.
+    const only = own && !other && namesOf(own).some(name => name.startsWith(word) && TAIL.test(HAN.exec(name)![0].slice(word.length))) ? own : undefined;
+    known.set(word, only);
+    return only;
+  };
+  return title => {
+    if (FLIGHT.test(title)) return;
+    const [own, other] = new Set((fold(title).replace(APART, " ").match(/\p{Script=Han}{2,}/gu) ?? []).flatMap(word => owner(word) ?? []));
+    return other ? undefined : own;
   };
 }
 

@@ -1,7 +1,7 @@
 import { Menu, Modal, Notice, setIcon, type TFile } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity } from "./types";
-import { localDay, navigateChoices, renderBatch } from "./ui";
+import { localDay, navigateChoices, renderBatch, type ListPages } from "./ui";
 import type { ActionBatch } from "./main";
 import { ActionSource, FollowUp, FollowUpEdit, dueLabel, nextDay, type ActionMove } from "./workflow";
 import { actionStateLabels, FOCUS_LIMIT, validActionTime, validPlanDay, type ActionState } from "./dayPlan";
@@ -264,6 +264,7 @@ export class FollowUpView {
 
   constructor(
     private plugin: CdhDealHubPlugin,
+    private pages: ListPages,
     private openProject: (key: string, updates?: boolean) => void,
     private openAgenda: (filter?: ActionFilter) => void,
     private openAction: (key: string, id: string) => void,
@@ -382,7 +383,7 @@ export class FollowUpView {
       draft.previous ? this.plugin.work.plan.state(key, draft.previous.id) : "doing");
     if (active.length) {
       const list = host.createDiv({ cls: "cdh-action-list" });
-      renderBatch(list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
+      this.pages.draw(`next:${key}`, list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
     } else if (!draft && !done) {
       add.title = "添加跟进行动并安排日程";
     }
@@ -396,7 +397,7 @@ export class FollowUpView {
       });
       if (this.showDone) {
         const list = host.createDiv({ cls: "cdh-action-list" });
-        renderBatch(list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
+        this.pages.draw(`done:${key}`, list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
       }
     }
   }
@@ -537,12 +538,12 @@ export class FollowUpView {
     };
     if (today.waiting) shortcut(`等回复 ${today.waiting}`, "waiting");
     if (today.decision) shortcut(`待决策 ${today.decision}`, "decision");
-    shortcut("全部行动", "open");
+    shortcut(["全部行动", this.entries(false).length || ""].join(" ").trim(), "open");
     if (today.remaining) {
       const title = parent.createDiv({ cls: "cdh-due-title", text: today.focus.length ? "其余到期行动" : "到期行动" });
       title.createSpan({ cls: "cdh-muted-text", text: String(today.remaining) });
       const list = parent.createDiv({ cls: "cdh-due-groups" });
-      renderBatch(list, today.due, 5, group => this.renderGroup(list, group, meeting));
+      this.pages.draw("due", list, today.due, 5, group => this.renderGroup(list, group, meeting));
     }
   }
 
@@ -601,7 +602,7 @@ export class FollowUpView {
       if (!items.length) return;
       if (label) host.createDiv({ cls: "cdh-action-group", text: `${label} · ${items.length}` });
       const list = host.createDiv({ cls: "cdh-action-list" });
-      renderBatch(list, items, full ? 12 : 5, entry => this.renderScheduled(list, entry));
+      this.pages.draw(`actions:${full ? this.filter : ""}:${date ?? ""}:${label}`, list, items, full ? 12 : 5, entry => this.renderScheduled(list, entry));
     };
     if (!full) {
       if (!open.length) box.createDiv({ cls: "cdh-empty-small", text: date ? "当天没有待办" : "在「全部行动」里添加下一步。" });

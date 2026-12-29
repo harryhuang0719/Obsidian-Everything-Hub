@@ -1,6 +1,8 @@
+import { Notice } from "obsidian";
+import { buildInboxPrompt, installedAssistant, sendPromptToAssistant, type AiAssistantTarget } from "./claudianBridge";
 import type CdhDealHubPlugin from "./main";
 import type { ActionBatch } from "./main";
-import type { DismissBatch } from "./inboxQueue";
+import type { DismissBatch, InboxQueue } from "./inboxQueue";
 import type { PendingInboxItem } from "./indexEngine";
 import { currentMeeting, type MeetingBatch } from "./meetingArchive";
 import type { MeetingPlan } from "./minutesRules";
@@ -52,7 +54,7 @@ export function collectClearing(plugin: CdhDealHubPlugin, now = Date.now()): Cle
     inbox: plugin.inbox.pending, unread };
 }
 
-export const clearingCount = (list: Clearing) => list.actions.length + list.meetings.length + list.projects.length + list.inbox.length;
+export const clearingCount = (list: Pick<Clearing, "actions" | "meetings" | "projects" | "inbox">) => list.actions.length + list.meetings.length + list.projects.length + list.inbox.length;
 
 const KEPT = { changed: "项行动刚有改动", conflict: "项行动有两个版本，请在设置中选择", editing: "项行动正在编辑" } as const;
 
@@ -126,6 +128,22 @@ export async function runClearing(plugin: CdhDealHubPlugin, choice: ClearChoice)
   });
   if (done.length) plugin.lastClearing = result;
   return result;
+}
+
+/** Puts a filing task into the assistant's box. Sending it stays with the reader, and the files wait until they have been filed. */
+export async function giveTask(plugin: CdhDealHubPlugin, prompt: string, files: Parameters<InboxQueue["hand"]>[0], target: AiAssistantTarget): Promise<void> {
+  if (!await sendPromptToAssistant(plugin.app, prompt, target)) return;
+  plugin.inbox.hand(files);
+  plugin.engine.trigger("inbox-updated");
+}
+
+/** One task for all of these files, as far as they are still what the list showed. */
+export async function handOver(plugin: CdhDealHubPlugin, items: readonly PendingInboxItem[], target = installedAssistant(plugin.app)): Promise<void> {
+  const live = plugin.inbox.current(items);
+  if (live.length < items.length) new Notice(`${items.length - live.length} 件文件刚有变化，没有交出。`);
+  if (!live.length) return;
+  const files = live.map(({ path, mtime }) => ({ path, date: localDay(new Date(mtime)) }));
+  await giveTask(plugin, buildInboxPrompt({ profile: plugin.profile, mode: plugin.getVaultMode(), files }), live, target);
 }
 
 /** Takes back the latest run. A group that cannot be saved stays available for another try. */

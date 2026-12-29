@@ -1,9 +1,12 @@
 import { Modal, Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
-import { calendarGap, clearingCount, collectClearing, READING, runClearing, undoClearing, type ClearChoice, type Clearing, type ClearResult } from "./clearing";
+import { calendarGap, clearingCount, collectClearing, handOver, READING, runClearing, undoClearing, type ClearChoice, type Clearing, type ClearResult } from "./clearing";
 import { actionStateLabels } from "./dayPlan";
+import type { NoBody } from "./inboxQueue";
+import type { PendingInboxItem } from "./indexEngine";
 import { MeetingReviewModal } from "./meetingArchive";
+import { mobile } from "./runtime";
 import { localDay } from "./ui";
 import { changeSummary, dueLabel } from "./workflow";
 
@@ -13,7 +16,10 @@ const READ_LIMIT = 1500;
 
 /** Without `on` the row can only be looked at: it needs a decision of its own. */
 interface Row { id: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem }
-interface Group { name: string; unit: string; rows: Row[] }
+/** What the ticks of a group mean, where there are two ways. */
+interface Mode { label: string; options: readonly (readonly [value: boolean, text: string])[]; value: boolean; set(value: boolean): void }
+interface Group { name: string; unit: string; rows: Row[]; hint?: string; mode?: Mode }
+interface Choice extends ClearChoice { handover: readonly PendingInboxItem[] }
 
 const line = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
 
@@ -50,10 +56,13 @@ export function drawOutcome(root: HTMLElement, done: readonly string[], left: re
 export class ClearSheet extends Modal {
   private list!: Clearing;
   private day = "";
-  private empty: ReadonlyMap<string, string> = new Map();
+  private empty: NoBody = () => undefined;
+  private filed: ReadonlyMap<string, string> = new Map();
   private readonly picks = new Map<string, boolean>();
   private readonly opened = new Set<string>();
   private later = false;
+  /** Open files go to the assistant. A phone has none. */
+  private assist = !mobile;
   private busy = true;
   private shown = false;
   private prepared = false;
@@ -92,7 +101,7 @@ export class ClearSheet extends Modal {
     if (!this.plugin.engine.isMetadataReady) return;
     this.prepared = true;
     let timer = 0;
-    const late = new Promise<ReadonlyMap<string, string>>(done => { timer = window.setTimeout(() => done(this.empty), READ_LIMIT); });
+    const late = new Promise<NoBody>(done => { timer = window.setTimeout(() => done(this.empty), READ_LIMIT); });
     this.empty = await Promise.race([this.plugin.inbox.empties(), late]);
     window.clearTimeout(timer);
     this.busy = false;
@@ -103,6 +112,7 @@ export class ClearSheet extends Modal {
     const root = this.contentEl, spot = back ?? spotOf(root, root.ownerDocument.activeElement);
     this.day = localDay();
     this.list = collectClearing(this.plugin);
+    this.filed = this.plugin.inbox.filed();
     this.gap = this.list.unread;
     this.draw(note);
     if (back || this.onTop) focusNear(root, spot);
@@ -120,7 +130,7 @@ export class ClearSheet extends Modal {
   }
 
   private groups(): Group[] {
-    const { list, empty, plugin: { engine, work, profile } } = this;
+    const { list, empty, filed, plugin: { engine, work, profile, inbox } } = this;
     const actions = list.actions.map(({ key, action }): Row => {
       const state = work.plan.state(key, action.id);
       return { id: `a:${key}:${action.id}`, title: action.text, on: state === "doing",
@@ -134,24 +144,30 @@ export class ClearSheet extends Modal {
     });
     const projects = list.projects.map(({ company, items }): Row => ({ id: `p:${company.key}`, title: company.name, on: true,
       meta: line(changeSummary(items, profile.owner), items.slice(0, 2).map(item => item.label).join("、")) }));
-    const files = list.inbox.map(({ path, name, mtime, subfolder }): Row => ({ id: `i:${path}`, title: name, on: empty.has(path),
-      meta: line(localDay(new Date(mtime)).slice(5), empty.get(path) ?? subfolder) }));
-    return [{ name: "行动", unit: "项", rows: actions }, { name: "会议", unit: "场", rows: meetings },
-      { name: "动态", unit: "个", rows: projects }, { name: "收件箱", unit: "件", rows: files.sort((a, b) => Number(b.on) - Number(a.on)) }];
+    const files = list.inbox.map((item): Row => {
+      const { path, name, mtime, subfolder } = item, reason = empty(item) ?? filed.get(path);
+      return { id: `i:${path}`, title: name, on: !!reason, meta: line(localDay(new Date(mtime)).slice(5), reason ?? subfolder, inbox.handed(item)) };
+    });
+    const settled = files.filter(row => row.on), open = files.filter(row => !row.on), hint = "勾选后本机不再提示，文件保留";
+    return [{ name: "行动", unit: "项", rows: actions, mode: { label: "对勾选的行动", options: [[false, "标为完成"], [true, "顺延到明天"]], value: this.later, set: value => { this.later = value; } } },
+      { name: "会议", unit: "场", rows: meetings }, { name: "动态", unit: "个", rows: projects },
+      ...mobile ? [{ name: "收件箱", unit: "件", rows: [...settled, ...open], hint }] : [{ name: "收件箱 · 不用归档", unit: "件", rows: settled, hint },
+        { name: "收件箱 · 待归档", unit: "件", rows: open, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group]];
   }
 
   private ticked({ id, on }: Row): boolean { return on !== undefined && (this.picks.get(id) ?? (on && this.first?.has(id) !== false)); }
 
-  private choice(groups: readonly Group[]): ClearChoice {
+  private choice(groups: readonly Group[]): Choice {
     const on = new Set(groups.flatMap(group => group.rows).filter(row => this.ticked(row)).map(row => row.id)), { list, later } = this;
+    const files = list.inbox.filter(({ path }) => on.has(`i:${path}`)), goes = (item: PendingInboxItem) => this.assist && !this.empty(item) && !this.filed.has(item.path);
     return { later, actions: list.actions.filter(({ key, action }) => on.has(`a:${key}:${action.id}`)), meetings: list.meetings.filter(({ event }) => on.has(`m:${event.id}`)),
-      projects: list.projects.filter(({ company }) => on.has(`p:${company.key}`)), inbox: list.inbox.filter(({ path }) => on.has(`i:${path}`)) };
+      projects: list.projects.filter(({ company }) => on.has(`p:${company.key}`)), inbox: files.filter(file => !goes(file)), handover: files.filter(goes) };
   }
 
-  private describe({ actions, meetings, projects, inbox, later }: ClearChoice): string[] {
+  private describe({ actions, meetings, projects, inbox, handover, later }: Choice): string[] {
     const links = meetings.filter(plan => plan.action === "link").length, skips = meetings.length - links;
     return ([[actions, later ? `${actions.length} 项行动顺延到明天` : `完成 ${actions.length} 项行动`], [links, `关联 ${links} 场会议`], [skips, `${skips} 场会议无需归档`],
-      [projects, `${projects.length} 个项目动态标为已读`], [inbox, `${inbox.length} 件文件不再提示`]] as const).filter(([some]) => typeof some === "number" ? some : some.length).map(([, text]) => text);
+      [projects, `${projects.length} 个项目动态标为已读`], [inbox, `${inbox.length} 件文件不再提示`], [handover, `${handover.length} 件交给助手归档`]] as const).filter(([some]) => typeof some === "number" ? some : some.length).map(([, text]) => text);
   }
 
   private draw(note: readonly string[]): void {
@@ -167,7 +183,7 @@ export class ClearSheet extends Modal {
       const summary = footer.createDiv({ cls: "cdh-clear-summary", attr: { "aria-live": "polite" } });
       const run = footer.createEl("button", { cls: "cdh-btn-primary cdh-clear-run" });
       const update = () => {
-        const choice = this.choice(groups), count = clearingCount({ ...choice, waiting: 0, unread: "" });
+        const choice = this.choice(groups), count = clearingCount(choice) + choice.handover.length;
         summary.empty();
         if (this.busy) summary.setText("正在检查收件箱…");
         else this.describe(choice).forEach((part, i) => {
@@ -203,7 +219,7 @@ export class ClearSheet extends Modal {
   }
 
   private drawGroup(host: HTMLElement, group: Group, changed: () => void): void {
-    const { name, rows, unit } = group, choices = rows.filter(row => row.on !== undefined);
+    const { name, rows, unit, hint, mode } = group, choices = rows.filter(row => row.on !== undefined);
     const section = host.createDiv({ cls: "cdh-clear-group" });
     const head = section.createDiv({ cls: "cdh-clear-head" }), label = head.createEl(choices.length ? "label" : "div");
     const all = choices.length ? label.createEl("input", { type: "checkbox", attr: { "aria-label": `全选${name}`, "data-at": `all:${name}` } }) : undefined;
@@ -222,8 +238,8 @@ export class ClearSheet extends Modal {
       for (const row of choices) this.picks.set(row.id, on);
       update();
     });
-    if (name === "行动") this.drawMode(head, changed);
-    if (name === "收件箱") head.createSpan({ cls: "cdh-clear-hint", text: "勾选后本机不再提示，文件保留" });
+    if (mode) this.drawMode(head, mode, changed);
+    if (hint) head.createSpan({ cls: "cdh-clear-hint", text: hint });
     const list = section.createDiv();
     const show = (row: Row) => {
       const item = list.createDiv({ cls: "cdh-clear-row" }), body = item.createEl(row.on === undefined ? "div" : "label");
@@ -255,18 +271,18 @@ export class ClearSheet extends Modal {
     update();
   }
 
-  private drawMode(head: HTMLElement, changed: () => void): void {
-    const group = head.createDiv({ cls: "cdh-clear-mode", attr: { role: "group", "aria-label": "对勾选的行动" } });
-    const buttons = ([[false, "标为完成"], [true, "顺延到明天"]] as const).map(([later, text]) => {
+  private drawMode(head: HTMLElement, { label, options, value, set }: Mode, changed: () => void): void {
+    const group = head.createDiv({ cls: "cdh-clear-mode", attr: { role: "group", "aria-label": label } });
+    const show = (now: boolean) => { for (const { button, value } of buttons) button.setAttribute("aria-pressed", String(value === now)); };
+    const buttons = options.map(([value, text]) => {
       const button = group.createEl("button", { cls: "cdh-clear-choice", text, attr: { "data-at": text } });
-      button.addEventListener("click", () => { this.later = later; update(); changed(); });
-      return { later, button };
+      button.addEventListener("click", () => { set(value); show(value); changed(); });
+      return { value, button };
     });
-    const update = () => { for (const { later, button } of buttons) button.setAttribute("aria-pressed", String(later === this.later)); };
-    update();
+    show(value);
   }
 
-  private async run(choice: ClearChoice, button: HTMLButtonElement): Promise<void> {
+  private async run(choice: Choice, button: HTMLButtonElement): Promise<void> {
     if (this.busy) return;
     if (this.day !== localDay()) {
       new Notice("日期已变化，列表已刷新，请再确认一次。");
@@ -276,10 +292,12 @@ export class ClearSheet extends Modal {
     this.busy = true;
     for (const el of Array.from(this.contentEl.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button"))) el.disabled = true;
     button.setText("正在处理…");
-    const result = await runClearing(this.plugin, choice);
+    const result = await runClearing(this.plugin, choice), told = line(...result.done, ...result.left);
     this.busy = false;
+    if (choice.handover.length) this.close(); // the assistant's box needs the keyboard, and closing gives it back to the page
     if (this.shown) this.drawResult(result);
-    else new Notice(`${line(...result.done, ...result.left)}${result.done.length ? "。可在「一键收尾」里撤销" : ""}`);
+    else if (told) new Notice(`${told}${result.done.length ? "。可在「一键收尾」里撤销" : ""}`);
+    if (choice.handover.length) await handOver(this.plugin, choice.handover);
   }
 
   private drawResult({ done, left }: ClearResult): void {

@@ -99,6 +99,14 @@ test("no meeting is decided while the calendar cannot be read, and the reason is
   assert.deepEqual([done, left], [[], [`会议没有处理：${w.hub.calendarData.error}`]]);
 });
 
+test("a word for a field in the title does not bring in the minutes of a project whose name begins with it", async t => {
+  const minutes = fields => ({ fields: { type: "meeting", date: dayFrom(-3), ...fields } }), right = "Industry Research/远岸材料访谈纪要.md";
+  const w = await open(t, { rows: [["储能 远岸材料 访谈", -3]], notes: { "Active Deals/储能网联/plan.md": { fields: { project: "储能网联", sector: "储能" } },
+    "Active Deals/储能网联/储能网联周会纪要.md": minutes({ project: "储能网联" }), [right]: minutes() } });
+  assert.equal(w.hub.calendarData.events.find(e => e.summary.startsWith("储能")).matchedCompany ?? null, null);
+  assert.equal(w.api.collectClearing(w.hub).meetings.find(p => p.event.summary.startsWith("储能")).path, right);
+});
+
 test("a meeting whose evidence has changed since the list was drawn is left for another look", async t => {
   const minutes = () => ({ fields: { project: "海若机器人", type: "meeting", date: dayFrom(-4.2) }, mtime: Date.now() });
   const w = await open(t, { rows: [["云澜", -4, { location: null }], ["竞界", -4.1, { location: null }], ["海若机器人沟通", -4.2]], notes: { "Active Deals/海若机器人/上午场.md": minutes() } });

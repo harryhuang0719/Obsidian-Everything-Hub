@@ -172,7 +172,7 @@ SELECT DISTINCT
   cal.title AS calendar_name,
   cal.color AS calendar_color,
   l.title AS location,
-  substr(coalesce(ci.description, ''), 1, 500) AS description
+  substr(coalesce(ci.description, ''), 1, 20000) AS description
 FROM OccurrenceCache oc
 JOIN CalendarItem ci ON oc.event_id = ci.ROWID
 JOIN Calendar cal ON oc.calendar_id = cal.ROWID
@@ -216,7 +216,7 @@ export async function fetchMacCalendarEvents(
     const read = (identity: boolean, actual: boolean): void => {
       const sql = calendarSql(daysBack, daysForward, identity, actual);
       execFile("/usr/bin/sqlite3", ["-readonly", "-json", dbPath, sql],
-        { timeout: 5000, maxBuffer: 6 * 1024 * 1024 }, (err, output, stderr) => {
+        { timeout: 5000, maxBuffer: 64 * 1024 * 1024 }, (err, output, stderr) => {
           if (!err) return resolve(output);
           // Old stores may lack one or both groups of optional columns. Never
           // retry access failures or surface database contents and paths.
@@ -282,8 +282,8 @@ export async function fetchMacCalendarEvents(
     const calendarName = (r.calendar_name || "").trim();
     const calendarColor = (r.calendar_color || "#f59e0b").slice(0, 7);
     const location = (r.location || "").trim();
-    const notes = (r.description || "").trim();
-    const meetingUrl = extractMeetingUrl(location, notes);
+    const text = (r.description || "").trim(); // a forwarded thread has the link at its end
+    const meetingUrl = extractMeetingUrl(location, text);
     const isHoliday = HOLIDAY_CAL_RE.test(calendarName);
     const isPast = endMs <= nowMs;
     const matchedCompany = isHoliday ? null : matchCompanyFromTitle(summary, companies);
@@ -292,7 +292,7 @@ export async function fetchMacCalendarEvents(
     events.push({
       ...identity, summary, startLocal, endLocal, dateStr,
       startTime: startLocal.slice(11, 16), endTime: endLocal.slice(11, 16),
-      startMs, endMs, allDay, calendarName, calendarColor, location, meetingUrl, notes,
+      startMs, endMs, allDay, calendarName, calendarColor, location, meetingUrl, notes: text.slice(0, 500),
       isPast, isToday: dateStr === todayStr, isHoliday, isWorkMeeting: work, matchedCompany,
       review: isPast && work ? { state: "pending", candidates: [] } : null,
     });

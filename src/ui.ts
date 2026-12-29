@@ -1,4 +1,4 @@
-import { setIcon } from "obsidian";
+import { setIcon, type WorkspaceLeaf } from "obsidian";
 
 /** Both project headers use their title as the switcher, not an extra toolbar. */
 export function projectHeading(parent: HTMLElement, name: string, choose: () => void): void {
@@ -41,6 +41,11 @@ export function navigateChoices(input: HTMLInputElement, results: HTMLElement): 
   });
 }
 
+/** Pinned or linked to another pane, it keeps what is in it. The host does not say the link in the state of a pane. */
+export function holdsNote(leaf: WorkspaceLeaf): boolean {
+  return !!leaf.getViewState().pinned || !!(leaf as WorkspaceLeaf & { group?: string | null }).group;
+}
+
 export function localDay(date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
@@ -64,6 +69,18 @@ export function actionable(el: HTMLElement, label?: string): void {
       bubbles: true, metaKey: event.metaKey, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey,
     }));
   });
+}
+
+/** A list that is drawn again after something was done in it stays on its page. */
+export class ListPages {
+  private readonly at = new Map<string, number>();
+  draw<T>(id: string, host: HTMLElement, items: readonly T[], size: number, render: (item: T, index: number) => void): void {
+    // A page that is gone is forgotten. It would hide what comes in later.
+    const page = Math.min(this.at.get(id) ?? 1, Math.ceil(items.length / size) || 1);
+    this.at.set(id, page);
+    renderBatch(host, items, size, render, page => { this.at.set(id, page); }, page);
+  }
+  reset(): void { this.at.clear(); }
 }
 
 /** Bound the DOM to one page, leaving any preceding heading or controls in place. */

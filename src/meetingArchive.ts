@@ -1,6 +1,6 @@
 import { Modal, Notice, TFile, setIcon } from "obsidian";
 import { MeetingLedger, type DecisionChange } from "./meetingLedger";
-import { availableMeetingNote, commonNames, planMeetings, suggestMinutes, type MeetingPlan, type Suggestion } from "./minutesRules";
+import { availableMeetingNote, commonNames, planMeetings, shortNames, suggestMinutes, type MeetingPlan, type Suggestion } from "./minutesRules";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
@@ -75,6 +75,7 @@ export class MeetingArchive extends MeetingLedger {
     let recent: NoteRecord[] | undefined;
     let claimed!: Set<string>;
     let common!: (name: string) => boolean;
+    let short: ReturnType<typeof shortNames> | undefined;
     const evidence = (event: CalendarEventItem) => {
       if (recent) return recent;
       const cutoff = nextDay(event.dateStr, -1), all = engine.getAllNotes();
@@ -90,7 +91,8 @@ export class MeetingArchive extends MeetingLedger {
       const note = record?.path ? engine.getNote(record.path) : undefined;
       const linked = note && availableMeetingNote(note) ? note : undefined;
       const binding = this.binding(event);
-      const key = linked?.companyKey || binding?.key || (record?.path && record.key) || source.key;
+      const key = linked?.companyKey || binding?.key || (record?.path && record.key) || source.key ||
+        (source.work && (short ??= shortNames(engine.getAllCompanies(), this.commonName(engine, engine.getAllNotes())))(event.summary)?.key);
       event.matchedCompany = key ? engine.getCompany(key) ?? null : null;
       event.isWorkMeeting = !!(source.work || binding || record?.path);
       const exists = !!record?.path && (!!linked || (!note && !!this.app.vault.getFileByPath(record.path)));

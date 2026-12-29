@@ -30,6 +30,16 @@ async function desk(t, { rows = [], notes = {}, stored = {}, followUps, ...optio
   return w;
 }
 
+/** An assistant's side panel next to the hub, and what went to the clipboard instead. Call it once the hub is open. */
+function assistant(w, draft = "", type = "claudian-view") {
+  const { document, window } = w.screen, { workspace } = w.app, others = workspace.getLeavesOfType, copied = [];
+  const panel = document.body.createDiv(), box = panel.createEl("textarea"), leaf = { view: { containerEl: panel, getViewType: () => type } };
+  box.value = draft;
+  workspace.getLeavesOfType = kind => kind === type ? [leaf] : others(kind);
+  Object.defineProperty(window.navigator, "clipboard", { configurable: true, value: { writeText: async text => void copied.push(text) } });
+  return { box, copied };
+}
+
 /** Finder, a shell, iCloud or another device moves a file: the host reports one delete and one create, in either order. */
 async function moveOutside(w, from, to, first = "delete") {
   const { stat } = w.files.get(from), more = { mtime: stat.mtime, size: stat.size, fields: w.meta.get(from), body: w.text.get(from) };
@@ -54,4 +64,4 @@ async function moveFolder(w, from, to) {
   await settle();
 }
 
-module.exports = { desk, task, dayFrom, MINUTES, moveOutside, moveFolder };
+module.exports = { desk, task, dayFrom, MINUTES, assistant, moveOutside, moveFolder };

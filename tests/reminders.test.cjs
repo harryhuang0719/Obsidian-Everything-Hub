@@ -92,6 +92,7 @@ test("of two open vaults only the chosen one sends, and the choice can move", as
   assert.equal(box.stored.vault, "Personal");
   assert.equal(two.hub.reminders.set({ evening: "19:00" }), true);
   assert.deepEqual(box.stored, { vault: "Personal", meeting: true, evening: "19:00" }, "changing a time does not move the sender");
+  one.hub.reminders.set({ evening: "" }); // or it would be due as well when the tests run in the evening
   for (const w of [one, two]) await w.hub.reminders.tick(at - 9 * MINUTE);
   assert.equal(box.sent.length, 1);
   two.hub.reminders.set({ vault: "Team" });

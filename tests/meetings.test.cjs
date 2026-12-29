@@ -232,6 +232,71 @@ test("undo does not take back minutes that another meeting has claimed since", (
   assert.equal(book.idForPath(first.path), other.id);
 });
 
+/** Projects by name, with other names, sector and subsector where they matter. */
+function projects(w, list) {
+  const all = list.map(([name, extra]) => ({ key: name, name, aliases: [], sector: "", subsector: "", notes: [], ...extra }));
+  Object.assign(w.engine, { getAllCompanies: () => all, getCompany: key => all.find(c => c.key === key) });
+}
+const named = (w, titles, start = "2026-12-22 10:00") => {
+  const events = titles.map(title => meeting(title, start));
+  w.open().apply(events, w.engine, NOW);
+  return events.map(e => e.matchedCompany?.key);
+};
+
+test("a meeting named by the beginning of just one project's name belongs to it", () => {
+  const w = archive();
+  projects(w, [["青禾生物科技"], ["北辰光电", { aliases: ["极昼光子"] }], ["云岫算力"], ["云岫存储"], ["海若机器人"], ["林夏机器"]]);
+  const right = { "青禾 沟通": "青禾生物科技", "青禾交流会": "青禾生物科技", "光电 论坛": undefined, "【线上】青禾生物-融资交流": "青禾生物科技", "极昼&财务顾问": "北辰光电", "与 青禾、极昼 开会": undefined, "云岫 拜访": undefined, "机器 展会": undefined };
+  assert.deepEqual(named(w, Object.keys(right)), Object.values(right));
+  assert.deepEqual(named(w, ["青禾苗圃", "看青禾", "青", "Qinghe 沟通"]), [undefined, undefined, undefined, undefined], "part of another word is no name");
+});
+
+test("a short name is what stands before the trade in a project's name, and nothing else", () => {
+  const w = archive();
+  projects(w, [["青禾生物科技股份有限公司"], ["远岸新材"], ["极昼"], ["大连云帆材料"], ["储能网联"], ["机器人工场"], ["具身智能装备"], ["昆山机电"], ["无锡市机电"], ["云岫算力"], ["林夏纪元"], ["光子聚变"], ["辰能源"],
+    ["海若机器人 Hairuo Robotics"], ["青黛新材料（B 轮）"], ["墨川药业-二期"], ["德国精密制造"], ["亦庄光学设备"], ["远光纪元", { aliases: ["新远光电"] }], ["投资咨询"]]);
+  const right = { "青禾 沟通": "青禾生物科技股份有限公司", "远岸 交流": "远岸新材", "极昼 开会": "极昼", "大连云帆 拜访": "大连云帆材料",
+    "海若 访谈": "海若机器人 Hairuo Robotics", "青黛 电话": "青黛新材料（B 轮）", "墨川 拜访": "墨川药业-二期" }; // what follows the name itself does not count
+  assert.deepEqual(named(w, Object.keys(right)), Object.values(right));
+  const wrong = ["储能 专家访谈", "机器人 行业交流", "具身智能 论坛", "光子 专家访谈", // a field
+    "大连 出差", "昆山 看厂房", "无锡市 考察", "德国 出差", "亦庄 考察", // a place
+    "远岸资本 交流", "远岸基金 沟通", "远岸投资 拜访", // a fund of that name is somebody else
+    "林夏 沟通", // a person, and nothing in the project's name says that it is a company
+    "远光 讨论", // the name goes on, and in the other name it is the middle
+    "投资 周会", // money
+    "辰 讨论"]; // one letter is no name
+  assert.deepEqual(named(w, wrong), wrong.map(() => undefined));
+});
+
+test("a place, a field and a name that is everywhere point to no project", () => {
+  const titles = ["甲", "乙", "丙"].map(key => own(`远山与${key}交流`, "2026-01-05", { companyKey: key }));
+  const w = archive({ notes: titles });
+  projects(w, [["深圳云图"], ["数字孪生科技", { sector: "新能源", subsector: "数字孪生" }], ["远山控股"], ["青禾生物科技"]]);
+  assert.deepEqual(named(w, ["深圳 拜访", "数字孪生 专家访谈", "远山 会议"]), [undefined, undefined, undefined]);
+  assert.deepEqual(named(w, ["青禾 X 远山"]), ["青禾生物科技"], "the reader's own firm does not get in the way");
+  assert.deepEqual(named(w, ["浦东T1-青禾-某某航空XY5185|21:05起飞"]), [undefined], "an airport can be called like a project");
+});
+
+test("a short name neither beats what is known better nor turns a private entry into work", () => {
+  const w = archive({ notes: [own("交流", "2026-12-17", { companyKey: "云岫算力" })] }), book = w.open();
+  projects(w, [["青禾生物科技"], ["云岫算力"], ["北辰光电"]]);
+  const full = meeting("青禾 北辰光电", "2026-12-22 10:00", { company: "北辰光电" }), linked = meeting("青禾 沟通", "2026-12-17 10:00"), home = meeting("青禾 沟通", "2026-12-22 10:00", { isWorkMeeting: false });
+  book.apply([full, linked, home], w.engine, NOW);
+  assert.deepEqual([full, linked, home].map(e => e.matchedCompany?.key), ["北辰光电", "青禾生物科技", undefined]);
+  book.decide(linked, "Notes/交流.md", w.engine);
+  book.apply([linked], w.engine, NOW);
+  assert.equal(linked.matchedCompany.key, "云岫算力", "the minutes say whose meeting it was");
+  // A new project with the same beginning makes the short name unclear, and nothing of the guess stays behind.
+  const open = meeting("青禾 财务", "2026-12-22 10:00");
+  book.apply([open], w.engine, NOW);
+  assert.equal(open.matchedCompany.key, "青禾生物科技");
+  projects(w, [["青禾生物科技"], ["青禾农业"]]);
+  book.restoreSource([open], w.engine);
+  assert.equal(open.matchedCompany, null);
+  book.apply([open], w.engine, NOW);
+  assert.equal(open.matchedCompany, null);
+});
+
 test("an undecided meeting stays past the weekly window, without raising anything older than the upgrade week", () => {
   const w = archive(), day = offset => new Date(NOW + offset * DAY);
   const text = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} 10:00`;
@@ -266,6 +331,39 @@ async function calendar(rows, { fail } = {}) {
   const result = await api.fetchMacCalendarEvents({ getAllCompanies: () => [] }, 21, 14);
   return { ...result, sql };
 }
+/** A calendar store with the columns that are read, so that the query itself runs. */
+async function invitations(items) {
+  const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync(":memory:"), start = Math.floor(Date.now() / 1000) - APPLE + 3600;
+  db.exec(`CREATE TABLE Calendar (title, color); INSERT INTO Calendar VALUES ('工作', '#123456'); CREATE TABLE Location (title);
+    CREATE TABLE CalendarItem (UUID, unique_identifier, orig_item_id, orig_date, has_recurrences, recurrence_set, calendar_id, summary, all_day, location_id, description);
+    CREATE TABLE OccurrenceCache (event_id, calendar_id, occurrence_date, occurrence_start_date, occurrence_end_date);`);
+  items.forEach(({ title, place = "", body = "" }, i) => {
+    db.prepare("INSERT INTO Location VALUES (?)").run(place);
+    db.prepare("INSERT INTO CalendarItem VALUES (?, ?, 0, NULL, 0, 0, 1, ?, 0, ?, ?)").run(`U-${i}`, `I-${i}`, title, i + 1, body);
+    db.prepare("INSERT INTO OccurrenceCache VALUES (?, 1, ?, ?, ?)").run(i + 1, start + i * 60, start + i * 60, start + 3600);
+  });
+  let seen;
+  const execFile = (_bin, args, options, done) => { seen = { sql: args.at(-1), options }; done(null, JSON.stringify(db.prepare(args.at(-1)).all()), ""); };
+  const api = load(["calendarService"], { platform: mac, natives: { child_process: { execFile }, os: { homedir: () => "/home" }, path: require("node:path") } });
+  const { events, error } = await api.fetchMacCalendarEvents({ getAllCompanies: () => [] }, 21, 14);
+  assert.equal(error, null);
+  return { ...seen, of: title => events.find(e => e.summary === title) };
+}
+test("the link of a call is found at the end of a long invitation too, and never in half", async () => {
+  const link = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0", other = "https://zoom.us/j/123456789";
+  const { of, sql, options } = await invitations([
+    { title: "短", body: `会议链接 ${link}` },
+    { title: "长", body: `${"转发的往来邮件。\n".repeat(1100)}${link}` },
+    { title: "跨过第五百字", body: `${"议".repeat(480)} ${link}` },
+    { title: "地点优先", place: other, body: link },
+    { title: "没有", body: "参见 https://example.com/agenda" },
+  ]);
+  assert.deepEqual(["短", "长", "跨过第五百字", "地点优先", "没有"].map(title => of(title).meetingUrl), [link, link, link, other, ""]);
+  assert.ok(of("长").notes.length <= 500, "the text itself is not kept");
+  const rows = Number(/LIMIT (\d+)/.exec(sql)[1]), letters = Number(/description, ''\), 1, (\d+)/.exec(sql)[1]);
+  assert.ok(options.maxBuffer >= rows * letters * 4, "even a store full of long invitations fits, or there would be no calendar at all");
+});
+
 test("a call across midnight is one meeting, and separate occurrences stay separate", async () => {
   const start = Math.floor(NOW / 1000) - APPLE - 5 * 86400;
   const { events } = await calendar([row(7, start, { occurrence: start + 1800 }), row(7, start), row(8, start, { has_recurrences: 1 }),

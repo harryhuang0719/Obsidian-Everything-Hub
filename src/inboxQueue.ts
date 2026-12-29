@@ -1,12 +1,17 @@
-import type { App } from "obsidian";
+import { parseLinktext, type App } from "obsidian";
+import { hourMinute } from "./calendarDay";
 import type { PendingInboxItem, VaultIndexEngine } from "./indexEngine";
+import { availableMeetingNote, MIRROR } from "./minutesRules";
 import { storeLocal } from "./runtime";
+import { localDay } from "./ui";
 
 const KEY = "cdh-deal-hub:inbox-dismissed:v1";
 const TIDY = 2000; // from here on, entries of files that have left the queue are dropped
 const SMALL = 1024;
 const FILED = /\/_?(?:processed|done|已处理|已归档)\//i;
 const FAILED = /\/_?failed\//i;
+/** Properties that say where a note comes from: source, source_file, recording and the like. */
+const ORIGIN = /^(?:source|recording|audio|original|原件|来源|录音)/i;
 
 /** Files that still need someone. A workflow moves finished originals into a processed
  * folder and leaves failures below it. The mail scan writes its reports next to them. */
@@ -35,17 +40,29 @@ export function noBody(text: string): string {
   return failed ? "转写失败，没有正文" : template ? "模板没有填写" : "没有正文";
 }
 
+/** The whole path on its own: "1. Inbox/a.doc" is neither in "1. Inbox/a.docx" nor in "CDH Team/1. Inbox/a.doc". */
+function names(text: string, path: string): boolean {
+  for (let i = text.indexOf(path); i >= 0; i = text.indexOf(path, i + 1)) {
+    if (!/[\p{L}\p{N}_./\\-]/u.test(text[i - 1] ?? "") && !/^(?:[\p{L}\p{N}_-]|\.[\p{L}\p{N}])/u.test(text.slice(i + path.length))) return true;
+  }
+  return false;
+}
+
 interface Dismissed { mtime: number; size: number }
 type Version = Pick<PendingInboxItem, "path" | "mtime" | "size">;
+const versionOf = ({ path, mtime, size }: Version) => `${mtime}:${size}:${path}`;
 export interface DismissBatch { items: Version[]; skipped: number }
+/** Why there is nothing to file in this version of a file. */
+export type NoBody = (item: Version) => string | undefined;
 
 /** Which waiting files this device no longer wants to be shown. The files stay where they are. */
 export class InboxQueue {
   private hidden: Record<string, Dismissed>;
   private source?: readonly PendingInboxItem[];
   private shown: readonly PendingInboxItem[] = [];
+  private readonly given = new Map<string, number>();
 
-  constructor(private app: App, private engine: Pick<VaultIndexEngine, "getPendingInboxItems">) {
+  constructor(private app: App, private engine: Pick<VaultIndexEngine, "getPendingInboxItems" | "getAllNotes">) {
     this.hidden = Object.assign(Object.create(null), app.loadLocalStorage?.(KEY));
   }
 
@@ -71,12 +88,23 @@ export class InboxQueue {
     this.source = undefined;
   }
 
+  /** Those that are still waiting the way they were shown. */
+  current(items: readonly Version[]): PendingInboxItem[] {
+    const shown = new Set(items.map(versionOf));
+    return this.pending.filter(item => shown.has(versionOf(item)));
+  }
+
+  /** Remembers that files went to the assistant. They keep waiting until they have been filed. */
+  hand(items: readonly Version[], now = Date.now()): void { for (const item of items) this.given.set(versionOf(item), now); }
+  handed(item: Version): string {
+    const at = this.given.get(versionOf(item));
+    if (at === undefined) return "";
+    const day = localDay(new Date(at));
+    return `${day === localDay() ? "" : `${day.slice(5)} `}${hourMinute(at)} 已交给助手`;
+  }
+
   dismiss(items: readonly Version[]): DismissBatch {
-    const current = new Map(this.pending.map(item => [item.path, item]));
-    const done = items.filter(item => {
-      const live = current.get(item.path);
-      return live?.mtime === item.mtime && live.size === item.size;
-    }).map(({ path, mtime, size }) => ({ path, mtime, size }));
+    const done = this.current(items).map(({ path, mtime, size }) => ({ path, mtime, size }));
     if (done.length) {
       const next: Record<string, Dismissed> = Object.assign(Object.create(null), this.hidden);
       for (const { path, mtime, size } of done) next[path] = { mtime, size };
@@ -100,8 +128,8 @@ export class InboxQueue {
 
   /** Files that changed or left the queue since then no longer depend on this batch. */
   restore(batch: DismissBatch): number {
-    const live = new Set(this.engine.getPendingInboxItems().map(item => `${item.mtime}:${item.size}:${item.path}`));
-    return this.show(batch.items.filter(item => live.has(`${item.mtime}:${item.size}:${item.path}`)));
+    const live = new Set(this.engine.getPendingInboxItems().map(versionOf));
+    return this.show(batch.items.filter(item => live.has(versionOf(item))));
   }
 
   restoreAll(): number { return this.show(this.engine.getPendingInboxItems()); }
@@ -119,18 +147,38 @@ export class InboxQueue {
     catch { this.hidden = next; this.source = undefined; } // still right for this session
   }
 
-  /** Path and reason. Opens only small text files, so nothing large is fetched from the cloud. */
-  async empties(): Promise<Map<string, string>> {
+  /** Path and reason for waiting files that a filed note names as its source, by the whole path or with a link. */
+  filed(): Map<string, string> {
+    const { pending, app: { metadataCache } } = this, found = new Map<string, string>();
+    if (!pending.length) return found;
+    for (const note of this.engine.getAllNotes()) {
+      // A mirrored note means the files in the team's own inbox.
+      const cache = availableMeetingNote(note) && !note.path.startsWith(MIRROR) ? metadataCache.getCache(note.path) : null;
+      if (!cache?.frontmatter) continue;
+      const linked = new Set(cache.frontmatterLinks?.filter(({ key }) => ORIGIN.test(key)).map(({ link }) => metadataCache.getFirstLinkpathDest(parseLinktext(link).path, note.path)?.path));
+      const text = Object.entries(cache.frontmatter).filter(([key]) => ORIGIN.test(key)).map(([, value]) => value).join("\n");
+      if (!text) continue;
+      for (const { path, mtime } of pending) {
+        // What came in after the note has only taken the place of the file it means.
+        if (mtime <= note.mtime && !found.has(path) && (linked.has(path) || names(text, path))) found.set(path, `《${note.title}》已注明来源`);
+      }
+    }
+    return found;
+  }
+
+  /** Opens only small text files, so nothing large is fetched from the cloud. */
+  async empties(): Promise<NoBody> {
     const found = new Map<string, string>();
-    for (const { path, ext, size } of this.pending) {
+    for (const item of this.pending) {
+      const { path, ext, size } = item;
       if (size > SMALL || (ext !== "md" && ext !== "txt")) continue;
       const file = this.app.vault.getFileByPath(path);
       if (!file) continue;
       try {
         const reason = noBody(await this.app.vault.cachedRead(file));
-        if (reason) found.set(path, reason);
+        if (reason) found.set(versionOf(item), reason);
       } catch { /* unreadable is not the same as empty */ }
     }
-    return found;
+    return item => found.get(versionOf(item));
   }
 }

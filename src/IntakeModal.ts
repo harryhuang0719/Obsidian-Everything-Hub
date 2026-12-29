@@ -1,5 +1,7 @@
 import { App, Modal, Notice, normalizePath, setIcon } from "obsidian";
-import { AiAssistantTarget, buildArchivalPrompt, sendPromptToAssistant } from "./claudianBridge";
+import { hourMinute } from "./calendarDay";
+import { AiAssistantTarget, buildArchivalPrompt, installedAssistant } from "./claudianBridge";
+import { giveTask } from "./clearing";
 import type CdhDealHubPlugin from "./main";
 import { formatFileSize, localDay } from "./ui";
 import { addPasteButton, watchMobileEditing } from "./mobileEditing";
@@ -118,6 +120,7 @@ export class IntakeForm {
       });
       target.createEl("option", { value: "claudian", text: "Claudian" });
       target.createEl("option", { value: "codex", text: "Codex Panel" });
+      target.value = installedAssistant(app);
     }
     const { team: shared, owner } = plugin.profile;
     root.createDiv({
@@ -293,7 +296,7 @@ export class IntakeForm {
       root.inert = true;
       root.setAttribute("aria-busy", "true");
       feedback.setText("正在保存原件…");
-      let prompt = "";
+      let prompt = "", saved: string[] = [];
       try {
         await ensureFolder(app, INBOX);
         // Checkpoint each successful write. On retry create only the missing files.
@@ -312,8 +315,9 @@ export class IntakeForm {
           // A calendar hint helps identify the editor. It isn't part of the user's mobile submission.
           const title = mobile ? "移动速记" : shared ? "" : prefill.titleHint;
           const label = portableName(name || title || "会议速记");
-          const suffix = mobile ? `_${uniqueId().slice(0, 12)}` : "";
-          const dest = uniquePath(app, `${INBOX}/${day}_${label}${suffix}_待归档.md`);
+          // No later memo may take this path over. A filed note can name it as its source.
+          const suffix = mobile ? uniqueId().slice(0, 12) : hourMinute(Date.now()).replace(":", "");
+          const dest = uniquePath(app, `${INBOX}/${day}_${label}_${suffix}_待归档.md`);
           const md = [
             "---", `date: ${JSON.stringify(day)}`,
             ...(name ? [`company: ${JSON.stringify(name)}`] : []),
@@ -333,7 +337,7 @@ export class IntakeForm {
           });
         }
         new Notice(`已保存 ${this.written.length} 项到 ${INBOX}`);
-        this.written.length = 0;
+        saved = this.written.splice(0);
         paste.value = company.value = extra.value = "";
         date.value = localDay();
         details.open = false;
@@ -353,7 +357,10 @@ export class IntakeForm {
         renderFileChips();
       }
       if (!this.disposed) onSaved();
-      if (prompt && assistant) await sendPromptToAssistant(app, prompt, assistant);
+      if (prompt && assistant) await giveTask(plugin, prompt, saved.flatMap(path => {
+        const stat = app.vault.getFileByPath(path)?.stat;
+        return stat ? { path, mtime: stat.mtime, size: stat.size } : [];
+      }), assistant);
     };
     inbox.addEventListener("click", () => void save(false));
     const target = this.assistant;

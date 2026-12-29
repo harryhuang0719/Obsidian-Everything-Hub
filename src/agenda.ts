@@ -167,7 +167,7 @@ export function renderCalendarDay(main: HTMLElement, side: HTMLElement, plugin: 
     if (event === lead) toggle.addClass("is-leading");
     toggle.createSpan({ cls: "cdh-line-title", text: event.summary });
     const stage = event.review?.state === "linked" ? "已关联纪要" : event.review?.state === "skipped" ? "无需归档" :
-      pendingMeeting(event) ? "待核对纪要" : event.isPast ? "已结束" : event.startMs <= now ? "进行中" : "";
+      pendingMeeting(event) ? event.review?.waiting ? "等纪要" : "待核对纪要" : event.isPast ? "已结束" : event.startMs <= now ? "进行中" : "";
     const context = [event.matchedCompany?.name || (missingProject(event) ? "待关联项目" : ""), stage].filter(Boolean).join(" · ");
     if (context) toggle.createSpan({ cls: "cdh-muted-text", text: context });
     toggle.addEventListener("click", () => choose(toggle, event));

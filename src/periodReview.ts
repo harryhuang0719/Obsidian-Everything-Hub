@@ -1,5 +1,5 @@
 import type CdhDealHubPlugin from "./main";
-import { pendingMeeting } from "./meetingArchive";
+import { owedMeeting } from "./meetingArchive";
 import { getStageMeta } from "./types";
 import { localDay } from "./ui";
 import { compareActions, type FollowUp } from "./workflow";
@@ -127,7 +127,7 @@ export function collectReview(plugin: CdhDealHubPlugin, window: ReviewWindow): P
   // Never hold old event objects (including notes, credentials and project indexes) across refreshes.
   const calendar = plugin.feed.available && !plugin.calendarData.error && !!(plugin.calendarData.fetchedAt || plugin.calendarData.events.length);
   if (calendar) for (const event of plugin.calendarData.events) {
-    if (inPeriod(event.startMs) && pendingMeeting(event)) {
+    if (inPeriod(event.startMs) && owedMeeting(event)) {
       meetings.push({ id: event.id, time: event.startMs, candidate: event.review?.state === "candidate" });
     }
   }

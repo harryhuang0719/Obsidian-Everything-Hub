@@ -1,4 +1,4 @@
-import { Platform } from "obsidian";
+import { Platform, type App } from "obsidian";
 
 // iPadOS can also report macOS. Native imports belong behind both checks.
 export const mobile = Platform.isMobileApp || Platform.isMobile;
@@ -8,8 +8,19 @@ export const PROJECT_IMAGES: ReadonlySet<string> = new Set(["png", "jpg", "jpeg"
 export const DASHBOARD_ROOT = "2. Deal Dashboard/";
 export const PERSONAL_DIR = "00-System/DealHub";
 export const TEAM_SYNC_PATH = /^(?:CDH Team\/)?[1-9]0-[^/]+\/Hub Mobile\//;
+/** Both names: the system may speak English while the hub speaks Chinese. */
+export const CALENDAR_PRIVACY = "「系统设置 → 隐私与安全（Privacy & Security）→ 完全磁盘访问权限（Full Disk Access）」";
+export const NOTIFICATION_PRIVACY = "「系统设置 → 通知（Notifications）→ Obsidian」";
 export const modKey = Platform.isMacOS || Platform.isIosApp ? "⌘" : "Ctrl";
 export const shortcut = (key: string) => modKey === "⌘" ? `⌘⇧${key}` : `Ctrl+Shift+${key}`;
+
+/** The host drops a write that does not fit without an error, so only reading it back proves it. */
+export function storeLocal(app: App, key: string, value: unknown): boolean {
+  try {
+    app.saveLocalStorage(key, value);
+    return JSON.stringify(app.loadLocalStorage(key)) === JSON.stringify(value);
+  } catch { return false; }
+}
 
 /** Preserve the extension when shortening a camera filename or a pasted
  * heading. The date/ID prefix also prevents Windows device-name collisions. */

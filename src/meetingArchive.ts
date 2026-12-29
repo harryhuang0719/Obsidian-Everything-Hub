@@ -1,5 +1,6 @@
 import { Modal, Notice, TFile, setIcon } from "obsidian";
-import { MeetingLedger } from "./meetingLedger";
+import { MeetingLedger, type DecisionChange } from "./meetingLedger";
+import { availableMeetingNote, commonNames, planMeetings, suggestMinutes, type MeetingPlan, type Suggestion } from "./minutesRules";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
@@ -8,55 +9,34 @@ import { localDay } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
 import { nextDay } from "./workflow";
 
-interface Suggestion { path: string; reason: string; score: number }
+export { availableMeetingNote, suggestMinutes } from "./minutesRules";
+
+const DAY = 86400_000;
+const SINCE = "cdh-deal-hub:meeting-since:v1";
 export interface MeetingReview {
   state: "pending" | "candidate" | "linked" | "skipped";
   path?: string;
   candidates: Suggestion[];
+  waiting?: boolean; // ended less than two days ago and nothing has been filed
+  moved?: boolean; // decided for another day
 }
-const MEETING_TITLE = /纪要|路演|交流|会议|访谈|拜访|复盘|meeting|minutes|interview|\bcall\b/i;
+/** `mtime` is the version of the note that was on screen. */
+export interface MeetingDecision { event: CalendarEventItem; path: string | null; mtime?: number }
+export interface MeetingBatch { changes: DecisionChange[]; failed: { event: CalendarEventItem; reason: string }[] }
 
 export function pendingMeeting(event: CalendarEventItem): boolean {
   return event.review?.state === "pending" || event.review?.state === "candidate";
 }
 
-export function reviewLabel(state: MeetingReview["state"]): string {
-  return { pending: "待归档", candidate: "待核对", linked: "已关联", skipped: "无需归档" }[state];
+/** Undecided, and late enough for someone to act on. */
+export function owedMeeting(event: CalendarEventItem): boolean {
+  return pendingMeeting(event) && !event.review?.waiting;
 }
 
-export function availableMeetingNote(note: NoteRecord): boolean {
-  return !note.isIndexOrUtility && !note.path.startsWith("1. Inbox/") &&
-    !note.path.startsWith("Recording/") && note.stageNote !== "intake-pending";
-}
-
-function distinctiveWords(title: string): string[] {
-  return title.normalize("NFKC").toLowerCase()
-    .replace(/路演|交流|会议|访谈|拜访|投资|项目|纪要|复盘|电话|线上|线下|客户|专家|\b(?:cdh|meeting|call|zoom|teams|interview|minutes)\b/g, " ")
-    .split(/[^\p{L}\p{N}]+/u).filter(word => word.length >= 2 && !/^\d+$/.test(word));
-}
-
-/** Only offer evidence. Neither an inferred project nor a matching date constitutes confirmation. */
-export function suggestMinutes(event: CalendarEventItem, notes: readonly NoteRecord[], claimed: ReadonlySet<string>): Suggestion[] {
-  const before = nextDay(event.dateStr, -1);
-  const after = nextDay(event.dateStr);
-  const words = distinctiveWords(event.summary);
-  const results: Suggestion[] = [];
-  for (const n of notes) {
-    if (!availableMeetingNote(n) || claimed.has(n.path) || !n.hasExplicitDate || n.date < before || n.date > after) continue;
-    const same = !!event.matchedCompany && n.companyKey === event.matchedCompany.key;
-    if (event.matchedCompany && n.companyKey && !same) continue;
-    if (["bp", "email", "research"].includes(n.docType)) continue;
-    if (n.docType !== "meeting" && n.docType !== "expert" && n.docType !== "dd" && !MEETING_TITLE.test(n.title)) continue;
-    const sameDay = n.date === event.dateStr;
-    const text = n.title.normalize("NFKC").toLowerCase();
-    const company = event.matchedCompany?.name.toLowerCase();
-    const topic = words.some(word => word !== company && text.includes(word));
-    if (!same && (!sameDay || !topic)) continue;
-    if (!sameDay && !topic) continue;
-    results.push({ path: n.path, score: (sameDay ? 4 : 0) + (same ? 2 : 0) + Number(topic),
-      reason: [sameDay ? "同日" : "相邻日", same && "同项目", topic && "主题相近"].filter(Boolean).join(" · ") });
-  }
-  return results.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path)).slice(0, 4);
+export function reviewLabel({ state, waiting, moved }: MeetingReview): string {
+  if (waiting) return "等纪要";
+  const label = { pending: "待归档", candidate: "待核对", linked: "已关联", skipped: "无需归档" }[state];
+  return moved ? `改期后${label}` : label;
 }
 
 /** Decisions belong to one occurrence and one vault. Calendar itself is always read-only. */
@@ -75,11 +55,33 @@ export class MeetingArchive extends MeetingLedger {
     }
   }
 
-  apply(events: CalendarEventItem[], engine: VaultIndexEngine): void {
+  private common?: { notes: number; test: (name: string) => boolean };
+
+  private commonName(engine: VaultIndexEngine, all: readonly NoteRecord[]) {
+    // A few new notes cannot change much. Read every title again only after the vault has grown.
+    if (!this.common || Math.abs(this.common.notes - all.length) > 50) {
+      this.common = { notes: all.length, test: commonNames(() => engine.getAllNotes()) };
+    }
+    return this.common.test;
+  }
+
+  private takenNotes(engine: VaultIndexEngine): NoteRecord[] {
+    return Array.from(this.paths.keys(), path => engine.getNote(path)).filter((note): note is NoteRecord => !!note);
+  }
+
+  apply(events: CalendarEventItem[], engine: VaultIndexEngine, now = Date.now()): void {
     if (!events.length) return;
     this.updateTimes(events);
     let recent: NoteRecord[] | undefined;
-    let claimed: Set<string> | undefined;
+    let claimed!: Set<string>;
+    let common!: (name: string) => boolean;
+    const evidence = (event: CalendarEventItem) => {
+      if (recent) return recent;
+      const cutoff = nextDay(event.dateStr, -1), all = engine.getAllNotes();
+      common = this.commonName(engine, all);
+      claimed = new Set(this.paths.keys());
+      return recent = all.filter(n => n.hasExplicitDate && n.date >= cutoff && availableMeetingNote(n));
+    };
     for (const event of events) {
       if (event.isHoliday || event.allDay || event.archived) continue;
       const record = this.records[event.id];
@@ -91,22 +93,43 @@ export class MeetingArchive extends MeetingLedger {
       const key = linked?.companyKey || binding?.key || (record?.path && record.key) || source.key;
       event.matchedCompany = key ? engine.getCompany(key) ?? null : null;
       event.isWorkMeeting = !!(source.work || binding || record?.path);
-      if (record?.path && (linked || (!note && this.app.vault.getFileByPath(record.path)))) {
-        event.review = { state: "linked", path: record.path, candidates: [] };
+      const exists = !!record?.path && (!!linked || (!note && !!this.app.vault.getFileByPath(record.path)));
+      const moved = event.isPast && this.rescheduled(event, record);
+      if (exists && !moved) {
+        event.review = { state: "linked", path: record!.path!, candidates: [] };
       } else if (!event.isPast || !event.isWorkMeeting) {
         event.review = null;
-      } else if (record?.path === null) {
+      } else if (record?.path === null && !moved &&
+          !(record.recheck && suggestMinutes(event, evidence(event), claimed, common).length)) {
         event.review = { state: "skipped", candidates: [] };
       } else {
-        if (!recent) {
-          const cutoff = nextDay(event.dateStr, -1);
-          recent = engine.getAllNotes().filter(n => n.hasExplicitDate && n.date >= cutoff && availableMeetingNote(n));
-          claimed = new Set(this.paths.keys());
-        }
-        const candidates = suggestMinutes(event, recent, claimed!);
+        const candidates = suggestMinutes(event, evidence(event), claimed, common);
+        if (moved && exists) candidates.push({ path: record!.path!, reason: "改期前已关联", score: 0 });
         event.review = { state: candidates.length ? "candidate" : "pending", candidates };
+        if (moved) event.review.moved = true;
+        if (!candidates.length && now - event.endMs < 2 * DAY) event.review.waiting = true;
       }
     }
+  }
+
+  /** The week view ends after seven days. A meeting that nobody has decided on stays for three weeks,
+   * starting from what was on screen when this rule arrived, so no old pile appears at once. */
+  keepOpen(events: CalendarEventItem[], engine: VaultIndexEngine, now = Date.now()): CalendarEventItem[] {
+    this.apply(events, engine, now);
+    let since = this.app.loadLocalStorage?.(SINCE);
+    if (typeof since !== "number") {
+      since = new Date(now - 7 * DAY).setHours(0, 0, 0, 0);
+      this.app.saveLocalStorage(SINCE, since);
+    }
+    return events.filter(event => event.startMs >= now - 7 * DAY || (event.startMs >= since && pendingMeeting(event)));
+  }
+
+  plan(events: readonly CalendarEventItem[], engine: VaultIndexEngine, detailed: boolean, now = Date.now()): MeetingPlan[] {
+    const open = events.filter(pendingMeeting);
+    if (!open.length) return [];
+    const all = engine.getAllNotes();
+    return planMeetings(open, all, now, { detailed, taken: this.takenNotes(engine), common: this.commonName(engine, all),
+      companies: engine.getAllCompanies() });
   }
 
   /** Only an explicit local link verifies an occurrence. A dated note has no time of day. */
@@ -146,15 +169,34 @@ export class MeetingArchive extends MeetingLedger {
     return { confirmed, inferred };
   }
 
+  private refusal(event: CalendarEventItem, path: string, engine: VaultIndexEngine): string {
+    const note = engine.getNote(path);
+    if (!note || !availableMeetingNote(note)) return "纪要不存在或仍在 Inbox，请选择已归档的笔记。";
+    return this.claimedElsewhere(event.id, path) ? "该笔记已关联另一场会议，请先解除原关联。" : "";
+  }
+
   decide(event: CalendarEventItem, path: string | null | undefined, engine: VaultIndexEngine): void {
     if (!event.review) throw new Error("该日程不需要归档。");
-    const note = path ? engine.getNote(path) : undefined;
-    if (path) {
-      if (!note || !availableMeetingNote(note)) throw new Error("纪要不存在或仍在 Inbox，请选择已归档的笔记。");
-      if (this.claimedElsewhere(event.id, path)) throw new Error("该笔记已关联另一场会议，请先解除原关联。");
-    }
-    this.link(event, path, note?.companyKey);
+    const reason = path && this.refusal(event, path, engine);
+    if (reason) throw new Error(reason);
+    this.changeMany([{ event, edit: this.decision(event, path, path ? engine.getNote(path)?.companyKey : undefined) }]);
   }
+
+  /** One confirmation over many meetings and one write. A row that no longer fits is left alone and explained. */
+  decideMany(decisions: readonly MeetingDecision[], engine: VaultIndexEngine): MeetingBatch {
+    const failed: MeetingBatch["failed"] = [], used = new Set<string>();
+    const edits = decisions.flatMap(({ event, path, mtime }) => {
+      const reason = !pendingMeeting(event) ? "这场会议已经处理过。" : !path ? "" :
+        used.has(path) ? "同一篇纪要不能关联两场会议。" : this.refusal(event, path, engine) ||
+        (engine.getNote(path)?.mtime !== mtime || !this.app.vault.getFileByPath(path) ? "纪要刚被移动、删除或修改过，请重新核对。" : "");
+      if (reason) { failed.push({ event, reason }); return []; }
+      if (path) used.add(path);
+      return [{ event, edit: this.decision(event, path, path ? engine.getNote(path)?.companyKey : undefined, path === null) }];
+    });
+    return { changes: edits.length ? this.changeMany(edits) : [], failed };
+  }
+
+  undoMany(batch: MeetingBatch): number { return this.restore(batch.changes); }
 }
 
 /** A sync can replace objects, and the meeting can end before the next calendar refresh. */
@@ -213,7 +255,7 @@ export function chooseMeetingProject(host: HTMLElement, engine: VaultIndexEngine
 export class MeetingReviewModal extends Modal {
   private stopEditing?: () => void;
   constructor(private plugin: CdhDealHubPlugin, private event: CalendarEventItem,
-    private onFollowUp?: (key: string, event: CalendarEventItem) => void, private projectKey?: string) { super(plugin.app); }
+    private onFollowUp?: (key: string, event: CalendarEventItem) => void, private projectKey?: string, private closed?: () => void) { super(plugin.app); }
 
   onOpen(): void {
     this.contentEl.addClass("cdh-intake-modal", "cdh-review-modal");
@@ -233,7 +275,7 @@ export class MeetingReviewModal extends Modal {
     }
     const review = event.review;
     root.createDiv({ cls: "cdh-fb-title", text: event.summary });
-    root.createDiv({ cls: "cdh-muted-text", text: [event.dateStr, event.startTime && `${event.startTime}–${event.endTime}`, reviewLabel(review.state)].filter(Boolean).join(" · ") });
+    root.createDiv({ cls: "cdh-muted-text", text: [event.dateStr, event.startTime && `${event.startTime}–${event.endTime}`, reviewLabel(review)].filter(Boolean).join(" · ") });
     const feedback = root.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });
     const latest = () => {
       const current = currentMeeting(plugin, event);
@@ -364,5 +406,6 @@ export class MeetingReviewModal extends Modal {
   onClose(): void {
     this.stopEditing?.();
     this.contentEl.empty();
+    this.closed?.();
   }
 }

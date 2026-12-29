@@ -17,7 +17,10 @@ interface Decision {
   end?: number;
   series?: string;
   legacy?: string;
+  decided?: number; // start of the occurrence that path was decided for
+  recheck?: boolean; // skipped in a batch: late minutes may reopen it
 }
+export interface DecisionChange { id: string; before?: Decision; after?: Decision }
 interface Saved { records: Record<string, Decision>; series: Record<string, string> }
 
 function validPath(path: string) {
@@ -75,11 +78,38 @@ export class MeetingLedger {
   }
 
   private change(event: Meeting, edit: Partial<Decision>, series = this.series): void {
+    this.changeMany([{ event, edit }], series);
+  }
+
+  protected changeMany(edits: readonly { event: Meeting; edit: Partial<Decision> }[], series = this.series): DecisionChange[] {
     const records: Record<string, Decision> = Object.assign(Object.create(null), this.records);
-    records[event.id] = { ...stamp(event, this.records[event.id]), ...edit };
-    const item = records[event.id];
-    if (!item.project && !item.action && item.path === undefined && !(item.series && series[item.series])) delete records[event.id];
+    for (const { event, edit } of edits) {
+      const item = { ...stamp(event, records[event.id]), ...edit };
+      if (!item.project && !item.action && item.path === undefined && !(item.series && series[item.series])) delete records[event.id];
+      else records[event.id] = item;
+    }
+    const changes = edits.map(({ event: { id } }) => ({ id, before: this.records[id], after: records[id] }));
     this.save(records, series);
+    return changes;
+  }
+
+  /** Puts back only what nobody has touched since. Returns how many. */
+  protected restore(changes: readonly DecisionChange[]): number {
+    const records: Record<string, Decision> = Object.assign(Object.create(null), this.records);
+    let count = 0;
+    for (const { id, before, after } of changes) {
+      if (JSON.stringify(records[id]) !== JSON.stringify(after) || (before?.path && this.claimedElsewhere(id, before.path))) continue;
+      if (before) records[id] = before;
+      else delete records[id];
+      count++;
+    }
+    if (count) this.save(records);
+    return count;
+  }
+
+  /** The same calendar entry can be moved to another day and held again. */
+  protected rescheduled(event: Meeting, record: Decision | undefined): boolean {
+    return !!record?.decided && record.path !== undefined && localDay(new Date(record.decided)) !== event.dateStr;
   }
 
   // Migrate only an exact old occurrence; rescheduled meetings keep canonical
@@ -130,11 +160,12 @@ export class MeetingLedger {
   }
 
   attachCreated(event: Meeting, key: string, path: string): void {
-    const current = this.records[event.id]?.path;
+    const record = this.records[event.id];
+    const current = this.rescheduled(event, record) ? undefined : record?.path;
     if (!validPath(path) || !this.app.vault.getFileByPath(path) || (current && current !== path) || this.claimedElsewhere(event.id, path)) {
       throw new Error("会议或纪要已变化，请从简报重新关联。");
     }
-    this.change(event, { key, path });
+    this.change(event, { key, path, decided: event.startMs, recheck: undefined });
   }
 
   sameOccurrence(event: Meeting, id: string): boolean {
@@ -147,10 +178,22 @@ export class MeetingLedger {
     return !!owner && owner !== id;
   }
 
-  protected link(event: Meeting, path: string | null | undefined, key: string | undefined): void {
+  protected decision(event: Meeting, path: string | null | undefined, key: string | undefined, recheck?: boolean): Partial<Decision> {
     const item = this.records[event.id];
     const project = key && item?.project && key !== item.project ? undefined : item?.project;
-    this.change(event, { path, project, key: key ?? item?.key ?? event.matchedCompany?.key });
+    return { path, project, key: key ?? item?.key ?? event.matchedCompany?.key,
+      decided: path === undefined ? undefined : event.startMs, recheck: recheck || undefined };
+  }
+
+  /** For a note that goes now: takes its link off. The result links it again in the place where it turns up, unless anything was decided since. */
+  release(path: string): (to: string) => void {
+    const id = this.paths.get(path);
+    this.movePath(path);
+    const left = id !== undefined && this.records[id];
+    return to => {
+      if (!left || this.records[id!] !== left || !validPath(to) || this.claimedElsewhere(id!, to)) return;
+      this.relocate(Object.assign(Object.create(null), this.records, { [id!]: { ...left, path: to } }) as Record<string, Decision>);
+    };
   }
 
   movePath(oldPath: string, path?: string): boolean {
@@ -161,15 +204,18 @@ export class MeetingLedger {
       if (!next) next = Object.assign(Object.create(null), this.records) as Record<string, Decision>;
       next[id] = { ...this.records[id], path: to && validPath(to) && !this.claimedElsewhere(id, to) ? to : undefined };
     }
-    if (!next) return false;
-    try { this.save(next); }
+    if (next) this.relocate(next);
+    return !!next;
+  }
+
+  private relocate(records: Record<string, Decision>): void {
+    try { this.save(records); }
     catch {
       // A deleted file must never resolve to an unrelated replacement in this session.
-      this.records = next;
+      this.records = records;
       this.index();
       new Notice("未能保存会议关联路径，请重新核对。");
     }
-    return true;
   }
 
   private historical(id: string, engine: VaultIndexEngine, now: number): Meeting | undefined {

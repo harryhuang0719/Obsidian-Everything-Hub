@@ -2,7 +2,7 @@ import { Modal, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import { CalendarAccess, calendarSource } from "./calendarAccess";
 import { devicePlatform, StagePairing } from "./deviceSettings";
-import { macCalendar, mobile } from "./runtime";
+import { CALENDAR_PRIVACY, macCalendar, mobile } from "./runtime";
 import { SetupPlan, type SetupResult } from "./setup";
 
 const reload = "请先保存草稿，在「设置 → 第三方插件」关闭再开启 CDH Deal Hub 一次。回到工作台点「继续设置」，或运行「快速设置与权限」。";
@@ -109,7 +109,7 @@ export class QuickSetup extends Modal {
     } else if (ready && !profile.personal) note("本机已有同步记录。请到「设备与同步」检查原连接，不要另建一组。");
     if (ready && macCalendar) {
       if (!feed.readsMac && feed.channel.enabled) note("已有日程通道需要检查。请在「日程配对」中处理原通道，再开启本机读取。");
-      else if (!feed.readsMac) read = row("读取本机日程", "只读此 Mac 的系统日历，不自动共享。读取受限时，检查「系统设置 → 隐私与安全性」。", "read");
+      else if (!feed.readsMac) read = row("读取本机日程", `只读此 Mac 的系统日历，不自动共享。读取受限时，请在${CALENDAR_PRIVACY}中允许 Obsidian。`, "read");
       if ((personal || profile.personal) && !feed.publishing) {
         publish = row("在个人库发布工作日程", "需连接个人库并允许读取。标题、时间、项目标识和入会链接会以明文保存，可能含入会凭据。", "publish");
       }

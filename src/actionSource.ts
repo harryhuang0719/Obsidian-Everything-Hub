@@ -67,6 +67,17 @@ export class ActionLocations {
     this.write();
   }
 
+  /** For a note that goes now: it is no source any more. The result makes it one again in the place where it turns up. */
+  release(path: string): (to: string) => void {
+    const items = Array.from(this.records.values()).filter(item => item.path === path);
+    this.movePath(path);
+    return to => {
+      if (!items.length || !allowed(this.app, to)) return;
+      for (const item of items) item.path = to;
+      this.write();
+    };
+  }
+
   movePath(from: string, to?: string): void {
     if (!from || from === to) return;
     let changed = false;

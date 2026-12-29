@@ -1,0 +1,172 @@
+import type CdhDealHubPlugin from "./main";
+import type { ActionBatch } from "./main";
+import type { DismissBatch } from "./inboxQueue";
+import type { PendingInboxItem } from "./indexEngine";
+import { currentMeeting, type MeetingBatch } from "./meetingArchive";
+import type { MeetingPlan } from "./minutesRules";
+import type { CompanyEntity } from "./types";
+import { localDay } from "./ui";
+import { actionEntries, type ActionEntry } from "./workday";
+import type { ProjectChange, ReadBatch } from "./workflow";
+
+export interface UnreadProject { company: CompanyEntity; items: readonly ProjectChange[] }
+
+/** What waits for a decision now. Collecting it decides nothing. */
+export interface Clearing {
+  actions: readonly ActionEntry[];
+  meetings: readonly MeetingPlan[];
+  /** Meetings that just ended. They are mentioned, not counted. */
+  waiting: number;
+  projects: readonly UnreadProject[];
+  inbox: readonly PendingInboxItem[];
+  /** Why meetings are missing. A calendar that could not be read is not an empty one. */
+  unread: string;
+}
+
+export interface ClearChoice extends Pick<Clearing, "actions" | "meetings" | "projects" | "inbox"> { later: boolean }
+
+export interface ClearResult {
+  done: string[];
+  left: string[];
+  actions?: ActionBatch;
+  meetings?: MeetingBatch;
+  read?: ReadBatch;
+  inbox?: DismissBatch;
+}
+
+export const READING = "日程还在读取";
+export const calendarGap = ({ feed, calendarData }: CdhDealHubPlugin): string =>
+  !feed.available ? "没有开启读取日程" : calendarData.error || (calendarData.fetchedAt ? "" : READING);
+
+export function collectClearing(plugin: CdhDealHubPlugin, now = Date.now()): Clearing {
+  const { feed, calendarData, engine, activity } = plugin, day = localDay(new Date(now)), unread = calendarGap(plugin);
+  const plans = unread ? [] : plugin.meetings.plan(calendarData.events, engine, feed.readsMac, now);
+  const meetings = plans.filter(plan => plan.action !== "wait");
+  const projects: UnreadProject[] = [];
+  for (const [key, items] of activity.changes) {
+    const company = engine.getCompany(key);
+    if (company) projects.push({ company, items });
+  }
+  return { actions: actionEntries(plugin.settings.followUps, false).filter(({ action }) => action.due && action.due <= day),
+    meetings, waiting: plans.length - meetings.length, projects: projects.sort((a, b) => b.items[0].mtime - a.items[0].mtime),
+    inbox: plugin.inbox.pending, unread };
+}
+
+export const clearingCount = (list: Clearing) => list.actions.length + list.meetings.length + list.projects.length + list.inbox.length;
+
+const KEPT = { changed: "项行动刚有改动", conflict: "项行动有两个版本，请在设置中选择", editing: "项行动正在编辑" } as const;
+
+function tell(list: string[], count: number, text: string): void {
+  if (count) list.push(`${count} ${text}`);
+}
+
+/** One group failing must not stop or hide the others. */
+async function attempt(left: string[], label: string, run: () => void | Promise<void>): Promise<void> {
+  try { await run(); }
+  catch (error) { left.push(`${label}：${error instanceof Error ? error.message : String(error)}`); }
+}
+
+function announceProjects(plugin: CdhDealHubPlugin, batch: ReadBatch): Set<string> {
+  const keys = new Set(batch.changes.map(item => item.key));
+  plugin.engine.trigger("activity-reviewed", keys);
+  return keys;
+}
+
+/** Does exactly what was ticked, one save per group. Rows that no longer match the screen stay as they are. */
+export async function runClearing(plugin: CdhDealHubPlugin, choice: ClearChoice): Promise<ClearResult> {
+  const done: string[] = [], left: string[] = [], result: ClearResult = { done, left };
+  const { engine } = plugin;
+  if (choice.actions.length) await attempt(left, "行动没有处理", async () => {
+    const batch = await plugin.updateFollowUps(choice.actions.map(({ key, action }) => ({ key, item: action })), choice.later ? "later" : "toggle");
+    if (batch.changes.length) result.actions = batch;
+    tell(done, batch.changes.length, choice.later ? "项行动顺延到明天" : "项行动已完成");
+    for (const reason of ["changed", "conflict", "editing"] as const) tell(left, batch.skipped.filter(item => item.reason === reason).length, KEPT[reason]);
+  });
+  if (choice.meetings.length) await attempt(left, "会议没有处理", () => {
+    const gap = calendarGap(plugin);
+    if (gap) throw new Error(gap);
+    const moved: string[] = [], reopened: string[] = [];
+    // The calendar entries on screen are the live ones. Only a new plan shows that a note or a project has turned up since.
+    const plans = new Map(plugin.meetings.plan(plugin.calendarData.events, engine, plugin.feed.readsMac).map(plan => [plan.event.id, plan]));
+    const batch = plugin.meetings.decideMany(choice.meetings.flatMap(({ event, action, path, mtime }) => {
+      if (action !== "link" && action !== "skip") return [];
+      const live = currentMeeting(plugin, event), plan = plans.get(event.id);
+      if (!live) { moved.push(event.summary); return []; }
+      if (plan && (plan.action !== action || plan.path !== path)) { reopened.push(event.summary); return []; }
+      return [{ event: live, path: action === "link" ? path! : null, mtime }];
+    }), engine);
+    if (batch.changes.length) {
+      result.meetings = batch;
+      plugin.refreshMeetingLinks(true);
+    }
+    const linked = batch.changes.filter(change => change.after?.path).length;
+    tell(done, linked, "场会议已关联纪要");
+    tell(done, batch.changes.length - linked, "场会议设为无需归档");
+    for (const { event, reason } of batch.failed) left.push(`${event.summary}：${reason}`);
+    for (const title of reopened) left.push(`${title}：依据有变化，请重新核对。`);
+    for (const title of moved) left.push(`${title}：日程已变化，请重新核对。`);
+  });
+  if (choice.projects.length) await attempt(left, "动态没有处理", () => {
+    const shown = choice.projects.flatMap(({ company, items }) => items.map(({ path, mtime }) => ({ key: company.key, path, mtime })));
+    const batch = plugin.activity.readAll(shown, key => engine.getCompany(key));
+    if (batch.changes.length) {
+      result.read = batch;
+      tell(done, announceProjects(plugin, batch).size, "个项目的动态已读");
+    }
+    tell(left, batch.skipped, "条动态刚有更新");
+  });
+  if (choice.inbox.length) await attempt(left, "收件箱没有处理", () => {
+    const batch = plugin.inbox.dismiss(choice.inbox);
+    if (batch.items.length) {
+      result.inbox = batch;
+      engine.trigger("inbox-updated");
+    }
+    tell(done, batch.items.length, "件文件不再提示");
+    tell(left, batch.skipped, "件文件刚有变化");
+  });
+  if (done.length) plugin.lastClearing = result;
+  return result;
+}
+
+/** Takes back the latest run. A group that cannot be saved stays available for another try. */
+export async function undoClearing(plugin: CdhDealHubPlugin): Promise<{ done: string[]; left: string[] }> {
+  const done: string[] = [], left: string[] = [], result = plugin.lastClearing;
+  if (!result) return { done, left };
+  const report = (total: number, restored: number, unit: string, outcome = "已恢复") => {
+    tell(done, restored, unit + outcome);
+    tell(left, total - restored, `${unit}之后又有改动，保持现状`);
+  };
+  const { actions, meetings, read, inbox } = result;
+  if (actions) await attempt(left, "行动没有撤销", async () => {
+    const { restored, kept, unpinned, editing } = await plugin.undoFollowUps(actions);
+    if (editing.length) result.actions = { ...actions, changes: editing };
+    else delete result.actions;
+    const added = actions.changes.every(change => !change.before);
+    report(restored + kept, restored, "项行动", added ? "已移除" : undefined);
+    tell(left, editing.length, "项行动正在编辑，关闭后可以再撤销");
+    tell(left, unpinned, "件今日重点已满，没有放回");
+  });
+  if (meetings) await attempt(left, "会议没有撤销", async () => {
+    const restored = plugin.meetings.undoMany(meetings);
+    delete result.meetings;
+    if (restored) plugin.refreshMeetingLinks(true);
+    report(meetings.changes.length, restored, "场会议");
+    // A decided meeting leaves the calendar after a week. An open one stays, so it has to be read again.
+    if (meetings.changes.some(({ id }) => !plugin.calendarData.events.some(event => event.id === id))) await plugin.refreshCalendar();
+  });
+  if (read) await attempt(left, "动态没有撤销", () => {
+    const restored = plugin.activity.undoRead(read, key => plugin.engine.getCompany(key));
+    delete result.read;
+    if (restored) announceProjects(plugin, read);
+    report(read.changes.length, restored, "条动态");
+  });
+  if (inbox) await attempt(left, "收件箱没有撤销", () => {
+    const restored = plugin.inbox.restore(inbox);
+    delete result.inbox;
+    if (restored) plugin.engine.trigger("inbox-updated");
+    report(inbox.items.length, restored, "件文件");
+  });
+  if (result.actions || result.meetings || result.read || result.inbox) result.done = ["还有没撤销的部分"];
+  else plugin.lastClearing = undefined;
+  return { done, left };
+}

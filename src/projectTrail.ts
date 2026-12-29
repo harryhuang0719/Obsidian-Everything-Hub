@@ -164,7 +164,7 @@ function renderEntry(host: HTMLElement, entry: Entry, actions: Actions, today: s
     case "会议": {
       const { event, minutes } = entry;
       describe(event.archived ? "历史会议" : event.allDay ? "全天会议" : "会议", event.allDay ? "" : event.startTime,
-        event.review?.state === "linked" && !minutes ? "关联纪要暂不可用" : event.review ? reviewLabel(event.review.state) : "");
+        event.review?.state === "linked" && !minutes ? "关联纪要暂不可用" : event.review ? reviewLabel(event.review) : "");
       const meeting = title(event.summary || "未命名会议");
       meeting.addEventListener("click", () => actions.meeting(event));
       if (minutes) document(minutes.path, `纪要：${minutes.title || minutes.basename || minutes.path}`);

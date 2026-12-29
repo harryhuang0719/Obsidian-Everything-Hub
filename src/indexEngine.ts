@@ -1,5 +1,6 @@
 import MiniSearch from "minisearch";
 import { App, Events, TFile, getFrontMatterInfo } from "obsidian";
+import { inboxPending } from "./inboxQueue";
 import { localDay } from "./ui";
 import { macCalendar, mobile } from "./runtime";
 import type { VaultProfile } from "./vaultProfile";
@@ -566,13 +567,14 @@ export class VaultIndexEngine extends Events {
     }
   }
 
-  /** Apply deletes, renames and arrivals from one sync burst together. */
-  public async upsertFiles(files: Iterable<TFile>, removals: Iterable<string> = []): Promise<void> {
+  /** Apply deletes, renames and arrivals from one sync burst together.
+   * `also` names projects whose files are the same, but not what is known about them. */
+  public async upsertFiles(files: Iterable<TFile>, removals: Iterable<string> = [], also: Iterable<string> = []): Promise<void> {
     const token = this.hydrateAbortToken;
     const revision = this.revision;
     const bodies: Array<[NoteRecord, TFile]> = [];
-    const affected = new Set<string>();
-    let changed = false;
+    const affected = new Set(also);
+    let changed = affected.size > 0;
     for (const path of removals) {
       const note = this.notesByPath.get(path);
       const old = note ?? this.attachmentsByPath.get(path);
@@ -803,7 +805,7 @@ export class VaultIndexEngine extends Events {
 
   private trackInbox(file: TFile): boolean {
     const { path, name, stat } = file;
-    if (!(path.startsWith("1. Inbox/") || path.startsWith("Recording/Audio/")) || name.startsWith(".")) return false;
+    if (!inboxPending(path)) return false;
     const old = this.inbox.get(path);
     if (old && old.mtime === stat.mtime && old.size === stat.size) return false;
     this.inbox.set(path, { path, name, size: stat.size, mtime: stat.mtime,

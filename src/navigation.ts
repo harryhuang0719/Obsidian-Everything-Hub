@@ -136,7 +136,7 @@ function actionsFor(plugin: CdhDealHubPlugin, ctx: NavContext, doc: Document): C
     add("归入已有笔记…", "folder-input", () => plugin.assignNote({ key }));
     add("复制档案链接", "link", () => {
       const vault = encodeURIComponent(app.vault.getName());
-      copy(doc, `obsidian://cdh-deal-hub?vault=${vault}&action=project&key=${encodeURIComponent(key)}`, "档案链接已复制");
+      copy(doc, `obsidian://cdh-deal-hub?vault=${vault}&do=project&key=${encodeURIComponent(key)}`, "档案链接已复制");
     });
   }
   return commands;

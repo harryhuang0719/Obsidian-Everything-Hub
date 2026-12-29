@@ -1,6 +1,6 @@
 import type { App } from "obsidian";
 import type { VaultMode } from "./types";
-import { nextDay, type FollowUp } from "./workflow";
+import { nextDay, type ActionChange, type FollowUp } from "./workflow";
 
 export type ActionState = "doing" | "waiting" | "decision";
 export const actionStateLabels: Record<ActionState, string> = { doing: "推进中", waiting: "等回复", decision: "待决策" };
@@ -9,7 +9,7 @@ export type FocusRef = { key: string; id?: string };
 interface Mark { state: ActionState; meeting?: string; due?: string; time?: string }
 type Marks = Record<string, Record<string, Mark>>;
 type Days = Record<string, readonly FocusRef[]>;
-interface Plan { days: Days; marks: Marks }
+export interface Plan { days: Days; marks: Marks }
 
 export const FOCUS_LIMIT = 3;
 const EMPTY: readonly FocusRef[] = Object.freeze([]);
@@ -162,12 +162,56 @@ export class DayPlan {
     const old = this.plan.marks[key]?.[id];
     if (old?.state === value?.state && old?.meeting === value?.meeting &&
         old?.due === value?.due && old?.time === value?.time) return this.commit(days);
-    const marks = dictionary(this.plan.marks), group = dictionary(marks[key]);
-    if (value) group[id] = value;
-    else delete group[id];
-    if (value || Object.keys(group).length) marks[key] = group;
-    else delete marks[key];
-    this.commit(days, marks);
+    this.commit(days, this.withMarks([[key, id, value]]));
+  }
+
+  private withMarks(edits: readonly [key: string, id: string, value: Mark | undefined][]): Marks {
+    if (!edits.length) return this.plan.marks;
+    const marks = dictionary(this.plan.marks);
+    for (const [key, id, value] of edits) {
+      const group = dictionary(marks[key]);
+      if (value) group[id] = value;
+      else delete group[id];
+      if (Object.keys(group).length) marks[key] = group;
+      else delete marks[key];
+    }
+    return marks;
+  }
+
+  /** Every edit replaces the plan, so an earlier one still says exactly what was there. */
+  get snapshot(): Plan { return this.plan; }
+
+  /** One write for a batch: a finished or removed action leaves the focus list, a moved one keeps its clock. */
+  apply(changes: readonly ActionChange[]): void {
+    const gone = (ref: FocusRef) => changes.some(({ key, id, after }) => key === ref.key && id === ref.id && (!after || after.completedAt));
+    const edits = changes.flatMap(({ key, id, before, after }): [string, string, Mark | undefined][] => {
+      const old = this.plan.marks[key]?.[id];
+      if (!old) return [];
+      if (!after) return [[key, id, undefined]];
+      return old.time && old.due === before?.due && after.due !== old.due ? [[key, id, mark(old.state, old.meeting, after.due, old.time)]] : [];
+    });
+    this.commit(this.filterDays(ref => !gone(ref)), this.withMarks(edits));
+  }
+
+  /** Puts back what a batch took from these actions and keeps every later choice. Returns how many pins no longer fit. */
+  restore([before, after]: readonly [Plan, Plan], undo: readonly ActionChange[]): number {
+    // A clock that belongs to the day the batch had set goes back with its action, under any label or time chosen since.
+    const edits = undo.flatMap(({ key, id, before: moved, after: item }): [string, string, Mark | undefined][] => {
+      const now = this.plan.marks[key]?.[id];
+      return now?.time && item?.due && now.due === moved?.due ? [[key, id, mark(now.state, now.meeting, item.due, now.time)]] : [];
+    });
+    const days: Days = dictionary(this.plan.days), has = (pins: readonly FocusRef[] = EMPTY, ref: FocusRef) => pins.some(pin => sameFocus(pin, ref));
+    let lost = 0;
+    // Newest first: only two days are kept, and midnight may have passed since.
+    for (const day of Object.keys(before.days).sort().reverse()) before.days[day].forEach((ref, index) => {
+      if (has(after.days[day], ref) || has(days[day], ref) || !undo.some(({ key, id }) => key === ref.key && id === ref.id)) return;
+      const pins = (days[day] ?? EMPTY).slice();
+      if (pins.length >= FOCUS_LIMIT || (!pins.length && Object.keys(days).length >= 2)) { lost++; return; }
+      pins.splice(index, 0, ref);
+      days[day] = Object.freeze(pins);
+    });
+    this.commit(days, this.withMarks(edits));
+    return lost;
   }
 
   setState(key: string, id: string, value: ActionState, meeting = this.meeting(key, id)): void {

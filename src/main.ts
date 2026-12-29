@@ -16,9 +16,9 @@ import { canAssignNote } from "./noteAssignment";
 import { RelationshipModal, type GraphPlace } from "./RelationshipModal";
 import { focusProjectEditor } from "./projectDesk";
 import type { ProjectNoteSeed } from "./projectNotes";
-import { macCalendar, mobile, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut, uniqueId } from "./runtime";
+import { macCalendar, mobile, NOTIFICATION_PRIVACY, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut, uniqueId } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
-import type { Conflict, SharedState } from "./sharedState";
+import { disputed, same, type Conflict, type SharedState } from "./sharedState";
 import { MeetingArchive } from "./meetingArchive";
 import { WorkspaceMemory } from "./workspaceMemory";
 import { locateEigenTopic } from "./EigenDesk";
@@ -33,11 +33,15 @@ import { textLimit } from "./reading";
 import { openClaudianSidebar } from "./claudianBridge";
 import { FolderMoveConfirmModal, buildCompanyMovePlan } from "./folderMover";
 import { DealHubView, VIEW_TYPE_HUB } from "./HubView";
+import { InboxQueue } from "./inboxQueue";
+import type { ClearResult } from "./clearing";
+import { ClearSheet } from "./ClearSheet";
+import { Reminders } from "./reminders";
 import { VaultIndexEngine } from "./indexEngine";
 import { IntakeDropzoneModal, IntakePrefill } from "./IntakeModal";
 import { ProjectSwitcher, QuickEntityModal } from "./QuickModal";
-import { FollowUpEdit, ProjectActivity, editActions } from "./workflow";
-import type { ActionState } from "./dayPlan";
+import { FollowUpEdit, ProjectActivity, editActions, putActions, type ActionChange, type ActionMove, type ActionRef, type NewAction } from "./workflow";
+import type { ActionState, Plan } from "./dayPlan";
 import { localDay } from "./ui";
 import { ContextRadarView, VIEW_TYPE_RADAR } from "./RadarView";
 import {
@@ -51,17 +55,31 @@ import {
   getStageMeta,
 } from "./types";
 
+export interface ActionBatch {
+  changes: ActionChange[];
+  skipped: { ref: ActionRef; reason: "changed" | "conflict" | "editing" }[];
+  work: WorkspaceMemory;
+  plan?: readonly [Plan, Plan];
+}
+
 export default class CdhDealHubPlugin extends Plugin {
   public settings: PluginSettings = { ...DEFAULT_SETTINGS };
   public engine!: VaultIndexEngine;
   public activity!: ProjectActivity;
+  public inbox!: InboxQueue;
   public meetings!: MeetingArchive;
+  /** The latest run of the clearing sheet, kept for its undo until the next run or a reload. */
+  public lastClearing?: ClearResult;
+  private clearSheet?: ClearSheet;
+  public readonly reminders = new Reminders(this);
   private workspaceMemory?: WorkspaceMemory;
   public mobileHome?: MobileHome;
   private showingHub?: Promise<DealHubView | null>;
   public calendarData: CalendarFetchResult = { events: [], error: null, fetchedAt: 0 };
   private pendingFiles = new Set<TFile>();
   private removedPaths = new Set<string>();
+  /** Projects that took a file as news before the old half of its move went away. */
+  private recount = new Set<string>();
   private rebuilding?: Promise<void>;
   private flushing?: Promise<void>;
   private calendarClock = 0;
@@ -102,7 +120,8 @@ export default class CdhDealHubPlugin extends Plugin {
     this.bindVault();
     if (!cold) await this.devices.load(this.settings);
     this.engine = new VaultIndexEngine(this.app);
-    this.activity = new ProjectActivity(this.app);
+    this.activity = new ProjectActivity(this.app, (from, to) => this.follow(from, to), path => this.release(path));
+    this.inbox = new InboxQueue(this.app, this.engine);
     this.meetings = new MeetingArchive(this.app);
     this.registerEvent(this.engine.on("index-updated", (changed?: ReadonlySet<string>) => {
       if (!this.engine.isMetadataReady) return;
@@ -111,8 +130,13 @@ export default class CdhDealHubPlugin extends Plugin {
         this.pendingProject = undefined;
         void this.openProject(key);
       }
-      if (!changed) this.activity.refresh(this.engine.getAllCompanies());
-      else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
+      if (this.activity.settling) this.holdUnlisted();
+      if (!changed) {
+        const before = this.activity.absorbed;
+        this.activity.refresh(this.engine.getAllCompanies());
+        const added = this.activity.absorbed - before;
+        if (added) new Notice(`动态已校正：${added} 张早已在库里的图片不再算作新增。`);
+      } else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
       // The first snapshot can arrive before indexing finishes. Resolve links
       // against the final entities in the same render batch, without disk I/O.
       if (this.feed.readsMac && this.calendarData.events.length) {
@@ -145,9 +169,10 @@ export default class CdhDealHubPlugin extends Plugin {
     if (!mobile) this.registerDesktopTools();
     this.registerProjectActions();
 
-    // URI Protocol handler: obsidian://cdh-deal-hub  &  obsidian://cdh-deal-hub?action=intake
+    // obsidian://cdh-deal-hub?vault=…&do=intake. The host replaces `action` with the link's own name and
+    // removes `vault` once it has picked the window, so neither can carry an instruction.
     this.registerObsidianProtocolHandler("cdh-deal-hub", async (params) => {
-      const action = params.action || "hub";
+      const action = params.do || (params.key ? "project" : "hub");
       if (action === "setup") {
         // The URI is navigation only. Never bind controls to URL values.
         if (params.vault !== undefined && params.vault !== this.app.vault.getName()) {
@@ -161,7 +186,7 @@ export default class CdhDealHubPlugin extends Plugin {
           date: params.date,
         });
       } else if (action === "project") {
-        if (!params.key || params.vault !== this.app.vault.getName()) {
+        if (!params.key || (params.vault !== undefined && params.vault !== this.app.vault.getName())) {
           new Notice("档案链接不适用于当前库，请在原仓库中打开。");
           return;
         }
@@ -169,6 +194,8 @@ export default class CdhDealHubPlugin extends Plugin {
       } else if (action === "search") {
         const view = await this.activateHubView();
         view?.focusSearch(params.q || "");
+      } else if (action === "clear") {
+        this.openClearing(); // shows the list; a link never carries anything out
       } else if (action === "agenda" || action === "today") {
         const view = await this.activateHubView();
         view?.switchTab(action);
@@ -191,6 +218,12 @@ export default class CdhDealHubPlugin extends Plugin {
       id: "open-cdh-today",
       name: "打开今日工作简报",
       callback: async () => (await this.activateHubView())?.switchTab("today"),
+    });
+
+    this.addCommand({
+      id: "clear-cdh-day",
+      name: "一键收尾：行动、会议纪要、动态和收件箱",
+      callback: () => this.openClearing(),
     });
 
     this.addCommand({
@@ -259,6 +292,7 @@ export default class CdhDealHubPlugin extends Plugin {
       if (this.requestedSetup === this.profile.name) this.openQuickSetup();
       this.requestedSetup = undefined;
       this.mobileHome?.start();
+      this.reminders.start();
       this.updateHubLabel();
       void this.reindexAll();
       void this.refreshSources();
@@ -307,9 +341,10 @@ export default class CdhDealHubPlugin extends Plugin {
     // File-open is a weaker signal than a real editor change. Never retain editor contents.
     this.registerEvent(this.app.workspace.on("editor-change", (_editor, info) => {
       const file = info.file;
-      if (file && !this.isSyncFile(file.path) && this.engine.getNote(file.path) && this.work.edited(file.path)) {
-        this.engine.trigger("recents-updated");
-      }
+      if (!file || this.isSyncFile(file.path) || !this.engine.getNote(file.path)) return;
+      // The host also reports an open note that is reloaded because somebody else changed it.
+      if (info === this.app.workspace.activeEditor && (mobile || activeDocument.hasFocus())) this.activity.typed(file.path);
+      if (this.work.edited(file.path)) this.engine.trigger("recents-updated");
     }));
     this.registerEvent(this.app.workspace.on("file-open", file => {
       if (!file || file.extension !== "md") return;
@@ -325,7 +360,10 @@ export default class CdhDealHubPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof TFile) this.queueUpsert(file);
+        if (!(file instanceof TFile)) return;
+        // Every existing file is reported once while the vault loads. Those are not arrivals.
+        if (!this.isSyncFile(file.path) && (this.engine.isMetadataReady || this.rebuilding)) this.activity.adopt(file);
+        this.queueUpsert(file);
       })
     );
     this.registerEvent(
@@ -337,10 +375,13 @@ export default class CdhDealHubPlugin extends Plugin {
       this.app.vault.on("delete", (file: TAbstractFile) => {
         this.mobileHome?.fileChanged(file, true);
         if (this.isSyncFile(file.path)) { this.syncFileChanged(file.path); return; }
-        this.activity.movePath(file.path);
+        if (!(file instanceof TFile)) return; // every file in a folder is reported too, those of a subfolder only after it
+        const arrived = this.activity.forget(file);
+        const key = arrived && (this.engine.getNote(arrived) ?? this.engine.getAttachment(arrived))?.companyKey;
+        if (key) this.recount.add(key);
         this.work.movePath(file.path);
         this.meetings.movePath(file.path);
-        if (file instanceof TFile) this.queueRemoval(file.path);
+        this.queueRemoval(file.path);
       })
     );
     this.registerEvent(
@@ -351,14 +392,33 @@ export default class CdhDealHubPlugin extends Plugin {
           return;
         }
         this.activity.movePath(oldPath, file.path);
-        this.work.movePath(oldPath, file.path);
-        this.meetings.movePath(oldPath, file.path);
+        this.follow(oldPath, file.path);
         if (file instanceof TFile) {
           this.queueRemoval(oldPath);
           this.queueUpsert(file);
         }
       })
     );
+  }
+
+  /** A file or folder has another place, whoever moved it. What remembers it by its path goes along. */
+  private follow(from: string, to: string): void {
+    for (const memory of [this.inbox, this.work, this.meetings]) memory.movePath(from, to);
+  }
+
+  /** For a file that goes now. Nothing may lead to the next one in its place, but the result gives all of it back where that very file turns up. */
+  private release(path: string): (to: string) => void {
+    const action = this.work.locations.release(path), meeting = this.meetings.release(path);
+    return to => { action(to); meeting(to); };
+  }
+
+  /** A folder of attachments has no page until its first note arrives. */
+  private holdUnlisted(): void {
+    const files: { path: string; mtime: number }[] = [];
+    for (const file of this.engine.attachmentValues()) {
+      if (file.companyKey && !this.engine.getCompany(file.companyKey)) files.push(file);
+    }
+    this.activity.hold(files);
   }
 
   private registerDesktopTools(): void {
@@ -423,6 +483,8 @@ export default class CdhDealHubPlugin extends Plugin {
     this.closed = true;
     this.setupReady = false;
     this.setup?.close();
+    this.clearSheet?.close();
+    this.reminders.dispose();
     this.pendingFiles.clear();
     this.removedPaths.clear();
     this.preview = undefined;
@@ -431,6 +493,12 @@ export default class CdhDealHubPlugin extends Plugin {
     this.activity?.flush();
     this.workspaceMemory?.flush();
     this.engine?.dispose();
+  }
+
+  public openClearing(): void {
+    if (this.clearSheet) return;
+    this.clearSheet = new ClearSheet(this, () => { this.clearSheet = undefined; });
+    this.clearSheet.open();
   }
 
   public async refreshHub(): Promise<void> {
@@ -445,9 +513,11 @@ export default class CdhDealHubPlugin extends Plugin {
 
   public async refreshCalendar(showNotice = false, force = showNotice): Promise<void> {
     const request = ++this.calendarRequest;
-    const data = this.feed.readsMac ? await fetchMacCalendarEvents(this.engine, 7, 14) : await this.feed.read(this.engine, force);
+    const local = this.feed.readsMac;
+    const data = local ? await fetchMacCalendarEvents(this.engine, 21, 14) : await this.feed.read(this.engine, force);
     if (request !== this.calendarRequest || this.closed) return;
     const now = Date.now();
+    if (local) data.events = this.meetings.keepOpen(data.events, this.engine, now);
     const previous = this.calendarData;
     const same = !macCalendar && !showNotice && !force && previous.error === data.error &&
       new Date(this.calendarClock).toDateString() === new Date(now).toDateString() &&
@@ -623,13 +693,96 @@ export default class CdhDealHubPlugin extends Plugin {
           const event = this.meetings.resolve(flags.occurrence, this.calendarData.events, this.engine);
           if (event) this.meetings.remember(event, key);
         }
-      } else if (edit.kind === "later") {
-        const time = work.plan.time(key, edit.previous);
-        const current = this.settings.followUps[key]?.find(a => a.id === edit.previous.id);
-        if (time && current) work.plan.setTime(key, current.id, current.due, time);
-      } else if (edit.kind === "remove") work.plan.remove(key, edit.previous.id);
-      else if (edit.kind === "toggle") work.plan.reconcile(localDay(), this.settings.followUps);
+      } else work.plan.remove(key, edit.previous.id);
     } catch (e) { new Notice(`行动已更新，但本机标记未保存：${(e as Error).message}`); }
+  }
+
+  /** Finishing an action under an open editor would make the typed text impossible to save. */
+  isEditing(key: string, id: string): boolean {
+    return this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).some(({ view }) => view instanceof DealHubView && view.isEditing(key, id));
+  }
+
+  /** Another device may have handled some of a batch already. Only files that changed are opened. */
+  private async readActions(): Promise<void> {
+    if (this.devices.enabled && !this.devices.stageOnly) await this.pullDevices();
+  }
+
+  private saveMarks(save: () => void): void {
+    try { save(); }
+    catch (e) { new Notice(`行动已更新，但本机标记未保存：${(e as Error).message}`); }
+  }
+
+  private announceActions(changes: readonly ActionChange[]): void {
+    if (changes.length) this.engine.trigger("actions-updated", new Set(changes.map(change => change.key)), false, true);
+  }
+
+  /** One saved change for many actions. Whatever no longer matches the screen is left alone and reported. */
+  public async updateFollowUps(refs: readonly ActionRef[], kind: ActionMove): Promise<ActionBatch> {
+    const { work } = this, now = new Date();
+    const batch: ActionBatch = { changes: [], skipped: [], work };
+    await this.readActions();
+    await this.updateShared(current => {
+      if (this.work !== work) throw new Error("工作台已切换，请重新选择行动。");
+      const followUps = { ...current.followUps };
+      for (const ref of refs) {
+        const { key, item } = ref, list = followUps[key] ?? [], live = list.find(a => a.id === item.id);
+        const reason = disputed(this.devices.conflicts, key, item.id) ? "conflict" : !live || !same(live, item) ? "changed" :
+          this.isEditing(key, item.id) ? "editing" : undefined;
+        if (reason) { batch.skipped.push({ ref, reason }); continue; }
+        followUps[key] = editActions(list, item.project, { kind, previous: live! }, now);
+        batch.changes.push({ key, id: item.id, before: live, after: followUps[key].find(a => a.id === item.id) });
+      }
+      return batch.changes.length ? { followUps } : {};
+    });
+    if (batch.changes.length) this.saveMarks(() => {
+      const before = work.plan.snapshot;
+      work.plan.apply(batch.changes);
+      batch.plan = [before, work.plan.snapshot];
+    });
+    this.announceActions(batch.changes);
+    return batch;
+  }
+
+  public async addFollowUps(items: readonly NewAction[]): Promise<ActionBatch> {
+    const { work } = this;
+    const batch: ActionBatch = { changes: [], skipped: [], work };
+    await this.updateShared(current => {
+      if (this.work !== work) throw new Error("工作台已切换，请重新选择行动。");
+      const followUps = { ...current.followUps };
+      for (const { key, text, due, source } of items) {
+        const id = uniqueId();
+        followUps[key] = editActions(followUps[key] ?? [], this.engine.getCompany(key)?.name ?? key, { kind: "save", text, due, source }, undefined, id);
+        batch.changes.push({ key, id, after: followUps[key].find(a => a.id === id) });
+      }
+      return items.length ? { followUps } : {};
+    });
+    batch.changes.forEach(({ key, id }, i) => {
+      const { source, passage } = items[i];
+      if (source && /\.md$/i.test(source.path)) work.locations.track(key, id, source, passage);
+    });
+    this.announceActions(batch.changes);
+    return batch;
+  }
+
+  /** Reverses what is still exactly as the batch left it. Anything edited since stays, and is counted. What is open in a form can be tried again. */
+  public async undoFollowUps({ changes, work, plan }: ActionBatch): Promise<{ restored: number; kept: number; unpinned: number; editing: ActionChange[] }> {
+    let undo: ActionChange[] = [], editing: ActionChange[] = [], unpinned = 0;
+    await this.readActions();
+    await this.updateShared(current => {
+      if (this.work !== work) throw new Error("工作台已切换，不能撤销。");
+      const own = changes.filter(({ key, id, after }) => !disputed(this.devices.conflicts, key, id) &&
+        same(current.followUps[key]?.find(a => a.id === id) ?? null, after ?? null));
+      editing = own.filter(({ key, id }) => this.isEditing(key, id));
+      undo = own.filter(change => !editing.includes(change)).map(({ key, id, before, after }) => ({ key, id, before: after, after: before }));
+      return undo.length ? { followUps: putActions(current.followUps, undo) } : {};
+    });
+    if (undo.length) this.saveMarks(() => {
+      if (plan) unpinned = work.plan.restore(plan, undo);
+      else work.plan.apply(undo);
+    });
+    for (const { key, id, after } of undo) if (!after) work.locations.remove(key, id);
+    this.announceActions(undo);
+    return { restored: undo.length, kept: changes.length - undo.length - editing.length, unpinned, editing };
   }
 
   public getMovableFileCount(company: CompanyEntity, targetStage: BoardStage): number {
@@ -732,10 +885,11 @@ export default class CdhDealHubPlugin extends Plugin {
     this.flushTimer = window.setTimeout(() => {
       this.flushTimer = null;
       if (this.rebuilding || this.closed || (mobile && document.hidden) || !(this.pendingFiles.size || this.removedPaths.size)) return;
-      const files = this.pendingFiles, paths = this.removedPaths;
+      const files = this.pendingFiles, paths = this.removedPaths, { recount } = this;
       this.pendingFiles = new Set();
       this.removedPaths = new Set();
-      this.flushing = this.engine.upsertFiles(files, paths).finally(() => {
+      this.recount = new Set();
+      this.flushing = this.engine.upsertFiles(files, paths, recount).finally(() => {
         this.flushing = undefined;
         this.scheduleChanges();
       });
@@ -1199,6 +1353,38 @@ class CdhDealHubSettingTab extends PluginSettingTab {
     super.hide();
   }
 
+  private reminderSettings(host: HTMLElement): void {
+    const { reminders, feed } = this.plugin, { vault, meeting, evening } = reminders.choice;
+    let status: HTMLElement;
+    const test = async () => {
+      status.setText("正在发测试通知…");
+      status.setText(await reminders.test() ? `测试通知已发出。没有看到的话，请检查专注模式，以及${NOTIFICATION_PRIVACY}。`
+        : `macOS 没有显示通知。请在${NOTIFICATION_PRIVACY}里打开「允许通知」，再点「测试」。`);
+    };
+    const choose = (change: { meeting?: boolean; evening?: string; vault?: string }) => {
+      if (!reminders.set(change)) {
+        new Notice("没有保存，请检查本机存储空间。");
+        this.display();
+      } else if (change.meeting || change.evening) void test();
+    };
+    const first = new Setting(host).setName("会前 10 分钟提醒")
+      .setDesc(`用 macOS 通知提醒工作会议，只写时间，不写会议名；点开是会前简报。只在 Obsidian 开着时有效。${feed.readsMac ? "" : "需要先开启「读取本机日程」。"}`)
+      .addButton(button => button.setButtonText("测试").onClick(() => void test()))
+      .addToggle(toggle => toggle.setValue(meeting).onChange(on => choose({ meeting: on })));
+    status = first.descEl.createDiv({ attr: { role: "status" } });
+    new Setting(host).setName("工作日收尾提醒")
+      .setDesc("到点还有没处理的才提醒一次，只写数量；点开是「一键收尾」。")
+      .addDropdown(list => {
+        list.addOption("", "不提醒");
+        for (const time of ["17:00", "18:00", "19:00", "20:00", "21:00", "22:00"]) list.addOption(time, time);
+        list.setValue(evening).onChange(time => choose({ evening: time }));
+      });
+    if ((meeting || evening) && vault !== reminders.vault) new Setting(host).setName(`提醒由「${vault}」发送`)
+      .setDesc("两个库同时开着时只由一个发，避免重复。")
+      .addButton(button => button.setButtonText("改由本库发送").onClick(() => { choose({ vault: reminders.vault }); this.display(); }));
+  }
+
+
   display(): void {
     const { containerEl } = this;
     this.stopEditing?.();
@@ -1266,6 +1452,10 @@ class CdhDealHubSettingTab extends PluginSettingTab {
           await this.plugin.reindexAll();
         })
       );
+
+    if (macCalendar) {
+      this.reminderSettings(containerEl);
+    }
 
     new Setting(containerEl)
       .setName("单篇笔记检索中包含索引页/工作台页")

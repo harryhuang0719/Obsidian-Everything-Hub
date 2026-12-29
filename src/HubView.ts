@@ -2,9 +2,10 @@ import { ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian"
 import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, clearFilters, hasCriteria, quietProjects, followUpDays } from "./board";
 import { IntakeForm } from "./IntakeModal";
 import { FollowUpView } from "./FollowUpView";
+import { clearingCount, collectClearing } from "./clearing";
 import { ActivityFeed } from "./ActivityFeed";
 import { eigenHeadline, eigenUpdates } from "./eigen";
-import { MeetingReviewModal, currentMeeting, pendingMeeting, reviewLabel } from "./meetingArchive";
+import { MeetingReviewModal, currentMeeting, owedMeeting, reviewLabel } from "./meetingArchive";
 import type { BoardPosition, BoardPreset, MobilePlace, SearchScope } from "./workspaceMemory";
 import { renderBoardList } from "./portfolioList";
 import { kitToggle, renderKitStrip, syncKitButton } from "./projectKit";
@@ -43,6 +44,7 @@ import {
 } from "./claudianBridge";
 import { VaultIndexEngine } from "./indexEngine";
 import type CdhDealHubPlugin from "./main";
+import type { ActionBatch } from "./main";
 import {
   BUCKET_META,
   BoardStage,
@@ -324,7 +326,6 @@ export class DealHubView extends ItemView {
   private draggedFrom?: BoardStage;
   private cancelTouchMove?: () => void;
 
-  private toastState: ActionToastState | null = null;
   private toastTimer: number | null = null;
 
   private filter: SearchFilter = { ...INITIAL_SEARCH };
@@ -344,7 +345,7 @@ export class DealHubView extends ItemView {
     this.engine = plugin.engine;
     this.actions = new FollowUpView(plugin, (key, updates) => this.openCompanyDrawer(key, updates ? "updates" : "notes"),
       filter => this.openAgenda("actions", null, filter), (key, id) => this.openAction(key, id),
-      path => void this.openNoteFile(path, !mobile), (event, key) => this.showBrief(event, key));
+      path => void this.openNoteFile(path, !mobile), (event, key) => this.showBrief(event, key), (key, batch) => this.showActionToast(key, batch));
     this.activityFeed = new ActivityFeed(plugin, key => this.openCompanyDrawer(key),
       (path, newTab) => this.openNoteFile(path, newTab), (key, item) => {
         const started = this.actions.start(key, { path: item.path, label: item.label, mtime: item.mtime });
@@ -504,10 +505,11 @@ export class DealHubView extends ItemView {
         this.updateStatusBadge();
       })
     );
-    this.registerEvent(this.engine.on("actions-updated", (key: string, reviewed = false, background = false) => {
+    this.registerEvent(this.engine.on("actions-updated", (changed: string | ReadonlySet<string>, reviewed = false, background = false) => {
       if (this.activeTab === "search") this.refreshResults?.();
       if (this.activeTab === "today" || this.activeTab === "board" || this.activeTab === "agenda" || this.activeTab === "team") this.refreshBehindSheet();
-      if (key !== this.selectedCompanyKey) return;
+      const key = this.selectedCompanyKey;
+      if (!key || (typeof changed === "string" ? changed !== key : !changed.has(key))) return;
       if (reviewed || this.detailTab === "timeline") {
         this.renderDrawer();
         if (!background) this.drawerEl.querySelector<HTMLElement>(".cdh-action-add")?.focus({ preventScroll: true });
@@ -520,15 +522,20 @@ export class DealHubView extends ItemView {
         if (!background) slot.querySelector<HTMLElement>(".cdh-action-add")?.focus({ preventScroll: true });
       }
     }));
-    this.registerEvent(this.engine.on("activity-reviewed", (key: string) => {
+    this.registerEvent(this.engine.on("activity-reviewed", (changed: string | ReadonlySet<string>) => {
       if (this.activeTab === "search") this.refreshResults?.();
       if (this.activeTab === "today" || this.activeTab === "board" || this.activeTab === "team") this.refreshBehindSheet();
-      if (this.selectedCompanyKey === key) {
+      const key = this.selectedCompanyKey;
+      if (key && (typeof changed === "string" ? changed === key : changed.has(key))) {
         const scroll = this.drawerEl.scrollTop;
         this.renderDrawer();
         this.drawerEl.scrollTop = scroll;
         this.drawerEl.querySelector<HTMLElement>(".cdh-feed-filters .is-active,.cdh-drawer-close")?.focus({ preventScroll: true });
       }
+    }));
+    this.registerEvent(this.engine.on("inbox-updated", () => {
+      if (this.activeTab === "archive") this.renderArchiveTab();
+      else if (this.activeTab === "today") this.refreshBehindSheet();
     }));
     this.registerEvent(this.engine.on("search-ready", () => {
       if (this.activeTab === "search" && this.filter.query.trim()) this.refreshResults?.();
@@ -891,6 +898,7 @@ export class DealHubView extends ItemView {
   }
 
   public get activeProjectKey(): string | null { return this.selectedCompanyKey; }
+  isEditing(key: string, id: string): boolean { return this.actions.isEditing(key, id); }
   public hasProjectDraft(key: string): boolean { return this.memoDrafts.has(key) || this.actions.hasDraft(key); }
 
   private projectScene(): Extract<WorkScene, { kind: "project" }> | undefined {
@@ -1419,31 +1427,60 @@ export class DealHubView extends ItemView {
 
   // ==================== FLOATING LIQUID GLASS ACTION TOAST ====================
 
-  private showStageActionToast(state: ActionToastState): void {
-    this.toastState = state;
+  private openToast(): HTMLElement {
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
-    this.renderToast();
     this.toastTimer = window.setTimeout(() => this.hideToast(), 12000);
+    this.toastEl.empty();
+    this.toastEl.removeClass("is-hidden");
+    return this.toastEl.createDiv({ cls: "cdh-toast-text" });
   }
 
   private hideToast(): void {
-    this.toastState = null;
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
     this.toastEl.addClass("is-hidden");
     this.toastEl.empty();
   }
 
-  private renderToast(): void {
-    this.toastEl.empty();
-    if (!this.toastState) {
-      this.toastEl.addClass("is-hidden");
-      return;
-    }
-    const s = this.toastState;
-    const targetMeta = getStageMeta(this.plugin.getVaultMode(), s.targetStage);
-    this.toastEl.removeClass("is-hidden");
+  private closeToastButton(host: HTMLElement): void {
+    const close = host.createEl("button", { cls: "cdh-toast-close", attr: { title: "关闭" } });
+    setIcon(close, "x");
+    close.addEventListener("click", () => this.hideToast());
+  }
 
-    const left = this.toastEl.createDiv({ cls: "cdh-toast-text" });
+  /** One finished or moved action. The list has already closed up, so the way back is offered here. */
+  private showActionToast(key: string, batch: ActionBatch): void {
+    const { before, after } = batch.changes[0];
+    const left = this.openToast();
+    left.createSpan({ text: before!.due !== after!.due ? `已移到 ${after!.due.slice(5)}` : after!.completedAt ? "已完成" : "已重新打开" });
+    left.createSpan({ cls: "cdh-toast-name", text: `「${after!.text}」` });
+    const buttons = this.toastEl.createDiv({ cls: "cdh-toast-actions" });
+    const undo = buttons.createEl("button", { text: "撤销", cls: "cdh-toast-ghost" });
+    const again = () => { undo.disabled = false; if (undo.isConnected && this.toastTimer) window.clearTimeout(this.toastTimer); }; // the bar stays until it can be done
+    undo.addEventListener("click", async () => {
+      undo.disabled = true;
+      try {
+        const { restored, editing } = await this.plugin.undoFollowUps(batch);
+        if (editing.length) {
+          again();
+          new Notice("这条行动正在编辑，关闭后可以再撤销。");
+          return;
+        }
+        if (!restored) new Notice("这条行动之后又有改动，没有撤销。");
+      } catch (error) {
+        again();
+        new Notice(`撤销未保存：${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      if (undo.isConnected) this.hideToast();
+    });
+    this.closeToastButton(buttons);
+    const { activeElement, body } = this.rootEl.ownerDocument;
+    if (this.selectedCompanyKey === key && activeElement === body) this.drawerEl.querySelector<HTMLElement>(".cdh-action-add")?.focus({ preventScroll: true });
+  }
+
+  private showStageActionToast(s: ActionToastState): void {
+    const targetMeta = getStageMeta(this.plugin.getVaultMode(), s.targetStage);
+    const left = this.openToast();
     const dot = left.createSpan({ cls: "cdh-stage-dot" });
     dot.style.backgroundColor = targetMeta.dotColor;
     left.createSpan({ text: `「${s.companyName}」移至 ` });
@@ -1489,9 +1526,7 @@ export class DealHubView extends ItemView {
       new Notice(`已撤销「${s.companyName}」状态变更`);
     });
 
-    const closeBtn = btns.createEl("button", { cls: "cdh-toast-close", attr: { title: "关闭" } });
-    setIcon(closeBtn, "x");
-    closeBtn.addEventListener("click", () => this.hideToast());
+    this.closeToastButton(btns);
   }
 
   private followMovedCard(stage: BoardStage): void {
@@ -1542,8 +1577,8 @@ export class DealHubView extends ItemView {
     const now = Date.now();
     const events = plugin.feed.available && !plugin.calendarData.error ? this.getVisibleCalendarEvents() : [];
     const current = focusMeeting(events, now);
-    const pending = events.filter(pendingMeeting).reverse();
-    const inbox = this.engine.getPendingInboxItems();
+    const pending = events.filter(owedMeeting).reverse();
+    const inbox = plugin.inbox.pending;
     const { order, hidden } = plugin.work.today;
     const onRail = new Set<string>();
     if (pending.length && !this.todayCalendarCollapsed) {
@@ -1572,13 +1607,21 @@ export class DealHubView extends ItemView {
       hint("calendar-clock", `${when} · ${current.summary}`, () => this.showBrief(current));
     } else if (late) {
       priority.addClass("is-overdue");
-      hint("clock", `${late} 项逾期${dueCount > late ? `，今天另有 ${dueCount - late} 项` : ""}`, () => this.openAgenda("actions"));
-    } else if (dueCount) hint("list-checks", `今天有 ${dueCount} 项行动到期`, () => this.openAgenda("actions"));
+      const more = dueCount - late;
+      hint("clock", phone ? `逾期 ${late}${more ? ` · 今天 ${more}` : " 项"}` : `${late} 项逾期${more ? `，今天另有 ${more} 项` : ""}`, () => this.openAgenda("actions"));
+    } else if (dueCount) hint("list-checks", phone ? `今天 ${dueCount} 项到期` : `今天有 ${dueCount} 项行动到期`, () => this.openAgenda("actions"));
     else if (pending.length) hint("notebook-pen", `${pending.length} 场会议待整理`, () => this.openAgenda("pending"));
     else if (inbox.length) hint("inbox", `${inbox.length} 份资料待整理`, () => this.openInbox());
     else if (unread) hint("bell", `${unread} 个项目有新动态`, () => this.showBoardScope("changes"));
     else hint("list-checks", "查看后续行动", () => this.openAgenda("actions"));
     bar.dataset.focusMeeting = current?.id ?? "";
+    const waiting = clearingCount(collectClearing(plugin, now));
+    const clear = bar.createEl("button", { cls: "cdh-link-btn cdh-open-clearing", attr: { "aria-haspopup": "dialog",
+      title: "到期行动、会议纪要、动态和收件箱一次处理，可撤销" } });
+    addSvgIcon(clear, "check-check", "cdh-xs-svg");
+    clear.createSpan({ text: phone ? "收尾" : "一键收尾" });
+    if (waiting) clear.createSpan({ cls: "cdh-clear-count", text: String(waiting) });
+    clear.addEventListener("click", () => plugin.openClearing());
     const favorites = bar.createEl("button", { cls: "cdh-link-btn cdh-open-favorites", attr: { title: "管理本机常用笔记", "aria-label": "常用笔记" } });
     addSvgIcon(favorites, "bookmark", "cdh-xs-svg");
     favorites.createSpan({ text: "常用" });
@@ -1948,7 +1991,7 @@ export class DealHubView extends ItemView {
     const pastEvents = events.filter((e) => e.isPast).slice(phone ? -3 : -6);
     const upcoming = events.filter(e => !e.isPast);
     const upcomingEvents = upcoming.slice(0, phone ? 4 : 7);
-    const unarchivedCount = events.filter(pendingMeeting).length;
+    const unarchivedCount = events.filter(owedMeeting).length;
     const section = this.bodyEl.createDiv({ cls: "cdh-cal-section" });
     if (daily || phone) this.bodyEl.prepend(section);
     else this.bodyEl.querySelector(".cdh-metrics-ribbon")?.after(section);
@@ -2089,7 +2132,7 @@ export class DealHubView extends ItemView {
 
       const card = track.createDiv({
         cls: `cdh-cal-card ${
-          pendingMeeting(ev)
+          owedMeeting(ev)
             ? "is-past-todo"
             : ev.isPast
             ? "is-past-done"
@@ -2104,7 +2147,7 @@ export class DealHubView extends ItemView {
       const r1 = card.createDiv({ cls: "cdh-cc-top" });
       const timeWrap = r1.createDiv({ cls: "cdh-kh-left" });
       const dot = timeWrap.createSpan({ cls: "cdh-stage-dot-sm" });
-      dot.style.backgroundColor = pendingMeeting(ev)
+      dot.style.backgroundColor = owedMeeting(ev)
         ? "#ff9f0a"
         : isLive || ev.isToday
         ? "#34c759"
@@ -2117,8 +2160,8 @@ export class DealHubView extends ItemView {
       timeWrap.createSpan({ text: timeRange, cls: "cdh-cc-time" });
 
       if (ev.review) {
-        const mark = pendingMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral";
-        r1.createSpan({ text: reviewLabel(ev.review.state), cls: `cdh-micro-badge ${mark}` });
+        const mark = owedMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral";
+        r1.createSpan({ text: reviewLabel(ev.review), cls: `cdh-micro-badge ${mark}` });
       } else if (isLive) {
         r1.createSpan({ text: "进行中", cls: "cdh-micro-badge is-live" });
       } else {
@@ -2229,7 +2272,7 @@ export class DealHubView extends ItemView {
     const mode = this.plugin.getVaultMode();
     const general = mode === "general";
     const stats = this.engine.getStats();
-    const inbox = this.engine.getPendingInboxItems().length;
+    const inbox = this.plugin.inbox.pending.length;
     const ribbon = this.bodyEl.createDiv({ cls: "cdh-metrics-ribbon" });
     const stageMetric = (stage: BoardStage, label: string, sub: string) => {
       const lane = board.lanes.get(stage)!;
@@ -3128,7 +3171,7 @@ export class DealHubView extends ItemView {
     const left = toolbar.createDiv({ cls: "cdh-toolbar-left" });
     left.createSpan({ text: "日程与行动", cls: "cdh-section-heading" });
     const events = this.getVisibleCalendarEvents();
-    const needsArchive = events.filter(pendingMeeting).reverse();
+    const needsArchive = events.filter(owedMeeting).reverse();
     const unbound = events.filter(missingProject);
     const entries = this.actions.entries(actionScope);
     const actionDays = new Map<string, number>();
@@ -3230,7 +3273,7 @@ export class DealHubView extends ItemView {
       const dots = cell.createDiv({ cls: "cdh-dc-dots" });
       for (let i = 0; i < Math.min(4, dayEvs.length); i++) {
         const dot = dots.createSpan({ cls: "cdh-dc-dot" });
-        dot.style.backgroundColor = pendingMeeting(dayEvs[i])
+        dot.style.backgroundColor = owedMeeting(dayEvs[i])
           ? "#ff9f0a"
           : dayEvs[i].matchedCompany
           ? "#34c759"
@@ -3268,7 +3311,7 @@ export class DealHubView extends ItemView {
         const earlier = events.filter(e => e.isPast && e.dateStr < day).reverse();
         if (earlier.length) {
           const past = leftCol.createEl("details", { cls: "cdh-past-days" });
-          past.createEl("summary", { text: `过去 7 天 · ${earlier.length} 场` });
+          past.createEl("summary", { text: `已结束 · ${earlier.length} 场` });
           past.addEventListener("toggle", () => {
             if (past.open && past.childElementCount === 1) show(past.createDiv({ cls: "cdh-agenda-section" }), earlier);
           });
@@ -3287,6 +3330,8 @@ export class DealHubView extends ItemView {
         empty.createDiv({ cls: "cdh-empty-small", text: `暂无${heading}。` });
         empty.createEl("button", { cls: "cdh-link-btn", text: "回到今日时间轴" }).addEventListener("click", () => this.openAgenda("all"));
       }
+      const waiting = pending ? events.filter(event => event.review?.waiting).length : 0;
+      if (waiting) section.createDiv({ cls: "cdh-muted-text", text: `另有 ${waiting} 场刚结束，等纪要。两天后还没有才列入。` });
     }
     if (scope !== "pending" && feed.available && needsArchive.length) {
       const pending = rightCol.createEl("button", { cls: "cdh-agenda-queue" });
@@ -3343,12 +3388,12 @@ export class DealHubView extends ItemView {
   private renderAgendaEventCard(parent: HTMLElement, ev: CalendarEventItem, inSheet = false): void {
     const place = detectPlatformOrLocation(ev);
     const card = parent.createDiv({
-      cls: `cdh-agenda-card ${pendingMeeting(ev) ? "is-needs-archive" : ev.isPast ? "is-past" : ""}`,
+      cls: `cdh-agenda-card ${owedMeeting(ev) ? "is-needs-archive" : ev.isPast ? "is-past" : ""}`,
     });
 
     const timeCol = card.createDiv({ cls: "cdh-ac-time" });
     const dot = timeCol.createSpan({ cls: "cdh-stage-dot-sm" });
-    dot.style.backgroundColor = pendingMeeting(ev) ? "#ff9f0a" : ev.calendarColor || "#0a84ff";
+    dot.style.backgroundColor = owedMeeting(ev) ? "#ff9f0a" : ev.calendarColor || "#0a84ff";
     const tStack = timeCol.createDiv();
     tStack.createDiv({ text: ev.dateOnly ? "往次" : ev.allDay ? "全天" : ev.startTime, cls: "cdh-ac-start" });
     if (!ev.allDay && ev.endTime) tStack.createDiv({ text: ev.endTime, cls: "cdh-ac-end" });
@@ -3357,7 +3402,7 @@ export class DealHubView extends ItemView {
     const titleRow = mainCol.createDiv({ cls: "cdh-ac-title-row" });
     titleRow.createEl("button", { text: ev.summary, cls: "cdh-ac-title", attr: { "aria-label": `会议简报：${ev.summary}`, "aria-haspopup": "dialog" } })
       .addEventListener("click", () => this.showBrief(ev));
-    if (ev.review) titleRow.createSpan({ text: reviewLabel(ev.review.state), cls: `cdh-micro-badge ${pendingMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral"}` });
+    if (ev.review) titleRow.createSpan({ text: reviewLabel(ev.review), cls: `cdh-micro-badge ${owedMeeting(ev) ? "is-amber" : ev.review.state === "linked" ? "is-green" : "is-neutral"}` });
     if (formatRelativeDay(ev) === "进行中") titleRow.createSpan({ text: "进行中", cls: "cdh-micro-badge is-live" });
 
     const metaRow = mainCol.createDiv({ cls: "cdh-ac-meta" });
@@ -3993,11 +4038,26 @@ export class DealHubView extends ItemView {
 
   // ==================== TAB 5: 近期上传与归档 ====================
 
+  private changeInbox(run: () => void): void {
+    try { run(); }
+    catch (error) { new Notice((error as Error).message); return; }
+    this.engine.trigger("inbox-updated");
+  }
+
+  private renderDismissed(parent: HTMLElement): void {
+    const { dismissed } = this.plugin.inbox;
+    if (!dismissed) return;
+    const line = parent.createDiv({ cls: "cdh-inbox-dismissed" });
+    line.createSpan({ text: `已收起 ${dismissed} 件，只影响本机` });
+    line.createEl("button", { cls: "cdh-link-btn", text: "恢复" })
+      .addEventListener("click", () => this.changeInbox(() => this.plugin.inbox.restoreAll()));
+  }
+
   private renderArchiveTab(): void {
     const mode = this.plugin.getVaultMode();
     const isGeneral = mode === "general";
     const layout = this.bodyEl.querySelector<HTMLElement>(".cdh-archive-layout") ?? this.bodyEl.createDiv({ cls: "cdh-archive-layout" });
-    const pendingItems = this.engine.getPendingInboxItems();
+    const pendingItems = this.plugin.inbox.pending;
     if (phone) {
       const picker = this.bodyEl.querySelector<HTMLElement>(".cdh-mobile-sections") ?? this.bodyEl.createDiv({ cls: "cdh-mobile-sections",
         attr: { role: "group", "aria-label": "选择归档操作" } });
@@ -4044,6 +4104,7 @@ export class DealHubView extends ItemView {
         const term = this.inboxQuery.trim().toLowerCase();
         const items = term ? pendingItems.filter(item => item.path.toLowerCase().includes(term)) : pendingItems;
         title.setText(`待归档 · ${term ? `${items.length} / ` : ""}${pendingItems.length}`);
+        this.renderDismissed(queue);
         if (!items.length) {
           queue.createDiv({ text: term ? "没有匹配文件，试试其他关键词。" : "Inbox 和录音目录没有待整理文件。", cls: "cdh-empty-small" });
           return;
@@ -4060,6 +4121,9 @@ export class DealHubView extends ItemView {
           const preview = canPreview(item.path);
           if (preview || mobile) row.createEl("button", { cls: "cdh-link-btn", text: preview ? "预览" : "打开" })
             .addEventListener("click", () => preview ? this.preview(item.path) : void this.openNoteFile(item.path, false));
+          const hide = row.createEl("button", { cls: "cdh-link-btn cdh-inbox-hide", attr: { title: "不再提示。文件留在原处，改动后会再出现", "aria-label": `不再提示 ${item.name}` } });
+          setIcon(hide, "eye-off");
+          hide.addEventListener("click", () => this.changeInbox(() => this.plugin.inbox.dismiss([item])));
           if (mobile) return;
           const btn = row.createEl("button", { cls: "cdh-cc-btn" });
           addSvgIcon(btn, "sparkles", "cdh-xs-svg");

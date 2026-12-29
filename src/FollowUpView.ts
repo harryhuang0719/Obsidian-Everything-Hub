@@ -2,7 +2,8 @@ import { Menu, Modal, Notice, setIcon, type TFile } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CompanyEntity } from "./types";
 import { localDay, navigateChoices, renderBatch } from "./ui";
-import { ActionSource, FollowUp, FollowUpEdit, dueLabel, nextDay } from "./workflow";
+import type { ActionBatch } from "./main";
+import { ActionSource, FollowUp, FollowUpEdit, dueLabel, nextDay, type ActionMove } from "./workflow";
 import { actionStateLabels, FOCUS_LIMIT, validActionTime, validPlanDay, type ActionState } from "./dayPlan";
 import { DailyFocus, focusCommand } from "./dailyFocus";
 import { actionEntries, type ActionEntry as Entry, type ActionFilter, type DayGroup, type TodayQueue } from "./workday";
@@ -251,9 +252,13 @@ export function selectionButton(plugin: CdhDealHubPlugin, root: HTMLElement, but
   };
 }
 
+const REFUSED = { changed: "这条行动刚有改动，请看过最新内容再操作。", conflict: "这条行动有两个版本，请在设置中选择要保留的一个。",
+  editing: "这条行动正在编辑，请先保存或取消。" } as const;
+
 export class FollowUpView {
   private drafts = new Map<string, Draft>();
   private pending = new Set<string>();
+  private pressed = { at: 0, x: 0, y: 0 };
   private showDone = false;
   filter: ActionFilter = "open";
 
@@ -264,9 +269,11 @@ export class FollowUpView {
     private openAction: (key: string, id: string) => void,
     private openSource: (path: string) => void,
     private showMeeting: (event: CalendarEventItem, key: string) => void,
+    private moved: (key: string, batch: ActionBatch) => void,
   ) {}
 
   hasDraft(key: string): boolean { return this.drafts.has(key); }
+  isEditing(key: string, id: string): boolean { return this.drafts.get(key)?.previous?.id === id; }
 
   entries(includeDone = true): Entry[] { return actionEntries(this.plugin.settings.followUps, includeDone); }
 
@@ -314,9 +321,36 @@ export class FollowUpView {
       if (company) reviewed = this.plugin.activity.mark(company, edit.source, "read");
       if (reviewed) this.plugin.activity.flush();
     }
-    if (edit.kind === "save" || edit.kind === "remove") this.drafts.delete(key);
-    if (edit.kind === "toggle" && !edit.previous.completedAt) this.showDone = true;
+    this.drafts.delete(key);
     this.plugin.engine.trigger("actions-updated", key, reviewed);
+  }
+
+  /** A finished row leaves and the next one takes its place, where the second half of a double click or tap would hit it. */
+  private repeated({ detail, clientX: x, clientY: y }: MouseEvent): boolean {
+    const { at, x: left, y: top } = this.pressed, now = Date.now();
+    if (detail > 1 || (detail && now - at < 400 && Math.hypot(x - left, y - top) < 24)) return true;
+    this.pressed = { at: now, x, y };
+    return false;
+  }
+
+  private async move(key: string, action: FollowUp, kind: ActionMove, row: HTMLElement): Promise<void> {
+    const id = `${key}/${action.id}`, shown = this.showDone;
+    if (this.pending.has(id)) return;
+    this.pending.add(id);
+    row.inert = true;
+    row.setAttribute("aria-busy", "true");
+    if (kind === "toggle" && !action.completedAt) this.showDone = true;
+    try {
+      const batch = await this.plugin.updateFollowUps([{ key, item: action }], kind);
+      if (batch.changes.length) { this.moved(key, batch); return; }
+      new Notice(REFUSED[batch.skipped[0].reason]);
+    } catch (e) { new Notice(`行动未保存：${e instanceof Error ? e.message : String(e)}`); }
+    finally {
+      row.inert = false;
+      row.removeAttribute("aria-busy");
+      this.pending.delete(id);
+    }
+    this.showDone = shown;
   }
 
   renderProject(host: HTMLElement, company: CompanyEntity): void {
@@ -394,7 +428,7 @@ export class FollowUpView {
     const row = host.createDiv({ cls: `cdh-action-row ${done ? "is-done" : `is-${state}`}` });
     const check = row.createEl("button", { cls: "cdh-task-check", attr: { "aria-label": `${done ? "重新打开" : "完成"}：${action.text}` } });
     setIcon(check, done ? "check-circle-2" : "circle");
-    check.addEventListener("click", () => void this.commit(key, { kind: "toggle", previous: action }, row));
+    check.addEventListener("click", event => { if (!this.repeated(event)) void this.move(key, action, "toggle", row); });
     const body = row.createDiv({ cls: "cdh-task-body" });
     const project = this.plugin.engine.getCompany(key);
     if (inSheet || project) {
@@ -428,10 +462,10 @@ export class FollowUpView {
       else new Notice("会议关联已变化，请重新打开行动。");
     });
     if (done) return;
-    const later = () => void this.commit(key, { kind: "later", previous: action }, row);
+    const later = () => void this.move(key, action, "later", row);
     const label = action.due && action.due >= today ? "延期 1 天" : "移到明天";
     if (!mobile && !inSheet && scope !== "focus") row.createEl("button", { cls: "cdh-link-btn cdh-task-later", text: label,
-      attr: { "aria-label": `延期：${action.text}` } }).addEventListener("click", later);
+      attr: { "aria-label": `延期：${action.text}` } }).addEventListener("click", event => { if (!this.repeated(event)) later(); });
     const more = row.createEl("button", { cls: "cdh-action-more", attr: {
       "aria-label": `行动操作：${action.text}`, title: "今日重点、状态和日期", "aria-haspopup": "menu" } });
     setIcon(more, "ellipsis");

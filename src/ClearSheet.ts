@@ -1,0 +1,311 @@
+import { Modal, Notice, setIcon } from "obsidian";
+import type CdhDealHubPlugin from "./main";
+import type { CalendarEventItem } from "./calendarService";
+import { calendarGap, clearingCount, collectClearing, READING, runClearing, undoClearing, type ClearChoice, type Clearing, type ClearResult } from "./clearing";
+import { actionStateLabels } from "./dayPlan";
+import { MeetingReviewModal } from "./meetingArchive";
+import { localDay } from "./ui";
+import { changeSummary, dueLabel } from "./workflow";
+
+const SHORT = 6;
+/** A note that is still in the cloud must not hold up the whole list. */
+const READ_LIMIT = 1500;
+
+/** Without `on` the row can only be looked at: it needs a decision of its own. */
+interface Row { id: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem }
+interface Group { name: string; unit: string; rows: Row[] }
+
+const line = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
+
+/** What can take the keyboard without risk: the next press of Enter must not send, write or undo anything. */
+const controls = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLElement>("input,button:not(.cdh-clear-run,.cdh-clear-undo)")).filter(el => !el.closest("[hidden]"));
+
+interface Spot { name?: string; place: number }
+const spotOf = (root: HTMLElement, el: Element | null): Spot => ({ name: (el as HTMLElement | null)?.dataset?.at, place: controls(root).indexOf(el as HTMLElement) });
+
+/** A redraw removes what had the keyboard. It goes to the control of the same name, or else to the one in the same place. */
+export function focusNear(root: HTMLElement, { name, place }: Spot = { place: 0 }): void {
+  const all = controls(root);
+  (all.find(el => name && el.dataset.at === name) ?? all[Math.max(0, Math.min(place, all.length - 1))])?.focus({ preventScroll: true });
+}
+
+/** A held Enter key presses one button, not also the one that comes next. */
+export function pressOnce(root: HTMLElement): void {
+  root.addEventListener("keydown", event => { if (event.repeat && event.key === "Enter") event.preventDefault(); });
+}
+
+/** What was done and what was left alone, one line each. */
+export function drawOutcome(root: HTMLElement, done: readonly string[], left: readonly string[]): void {
+  const list = root.createDiv({ cls: "cdh-clear-result", attr: { role: "status" } });
+  const show = (icon: string, text: string, cls = "") => {
+    const row = list.createDiv({ cls: `cdh-clear-outcome ${cls}` });
+    setIcon(row.createSpan({ cls: "cdh-clear-mark" }), icon);
+    row.createSpan({ text });
+  };
+  for (const text of done) show("check", text);
+  for (const text of left) show("info", text, "is-left");
+}
+
+/** Shows what waits, ticks what is safe and does it in one go. Nothing changes until the button is pressed. */
+export class ClearSheet extends Modal {
+  private list!: Clearing;
+  private day = "";
+  private empty: ReadonlyMap<string, string> = new Map();
+  private readonly picks = new Map<string, boolean>();
+  private readonly opened = new Set<string>();
+  private later = false;
+  private busy = true;
+  private shown = false;
+  private prepared = false;
+  /** Why the list on screen has no meetings. Empty for a complete one and for the report. */
+  private gap = "";
+  /** The rows of the first complete list. Only these are ticked by themselves, what turns up later has not been seen yet. */
+  private first?: ReadonlySet<string>;
+
+  constructor(private plugin: CdhDealHubPlugin, private closed: () => void) { super(plugin.app); }
+
+  onOpen(): void {
+    this.shown = true;
+    this.setTitle("一键收尾");
+    this.modalEl.addClass("cdh-clear-dialog");
+    this.contentEl.addClass("cdh-intake-modal", "cdh-clear-sheet");
+    pressOnce(this.contentEl);
+    for (const event of ["calendar-updated", "index-updated"]) this.plugin.engine.on(event, this.arrived);
+    void this.prepare();
+  }
+
+  onClose(): void {
+    this.shown = false;
+    for (const event of ["calendar-updated", "index-updated"]) this.plugin.engine.off(event, this.arrived);
+    this.contentEl.empty();
+    this.closed();
+  }
+
+  /** News only redraws a list that was incomplete, never one under the pointer. */
+  private readonly arrived = () => {
+    if (!this.prepared) void this.prepare();
+    else if (!this.busy && this.gap && calendarGap(this.plugin) !== this.gap) this.refresh();
+  };
+
+  private async prepare(): Promise<void> {
+    this.refresh();
+    if (!this.plugin.engine.isMetadataReady) return;
+    this.prepared = true;
+    let timer = 0;
+    const late = new Promise<ReadonlyMap<string, string>>(done => { timer = window.setTimeout(() => done(this.empty), READ_LIMIT); });
+    this.empty = await Promise.race([this.plugin.inbox.empties(), late]);
+    window.clearTimeout(timer);
+    this.busy = false;
+    if (this.shown) this.refresh();
+  }
+
+  private refresh(note: readonly string[] = [], back?: Spot): void {
+    const root = this.contentEl, spot = back ?? spotOf(root, root.ownerDocument.activeElement);
+    this.day = localDay();
+    this.list = collectClearing(this.plugin);
+    this.gap = this.list.unread;
+    this.draw(note);
+    if (back || this.onTop) focusNear(root, spot);
+  }
+
+  /** A dialog that lies above the list keeps the keyboard, whoever opened it. */
+  private get onTop(): boolean {
+    return Array.from(this.containerEl.ownerDocument.querySelectorAll(".modal-container")).pop() === this.containerEl;
+  }
+
+  /** Opens another dialog. When it closes the list is up to date, and the keyboard is where it was. */
+  private cover(button: HTMLButtonElement, open: (closed: () => void) => void): void {
+    const spot = spotOf(this.contentEl, button);
+    open(() => { if (this.shown) this.refresh([], spot); });
+  }
+
+  private groups(): Group[] {
+    const { list, empty, plugin: { engine, work, profile } } = this;
+    const actions = list.actions.map(({ key, action }): Row => {
+      const state = work.plan.state(key, action.id);
+      return { id: `a:${key}:${action.id}`, title: action.text, on: state === "doing",
+        meta: line(engine.getCompany(key)?.name ?? action.project, dueLabel(action.due, this.day), state !== "doing" && actionStateLabels[state]) };
+    });
+    const meetings = list.meetings.map(({ event, action, path, reason }): Row => {
+      const when = `${event.dateStr.slice(5)} ${event.startTime}`.trim();
+      if (action === "ask") return { id: `m:${event.id}`, title: event.summary, meta: line(when, reason), review: event };
+      return { id: `m:${event.id}`, title: event.summary, on: true, review: event,
+        meta: line(when, action === "link" ? `关联《${engine.getNote(path!)?.title ?? path}》` : "设为无需归档", reason) };
+    });
+    const projects = list.projects.map(({ company, items }): Row => ({ id: `p:${company.key}`, title: company.name, on: true,
+      meta: line(changeSummary(items, profile.owner), items.slice(0, 2).map(item => item.label).join("、")) }));
+    const files = list.inbox.map(({ path, name, mtime, subfolder }): Row => ({ id: `i:${path}`, title: name, on: empty.has(path),
+      meta: line(localDay(new Date(mtime)).slice(5), empty.get(path) ?? subfolder) }));
+    return [{ name: "行动", unit: "项", rows: actions }, { name: "会议", unit: "场", rows: meetings },
+      { name: "动态", unit: "个", rows: projects }, { name: "收件箱", unit: "件", rows: files.sort((a, b) => Number(b.on) - Number(a.on)) }];
+  }
+
+  private ticked({ id, on }: Row): boolean { return on !== undefined && (this.picks.get(id) ?? (on && this.first?.has(id) !== false)); }
+
+  private choice(groups: readonly Group[]): ClearChoice {
+    const on = new Set(groups.flatMap(group => group.rows).filter(row => this.ticked(row)).map(row => row.id)), { list, later } = this;
+    return { later, actions: list.actions.filter(({ key, action }) => on.has(`a:${key}:${action.id}`)), meetings: list.meetings.filter(({ event }) => on.has(`m:${event.id}`)),
+      projects: list.projects.filter(({ company }) => on.has(`p:${company.key}`)), inbox: list.inbox.filter(({ path }) => on.has(`i:${path}`)) };
+  }
+
+  private describe({ actions, meetings, projects, inbox, later }: ClearChoice): string[] {
+    const links = meetings.filter(plan => plan.action === "link").length, skips = meetings.length - links;
+    return ([[actions, later ? `${actions.length} 项行动顺延到明天` : `完成 ${actions.length} 项行动`], [links, `关联 ${links} 场会议`], [skips, `${skips} 场会议无需归档`],
+      [projects, `${projects.length} 个项目动态标为已读`], [inbox, `${inbox.length} 件文件不再提示`]] as const).filter(([some]) => typeof some === "number" ? some : some.length).map(([, text]) => text);
+  }
+
+  private draw(note: readonly string[]): void {
+    const root = this.contentEl, scroll = root.querySelector(".cdh-clear-list")?.scrollTop ?? 0;
+    root.empty();
+    if (note.length) root.createDiv({ cls: "cdh-clear-note", text: note.join(" · "), attr: { role: "status" } });
+    if (!this.plugin.engine.isMetadataReady) { root.createDiv({ cls: "cdh-empty-small", text: "正在读取库内索引，完成后自动显示。" }); return; }
+    const groups = this.groups().filter(group => group.rows.length);
+    if (!this.busy && this.list.unread !== READING) this.first ??= new Set(groups.flatMap(group => group.rows.map(row => row.id)));
+    if (groups.length) {
+      const list = root.createDiv({ cls: "cdh-clear-list" });
+      const footer = root.createDiv({ cls: "cdh-clear-footer" });
+      const summary = footer.createDiv({ cls: "cdh-clear-summary", attr: { "aria-live": "polite" } });
+      const run = footer.createEl("button", { cls: "cdh-btn-primary cdh-clear-run" });
+      const update = () => {
+        const choice = this.choice(groups), count = clearingCount({ ...choice, waiting: 0, unread: "" });
+        summary.empty();
+        if (this.busy) summary.setText("正在检查收件箱…");
+        else this.describe(choice).forEach((part, i) => {
+          if (i) summary.appendText("\u00a0· ");
+          summary.createSpan({ cls: "cdh-clear-part", text: part });
+        });
+        run.setText(count ? `处理 ${count} 件` : "没有勾选");
+        run.disabled = this.busy || !count;
+      };
+      for (const group of groups) this.drawGroup(list, group, update);
+      this.drawAsides(list);
+      run.addEventListener("click", () => void this.run(this.choice(groups), run));
+      update();
+      list.scrollTop = scroll;
+    } else {
+      const done = root.createDiv({ cls: "cdh-clear-empty" });
+      setIcon(done.createSpan({ cls: "cdh-clear-mark" }), "check-check");
+      done.createDiv({ cls: "cdh-fb-title", text: this.list.unread ? "行动、动态和收件箱已清完" : "今天已清完" });
+      this.drawAsides(done);
+    }
+    const last = this.plugin.lastClearing;
+    if (last) {
+      const row = root.createDiv({ cls: "cdh-clear-last" });
+      row.createSpan({ text: `上次处理：${line(...last.done)}` });
+      this.undoButton(row);
+    }
+  }
+
+  private drawAsides(host: HTMLElement): void {
+    const { waiting, unread } = this.list;
+    if (waiting) host.createDiv({ cls: "cdh-clear-aside", text: `${waiting} 场会议刚结束，等纪要，两天后还没有才列入。` });
+    if (unread) host.createDiv({ cls: "cdh-clear-aside", text: `会议没有检查：${unread}` });
+  }
+
+  private drawGroup(host: HTMLElement, group: Group, changed: () => void): void {
+    const { name, rows, unit } = group, choices = rows.filter(row => row.on !== undefined);
+    const section = host.createDiv({ cls: "cdh-clear-group" });
+    const head = section.createDiv({ cls: "cdh-clear-head" }), label = head.createEl(choices.length ? "label" : "div");
+    const all = choices.length ? label.createEl("input", { type: "checkbox", attr: { "aria-label": `全选${name}`, "data-at": `all:${name}` } }) : undefined;
+    label.createSpan({ cls: "cdh-clear-name", text: name });
+    const total = head.createSpan({ cls: "cdh-muted-text" });
+    const boxes = new Map<Row, HTMLInputElement>();
+    const update = () => {
+      const count = choices.filter(row => this.ticked(row)).length;
+      total.setText(`${count}/${rows.length}`);
+      if (all) { all.checked = count > 0 && count === choices.length; all.indeterminate = count > 0 && count < choices.length; }
+      for (const [row, box] of boxes) box.checked = this.ticked(row);
+      changed();
+    };
+    all?.addEventListener("click", () => {
+      const on = choices.some(row => !this.ticked(row));
+      for (const row of choices) this.picks.set(row.id, on);
+      update();
+    });
+    if (name === "行动") this.drawMode(head, changed);
+    if (name === "收件箱") head.createSpan({ cls: "cdh-clear-hint", text: "勾选后本机不再提示，文件保留" });
+    const list = section.createDiv();
+    const show = (row: Row) => {
+      const item = list.createDiv({ cls: "cdh-clear-row" }), body = item.createEl(row.on === undefined ? "div" : "label");
+      if (row.on !== undefined) {
+        const box = body.createEl("input", { type: "checkbox", attr: { "data-at": row.id } });
+        boxes.set(row, box);
+        box.addEventListener("change", () => { this.picks.set(row.id, box.checked); update(); });
+      }
+      const info = body.createSpan({ cls: "cdh-clear-info" });
+      info.createSpan({ cls: "cdh-clear-title", text: row.title });
+      info.createSpan({ cls: "cdh-muted-text", text: row.meta });
+      const { review } = row;
+      if (!review) return;
+      const look = item.createEl("button", { cls: "cdh-cc-btn", text: "核对", attr: { "aria-haspopup": "dialog", "aria-label": `核对纪要：${row.title}`, "data-at": `look:${row.id}` } });
+      look.addEventListener("click", () => this.cover(look, closed => new MeetingReviewModal(this.plugin, review, undefined, undefined, closed).open()));
+    };
+    const short = this.opened.has(name) || rows.length <= SHORT + 1 ? rows.length : SHORT;
+    rows.slice(0, short).forEach(show);
+    if (short < rows.length) {
+      const more = section.createEl("button", { cls: "cdh-link-btn", text: `其余 ${rows.length - short} ${unit}`, attr: { "data-at": `more:${name}` } });
+      more.addEventListener("click", () => {
+        this.opened.add(name);
+        more.remove();
+        rows.slice(short).forEach(show);
+        update();
+        list.children[short].querySelector<HTMLElement>("input,button")?.focus({ preventScroll: true });
+      });
+    }
+    update();
+  }
+
+  private drawMode(head: HTMLElement, changed: () => void): void {
+    const group = head.createDiv({ cls: "cdh-clear-mode", attr: { role: "group", "aria-label": "对勾选的行动" } });
+    const buttons = ([[false, "标为完成"], [true, "顺延到明天"]] as const).map(([later, text]) => {
+      const button = group.createEl("button", { cls: "cdh-clear-choice", text, attr: { "data-at": text } });
+      button.addEventListener("click", () => { this.later = later; update(); changed(); });
+      return { later, button };
+    });
+    const update = () => { for (const { later, button } of buttons) button.setAttribute("aria-pressed", String(later === this.later)); };
+    update();
+  }
+
+  private async run(choice: ClearChoice, button: HTMLButtonElement): Promise<void> {
+    if (this.busy) return;
+    if (this.day !== localDay()) {
+      new Notice("日期已变化，列表已刷新，请再确认一次。");
+      this.refresh();
+      return;
+    }
+    this.busy = true;
+    for (const el of Array.from(this.contentEl.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button"))) el.disabled = true;
+    button.setText("正在处理…");
+    const result = await runClearing(this.plugin, choice);
+    this.busy = false;
+    if (this.shown) this.drawResult(result);
+    else new Notice(`${line(...result.done, ...result.left)}${result.done.length ? "。可在「一键收尾」里撤销" : ""}`);
+  }
+
+  private drawResult({ done, left }: ClearResult): void {
+    const root = this.contentEl;
+    root.empty();
+    this.gap = "";
+    drawOutcome(root, done, left);
+    const footer = root.createDiv({ cls: "cdh-clear-footer" });
+    if (done.length) this.undoButton(footer);
+    const rest = clearingCount(collectClearing(this.plugin));
+    if (rest) footer.createEl("button", { cls: "cdh-btn-secondary", text: `看余下 ${rest} 件` }).addEventListener("click", () => this.refresh());
+    const close = footer.createEl("button", { cls: "cdh-btn-primary", text: "完成" });
+    close.addEventListener("click", () => this.close());
+    close.focus({ preventScroll: true });
+  }
+
+  private undoButton(host: HTMLElement): void {
+    const button = host.createEl("button", { cls: "cdh-link-btn cdh-clear-undo", text: "撤销" });
+    button.addEventListener("click", async () => {
+      if (this.busy) return;
+      this.busy = button.disabled = true;
+      const { done, left } = await undoClearing(this.plugin);
+      this.busy = false;
+      const note = [done.length ? `已撤销：${done.join("、")}` : "没有可以撤销的内容", ...left];
+      if (this.shown) this.refresh(note);
+      else new Notice(note.join(" · "));
+    });
+  }
+}

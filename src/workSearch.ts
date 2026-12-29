@@ -2,7 +2,7 @@ import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
 import type { AttachmentRecord, CompanyEntity, NoteRecord, SearchFilter, SpaceId } from "./types";
 import { actionStateLabels } from "./dayPlan";
-import { pendingMeeting } from "./meetingArchive";
+import { owedMeeting } from "./meetingArchive";
 import { shouldIgnorePath } from "./normalizer";
 import { isNoteTemplate } from "./noteTemplates";
 import { formatFileSize, localDay, matchRank } from "./ui";
@@ -117,7 +117,7 @@ export function workSearch(plugin: CdhDealHubPlugin, filter: SearchFilter, limit
   if ((!kind || kind === "meeting") && (!noteType || filter.docType === "meeting") && plugin.feed.available && !plugin.calendarData.error) {
     for (const event of plugin.calendarData.events) {
       if (!event.isWorkMeeting || event.archived || event.isHoliday || event.allDay || event.startMs < cutoff ||
-          (!query && event.endMs <= now) || (filter.onlyNeedsReview && !pendingMeeting(event))) continue;
+          (!query && event.endMs <= now) || (filter.onlyNeedsReview && !owedMeeting(event))) continue;
       const project = event.matchedCompany;
       if (!inScope(project)) continue;
       // Do not consult invitation fields, even for scoring. Some subjects also

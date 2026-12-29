@@ -123,7 +123,7 @@ export function parseReplica(input: unknown): Replica {
   return replica;
 }
 
-function same(a: Value, b: Value): boolean {
+export function same(a: Value, b: Value): boolean {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
   return a.id === b.id && a.project === b.project && a.text === b.text && a.due === b.due &&
@@ -208,6 +208,12 @@ export function project(replicas: readonly Replica[], previous?: SharedState): {
     return a.due === b.due ? 0 : !a.due || (b.due && a.due > b.due) ? 1 : -1;
   });
   return { state, conflicts };
+}
+
+/** True while two devices disagree about this action. A batch leaves the choice to the person. */
+export function disputed(conflicts: readonly Conflict[], company: string, action: string): boolean {
+  const key = keyFor("action", company, action);
+  return conflicts.some(conflict => JSON.parse(conflict.id)[0] === key);
 }
 
 function writeRow(own: Replica, observed: readonly Replica[], key: string, value: Value): Row {

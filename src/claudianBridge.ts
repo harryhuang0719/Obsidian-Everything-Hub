@@ -44,15 +44,22 @@ function findAssistantLeaf(app: App, target: AiAssistantTarget): WorkspaceLeaf |
   return matched;
 }
 
-function tryInjectIntoLeaf(leaf: WorkspaceLeaf, text: string): boolean {
+/** Several chats stay in the page. Only the one on screen may receive a prompt. */
+function onScreen<T extends HTMLElement>(root: HTMLElement, selector: string): T | undefined {
+  const view = root.ownerDocument.defaultView!;
+  return Array.from(root.querySelectorAll<T>(selector)).find(el => {
+    for (let e: HTMLElement | null = el; e && e !== root; e = e.parentElement) if (view.getComputedStyle(e).display === "none") return false;
+    return true;
+  });
+}
+
+/** Undefined while there is no input box yet. False when it must be left alone. */
+function tryInjectIntoLeaf(leaf: WorkspaceLeaf, text: string): boolean | undefined {
   const root = leaf.view.containerEl;
-  if (!root) return false;
+  if (!root) return;
 
   // 1. Claudian 2.3+ (CodeMirror 6 contenteditable composer)
-  const cmContent = root.querySelector(
-    ".claudian-composer-editor .cm-content, .cm-content[contenteditable='true'], [role='textbox'][contenteditable='true']"
-  ) as HTMLElement | null;
-
+  const cmContent = onScreen(root, ".claudian-composer-editor .cm-content, .cm-content[contenteditable='true'], [role='textbox'][contenteditable='true']");
   if (cmContent) {
     // CodeMirror can render a non-empty placeholder inside an empty editor.
     if (cmContent.textContent?.trim()) {
@@ -69,27 +76,24 @@ function tryInjectIntoLeaf(leaf: WorkspaceLeaf, text: string): boolean {
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    const ok = root.ownerDocument.execCommand("insertText", false, text);
-    if (ok) return true;
+    return root.ownerDocument.execCommand("insertText", false, text);
   }
+  // Since 2.3.58 the editor is built when its plain box first receives the focus.
+  const asleep = onScreen(root, ".claudian-composer-editor[role='textbox']");
+  if (asleep) { asleep.focus(); return; }
 
   // 2. Claudian 2.0.x & Codex Panel standard textarea
-  const textarea = root.querySelector("textarea") as HTMLTextAreaElement | null;
-  if (textarea) {
-    if (textarea.value.trim()) return false;
-    textarea.focus();
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-      HTMLTextAreaElement.prototype,
-      "value"
-    )?.set;
-    if (nativeSetter) nativeSetter.call(textarea, text);
-    else textarea.value = text;
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    textarea.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
-  }
-
-  return false;
+  const textarea = onScreen<HTMLTextAreaElement>(root, "textarea");
+  if (!textarea) return;
+  // In its "!" mode Claudian 2.0 hands the whole box to a shell on Enter.
+  if (textarea.value.trim() || textarea.closest(".claudian-input-bang-bash-mode")) return false;
+  textarea.focus();
+  const nativeSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  if (nativeSetter) nativeSetter.call(textarea, text);
+  else textarea.value = text;
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  textarea.dispatchEvent(new Event("change", { bubbles: true }));
+  return true;
 }
 
 export async function sendPromptToAssistant(
@@ -116,22 +120,19 @@ export async function sendPromptToAssistant(
       ? getClaudianCommandId(app) || "realclaudian:open-view"
       : "codex-panel:open-panel";
 
-  let leaf = findAssistantLeaf(app, target);
-  if (!leaf) {
-    const executed =
-      internal.commands?.executeCommandById(cmdId) ||
-      (target === "claudian" && internal.commands?.executeCommandById("claudian:open-view"));
-    if (!executed) {
-      return copyInstead(`未检测到 ${label}。`);
-    }
-    await new Promise((r) => setTimeout(r, 260));
-    leaf = findAssistantLeaf(app, target);
-  } else {
-    app.workspace.revealLeaf(leaf);
-    await new Promise((r) => setTimeout(r, 120));
+  const open = findAssistantLeaf(app, target);
+  if (open) app.workspace.revealLeaf(open);
+  else if (!internal.commands?.executeCommandById(cmdId) && !(target === "claudian" && internal.commands?.executeCommandById("claudian:open-view"))) {
+    return copyInstead(`未检测到 ${label}。`);
   }
-
-  if (leaf && tryInjectIntoLeaf(leaf, prompt)) {
+  // A panel builds its input box some time after it opens.
+  let filled: boolean | undefined;
+  for (const until = Date.now() + 1000; filled === undefined && Date.now() < until;) {
+    await new Promise(done => setTimeout(done, 50));
+    const leaf = findAssistantLeaf(app, target);
+    if (leaf) filled = tryInjectIntoLeaf(leaf, prompt);
+  }
+  if (filled) {
     new Notice(`已将任务填入 ${label} 输入框（可直接按 Enter 发送）`);
     return true;
   }

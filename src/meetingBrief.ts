@@ -119,7 +119,7 @@ class MeetingBriefModal extends Modal {
     const range = event.dateOnly ? event.dateStr : event.allDay ? `${event.dateStr}${otherDay ? ` 至 ${endDay}` : ""} · 全天` :
       `${event.dateStr} ${event.startTime}–${otherDay ? `${endDay} ` : ""}${event.endTime}`;
     root.createDiv({ cls: "cdh-block-title", text: event.summary });
-    root.createDiv({ cls: "cdh-muted-text", text: [range, timing, review && reviewLabel(review.state)].filter(Boolean).join(" · ") });
+    root.createDiv({ cls: "cdh-muted-text", text: [range, timing, review && reviewLabel(review)].filter(Boolean).join(" · ") });
     const place = [event.calendarName, event.location && !/:\/\//.test(event.location) ? event.location : ""].filter(Boolean).join(" · ");
     if (place) root.createDiv({ cls: "cdh-muted-text", text: place });
     const feedback = root.createDiv({ cls: "cdh-action-error", attr: { role: "alert" } });

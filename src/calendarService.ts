@@ -1,7 +1,7 @@
 import type * as ChildProcess from "child_process";
 import type * as OS from "os";
 import type * as Path from "path";
-import { macCalendar } from "./runtime";
+import { CALENDAR_PRIVACY, macCalendar } from "./runtime";
 import { calendarLocal, matchCompanyFromTitle, safeMeetingUrl } from "./calendarSnapshot";
 import type { VaultIndexEngine } from "./indexEngine";
 import type { CompanyEntity } from "./types";
@@ -181,7 +181,18 @@ LEFT JOIN Location l ON ci.location_id = l.ROWID
 WHERE ${start} >= strftime('%s', 'now') - ${APPLE_EPOCH} - ${daysBack * 86400}
   AND ${start} <= strftime('%s', 'now') - ${APPLE_EPOCH} + ${daysForward * 86400}
 ORDER BY actual_start, oc.event_id
-LIMIT 160;`;
+LIMIT 600;`;
+}
+
+/** The store repeats an occurrence for every day it touches. Its first day carries the identity. */
+function mergeDays(rows: RawSqlRow[]): RawSqlRow[] {
+  const first = new Map<string, RawSqlRow>();
+  for (const row of rows) {
+    const id = row.has_recurrences === 0 && !row.orig_item_id ? `${row.event_id}` : `${row.event_id}:${row.actual_start}`;
+    const kept = first.get(id);
+    if (!kept || row.occurrence < kept.occurrence) first.set(id, row);
+  }
+  return Array.from(first.values());
 }
 
 export async function fetchMacCalendarEvents(
@@ -205,7 +216,7 @@ export async function fetchMacCalendarEvents(
     const read = (identity: boolean, actual: boolean): void => {
       const sql = calendarSql(daysBack, daysForward, identity, actual);
       execFile("/usr/bin/sqlite3", ["-readonly", "-json", dbPath, sql],
-        { timeout: 5000, maxBuffer: 2 * 1024 * 1024 }, (err, output, stderr) => {
+        { timeout: 5000, maxBuffer: 6 * 1024 * 1024 }, (err, output, stderr) => {
           if (!err) return resolve(output);
           // Old stores may lack one or both groups of optional columns. Never
           // retry access failures or surface database contents and paths.
@@ -220,13 +231,14 @@ export async function fetchMacCalendarEvents(
   });
   if (stdout === undefined) return {
     events: [], fetchedAt: Date.now(),
-    error: "未能读取 Mac 日历。请检查本机日历及「系统设置 → 隐私与安全性」后重试。不授予额外系统权限也可继续使用工作台。",
+    error: `未能读取 Mac 日历。请在${CALENDAR_PRIVACY}中允许 Obsidian，然后重新打开它。不授权也可继续使用工作台。`,
   };
 
   let rows: RawSqlRow[];
   try {
     rows = stdout.trim() ? JSON.parse(stdout) : [];
     if (!Array.isArray(rows)) throw new Error("Invalid calendar response");
+    rows = mergeDays(rows);
   } catch {
     return { events: [], error: "日历数据不完整，请稍后重试。", fetchedAt: 0 };
   }

@@ -560,6 +560,22 @@ export function parseDate(fm: Record<string, unknown> | undefined, basename: str
   return { date: "", dateMs: mtime, hasExplicitDate: false };
 }
 
+const REVIEWED = /(?:(?:复核|复审|校对|核验)通过|已(?:复核|复审|校对))(?:完成|完毕|无误)?(.*)$/;
+/** What can follow a finished review: a version, a date, someone in brackets, what was done next, and marks. */
+const CLOSING = /^(?:一遍|全文|并.*|[、/]\s*已.*|[:：]\s*无误|\s*v\d\S*|\s*[\d./年月日-]+|\s*[（(].*[)）])?[^\p{L}\p{N}%％]*$/u;
+const PARTLY = /[第仅除章节页前后]|大纲|摘要|要点|数字/;
+
+/** A finished review recorded in the note outranks a file name that was never changed back.
+ * Anything that is planned, partial or denied is not finished. */
+function reviewDone(status: string): boolean {
+  if (/待[^；，。;,]{0,6}(?:确认|核|审(?![议批])|校)/.test(status)) return false;
+  return status.split(/[；，。;,\n]/).some(part => {
+    const text = part.trim(), rest = REVIEWED.exec(text)?.[1];
+    if (/(?:^|[_-])reviewed$/i.test(text)) return !/(?:^|[_-])(?:not|never|be|partially|partly|half)[_-]/i.test(text);
+    return rest !== undefined && CLOSING.test(rest) && !PARTLY.test(rest) && !/[未没尚]|部分|一半/.test(text);
+  });
+}
+
 export function parseNoteRecord(file: TFile, cache: CachedMetadata | null, profile: VaultProfile): NoteRecord {
   const fm = cache?.frontmatter as Record<string, unknown> | undefined;
   const path = file.path;
@@ -614,7 +630,7 @@ export function parseNoteRecord(file: TFile, cache: CachedMetadata | null, profi
     !isIndexOrUtility &&
     (hasSetMe ||
       /待.*复核|待核|含混|未经录音|未独立复核|draft/i.test(reviewStatus) ||
-      /日期待核|待核|待确认/.test(basename));
+      (/日期待核|待核|待确认/.test(basename) && !reviewDone(reviewStatus)));
 
   return {
     path,

@@ -83,7 +83,7 @@ export class CalendarAccess extends Modal {
     if (feed.available) {
       const work = plugin.calendarData.events.filter(e => e.isWorkMeeting);
       const count = work.filter(e => e.matchedCompany).length;
-      note(`${work.length} 场工作会议，${count} 场已匹配项目。过去 7 天至未来 14 天，日历只读。`);
+      note(`${work.length} 场工作会议，${count} 场已匹配项目。过去 7 天至未来 14 天，未处理的会议另保留到 21 天。日历只读。`);
       if (plugin.calendarData.error) error.setText(plugin.calendarData.error);
     }
     if (macCalendar && !feed.readsMac) {

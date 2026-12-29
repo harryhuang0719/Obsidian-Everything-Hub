@@ -150,7 +150,7 @@ export async function handOver(plugin: CdhDealHubPlugin, items: readonly Pending
   const live = plugin.inbox.current(items);
   if (live.length < items.length) new Notice(`${items.length - live.length} 件文件刚有变化，没有交出。`);
   if (!live.length) return;
-  const files = live.map(({ path, mtime }) => ({ path, date: localDay(new Date(mtime)) }));
+  const twins = plugin.inbox.twins(), files = live.map(({ path, mtime }) => ({ path, date: twins.get(path)?.day ?? localDay(new Date(mtime)), beside: twins.get(path)?.notes.map(note => note.path) }));
   await giveTask(plugin, buildInboxPrompt({ profile: plugin.profile, mode: plugin.getVaultMode(), files }), live, target);
 }
 

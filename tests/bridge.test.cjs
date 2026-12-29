@@ -103,6 +103,18 @@ test("one task covers all waiting files, one after the other, and says where eac
   assert.match(filing.buildInboxPrompt({ profile: team, mode: "cdh", files: waiting }), /检查 `10-林夏\/` 下/);
 });
 
+test("a file whose talk already has a note goes along with that note, to be completed instead of doubled", () => {
+  const files = [{ ...waiting[0], beside: ["Active Deals/青禾/【青禾】- 访谈.md", "CDH Team/青禾/二次访谈.md"] }, waiting[1]];
+  for (const [mode, profile] of [["general", personal], ["cdh", team]]) {
+    const task = filing.buildInboxPrompt({ profile, mode, files });
+    assert.match(task, /- `1\. Inbox\/访谈\.md`（2026-12-20，同一天已有 `Active Deals\/青禾\/【青禾】- 访谈\.md`、`CDH Team\/青禾\/二次访谈\.md`）\n- `1\. Inbox\/Recording\/a\.webm`（2026-12-21）\n/);
+    assert.match(task, /标了「同一天已有」的，先和那篇对照：是同一场会就把缺的内容补进那篇，在它的 `source` 属性里补上原件，不另建笔记。/);
+    // A colleague's note must stay as it is, and the file must not be left lying either.
+    assert.match(task, /那篇在同事目录或同步来的镜像（如 `CDH Team\/`）里的，不要改动，照常单独归档，在新笔记里链接那篇。不是同一场的，也单独归档。/);
+    assert.doesNotMatch(filing.buildInboxPrompt({ profile, mode, files: waiting }), /同一天已有/);
+  }
+});
+
 test("a task for one file has none of the rules about several", () => {
   const task = filing.buildInboxPrompt({ profile: personal, mode: "general", files: waiting.slice(0, 1) });
   assert.match(task, /^请把收件箱里的这件资料/);

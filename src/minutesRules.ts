@@ -1,5 +1,5 @@
 import type { CalendarEventItem } from "./calendarService";
-import { FIELD_WORDS } from "./normalizer";
+import { FIELD_WORDS, parseDate } from "./normalizer";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { nextDay } from "./workflow";
 
@@ -190,6 +190,28 @@ function distinct(notes: readonly NoteRecord[]): NoteRecord[] {
     if (!kept.some(other => copies(other, note))) kept.push(note);
   }
   return kept;
+}
+
+/** What a file name can call the company of a note: its whole name, or the part that people say. */
+function calledIn(text: string, company: string, common: Common): boolean {
+  const whole = fold(company), han = HAN.exec(whole)?.[0] ?? "";
+  const latin = ` ${text.replace(/[^\p{Script=Latin}\p{N}]+/gu, " ")} `;
+  // Whether a name is everywhere takes a look at every title, so that comes last.
+  const fits = (name: string) => (HAN.test(name) ? name.length > 1 && text.includes(name) : name.length > 2 && latin.includes(` ${name} `)) && !nobody(name) && !common(name);
+  return fits(whole) || (!!han && (fits(han) || fits(HEAD.exec(han)?.[1] ?? "")));
+}
+
+/** The day in a note's name is the day of the talk. Its date can be the day it was filed. */
+export const talkDays = (n: NoteRecord) => [...new Set([n.date, parseDate(undefined, n.basename, 0).date])].filter(Boolean);
+
+/** Filed minutes of the talk that a waiting file is about: of its day, and about the company in its name, or else with a full name from it in their title.
+ * One talk often leaves two records, an app's summary and a transcript. This is a hint for the reader, never a confirmation. */
+export function sameTalk(name: string, day: string, notes: readonly NoteRecord[], common: Common = () => false): NoteRecord[] {
+  const text = fold(name), words = wordsOf(name)[0].filter(word => FULL.test(word) && !nobody(word) && !common(word));
+  const minutes = notes.filter(n => talkDays(n).includes(day) && availableMeetingNote(n) && !NOT_MINUTES.test(n.title) &&
+    (isMinutes(n) || (MEETING_TITLE.test(n.title) && !["bp", "email", "research"].includes(n.docType))));
+  const about = minutes.filter(n => calledIn(text, n.company, common));
+  return distinct(about.length ? about : minutes.filter(n => words.some(word => fold(n.title).includes(word))));
 }
 
 export function isMinutes(n: NoteRecord): boolean {

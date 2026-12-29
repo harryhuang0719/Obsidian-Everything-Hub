@@ -41,6 +41,7 @@ import {
   openClaudianSidebar,
   sendPromptToAssistant,
 } from "./claudianBridge";
+import { placeOf, twinLabel } from "./inboxQueue";
 import { VaultIndexEngine, type PendingInboxItem } from "./indexEngine";
 import type CdhDealHubPlugin from "./main";
 import type { ActionBatch } from "./main";
@@ -4129,7 +4130,7 @@ export class DealHubView extends ItemView {
       });
       if (search.value !== this.inboxQuery) search.value = this.inboxQuery;
       const queue = pendingBox.querySelector<HTMLElement>(".cdh-inbox-queue") ?? pendingBox.createDiv({ cls: "cdh-inbox-queue" });
-      const filed = this.plugin.inbox.filed();
+      const filed = this.plugin.inbox.filed(), twins = this.plugin.inbox.twins();
       const give = async (button: HTMLButtonElement, files: readonly PendingInboxItem[]) => {
         button.disabled = true;
         try { await handOver(this.plugin, files, intake.target); } finally { button.disabled = false; }
@@ -4158,7 +4159,7 @@ export class DealHubView extends ItemView {
           const line = info.createDiv({ cls: "cdh-kh-left" });
           line.createSpan({ text: item.ext.toUpperCase(), cls: "cdh-ext-badge" });
           line.createSpan({ text: item.name, cls: "cdh-fr-name" });
-          info.createDiv({ cls: "cdh-muted-text", text: [filed.get(item.path) ?? item.subfolder, formatFileSize(item.size), formatTimeAgo(item.mtime), this.plugin.inbox.handed(item)].filter(Boolean).join(" · ") });
+          info.createDiv({ cls: "cdh-muted-text", text: [filed.get(item.path) ?? (twins.has(item.path) ? twinLabel(twins.get(item.path)!) : placeOf(item)), formatFileSize(item.size), formatTimeAgo(item.mtime), this.plugin.inbox.handed(item)].filter(Boolean).join(" · ") });
           const preview = canPreview(item.path);
           if (preview || mobile) row.createEl("button", { cls: "cdh-link-btn", text: preview ? "预览" : "打开" })
             .addEventListener("click", () => preview ? this.preview(item.path) : void this.openNoteFile(item.path, false));

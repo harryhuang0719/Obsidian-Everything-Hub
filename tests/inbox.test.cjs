@@ -6,7 +6,7 @@ const { plugin, settle } = require("./plugin.cjs");
 const { text, button } = require("./dom.cjs");
 const { assistant } = require("./desk.cjs");
 
-const { inboxPending, noBody, InboxQueue } = load(["inboxQueue"]);
+const { inboxPending, noBody, InboxQueue, sameTalk, twinLabel } = load(["inboxQueue", "minutesRules"]);
 const KEY = "cdh-deal-hub:inbox-dismissed:v1";
 
 test("the queue lists what is waiting, not what a workflow already filed or wrote there", () => {
@@ -151,6 +151,73 @@ test("with an empty inbox no note is looked at", () => {
   const q = queue([]);
   q.engine.getAllNotes = () => assert.fail("there is nothing to look for");
   assert.equal(q.inbox.filed().size, 0);
+  assert.equal(q.inbox.twins().size, 0);
+});
+
+const talk = (basename, company = "", extra) => ({ path: `Active Deals/${basename}.md`, basename, title: basename, company, companyKey: company, docType: "meeting", date: "2026-12-10", hasExplicitDate: true,
+  mtime: 9000, stageNote: "", isIndexOrUtility: false, ...extra });
+const found = (name, notes, day = "2026-12-10", common) => sameTalk(name, day, notes, common).map(n => n.basename);
+
+test("a file and a note of one day are about the same talk when the name of the file holds whom the note is about", () => {
+  for (const [name, title, company] of [["青黛科技-远山资本会议纪要", "【青黛科技】- 20261210 - 会议纪要", "青黛科技"], ["AI要点-海若投后会议纪要", "【海若机器人】- 20261210 - 投后会议", "海若机器人"],
+    ["Hairuo-20261210-CEO林夏", "【Hairuo】- 20261210 - 林总", "Hairuo"], ["第一远山——墨川石油分享会会议纪要", "墨川石油 - 第一远山分享会纪要", ""], ["沧澜-林夏之", "【云岫】- 林夏之访谈", "云岫"],
+    ["墨川药业（Mochuan）交流", "墨川药业 Mochuan", "墨川药业（Mochuan）"], ["时代玻璃交流纪要", "管理层访谈", "时代玻璃（Shidai）"]]) assert.deepEqual(found(name, [talk(title, company)]), [title], name);
+  // The date in the name is the day of the talk. The property can be the day it was filed.
+  const late = talk("【青黛科技】- 20261210 - 访谈", "青黛科技", { date: "2026-12-11" });
+  assert.deepEqual(found("青黛科技访谈", [late]), [late.basename]);
+  assert.deepEqual(found("青黛科技访谈", [late], "2026-12-11"), [late.basename]);
+});
+
+test("another day, another company, a shared field or the reader's own firm say nothing about a file", () => {
+  const minutes = talk("【青黛科技】- 会议纪要", "青黛科技");
+  for (const day of ["2026-12-09", ""]) assert.deepEqual(found("青黛科技会议纪要", [minutes], day), []);
+  assert.deepEqual(found("会议纪要", [minutes]), []);
+  assert.deepEqual(found("2026-12-10T02-43-17-472Z", [minutes]), []);
+  assert.deepEqual(found("海若机器人会议纪要", [minutes]), []);
+  assert.deepEqual(found("机器人周报", [talk("海若机器人交流", "海若机器人"), talk("行业交流", "机器人")]), []);
+  assert.deepEqual(found("云岫-远山资本会议纪要", [talk("远山资本内部会议", "远山资本")], undefined, name => name.startsWith("远山")), []);
+  assert.deepEqual(found("supermanager 访谈", [talk("Manager 访谈", "Manager"), talk("QX 访谈", "QX")]), []);
+  assert.deepEqual(found("QX 访谈", [talk("QX 访谈", "QX")]), [], "two letters are in too many names");
+  assert.deepEqual(found("青黛科技会议纪要", [talk("访谈", "青")]), []);
+  for (const extra of [{ docType: "bp" }, { docType: "email" }, { docType: "research" }, { hasExplicitDate: false, date: "" }, { stageNote: "intake-pending" }, { isIndexOrUtility: true }, { path: "1. Inbox/青黛科技.md" }])
+    assert.deepEqual(found("青黛科技会议纪要", [talk("【青黛科技】- 会议纪要", "青黛科技", extra)]), [], JSON.stringify(extra));
+  assert.deepEqual(found("青黛科技访谈", [talk("【青黛科技】- 访谈提纲", "青黛科技")]), [], "a preparation is no record");
+});
+
+test("only minutes count, and those about the company come before those that share a name", () => {
+  const minutes = talk("【青黛科技】- 管理层访谈", "青黛科技"), todo = talk("待办", "青黛科技", { docType: "other" }), memo = talk("投资备忘录", "青黛科技", { docType: "portfolio" });
+  assert.deepEqual(found("AI要点-青黛科技会议纪要", [todo, memo, minutes]), [minutes.basename]);
+  assert.deepEqual(found("AI要点-青黛科技会议纪要", [todo, memo]), []);
+  assert.deepEqual(found("AI要点-青黛科技会议纪要", [talk("青黛科技路演", "青黛科技", { docType: "sourcing" })]), ["青黛科技路演"], "a title can say it too");
+  const other = talk("访谈-林夏之", "青黛科技"), right = talk("墨川药业管理层访谈", "墨川药业");
+  assert.deepEqual(found("林夏之-墨川药业会议", [other, right]), [right.basename]);
+  assert.deepEqual(found("林夏之-墨川药业会议", [other]), [other.basename]);
+});
+
+test("material from the day of a meeting is no second record of it", () => {
+  const record = ["青黛科技访谈.md", "青黛科技.txt", "青黛科技.M4A", "青黛科技 0.webm", "AI要点-青黛科技.docx", "青黛科技会议纪要.pdf", "青黛科技录音转写.doc"];
+  const material = ["青黛科技BP.pdf", "青黛科技融资计划书.pptx", "青黛科技会议纪要.pptx", "青黛科技财务模型.xlsx", "青黛科技投资协议.docx", "青黛科技访谈.jpg", "青黛科技交流材料.pdf", "青黛科技会议议程.docx", "青黛科技会议邀请.pdf", "青黛科技会议通知.pdf"];
+  const q = queue([...record, ...material].map(name => `1. Inbox/${name}`)), at = new Date(2026, 11, 10, 9).getTime();
+  for (const item of q.items) Object.assign(item, { mtime: at, ext: item.name.split(".").pop().toLowerCase() });
+  q.engine.getAllNotes = () => [talk("【青黛科技】- 管理层访谈", "青黛科技")];
+  q.app.metadataCache = { getCache: () => null };
+  assert.deepEqual([...q.inbox.twins().keys()], record.map(name => `1. Inbox/${name}`));
+});
+
+test("the same note in the team's mirror is one note, and the reader's own copy comes first", () => {
+  const own = talk("【青黛科技】- 会议纪要", "青黛科技"), other = talk("【青黛科技】- 管理层访谈", "青黛科技");
+  assert.deepEqual(sameTalk("青黛科技会议纪要", "2026-12-10", [{ ...own, path: `CDH Team/${own.path}` }, other, own]).map(n => n.path), [own.path, other.path]);
+});
+
+test("the day of a file is in its name, else in its date property, else the day it was saved", () => {
+  const files = ["1. Inbox/青黛科技-20261210-访谈.md", "1. Inbox/青黛科技访谈.md", "1. Inbox/AI要点-青黛科技.docx", "1. Inbox/青黛科技 2026-12-08.docx", "1. Inbox/录音.m4a"], q = queue(files);
+  const at = new Date(2026, 11, 10, 9).getTime();
+  q.items.forEach(item => { item.mtime = item.ext === "md" && item.path === files[1] ? new Date(2026, 11, 20).getTime() : at; item.ext = item.path.split(".").pop(); });
+  q.engine.getAllNotes = () => [talk("【青黛科技】- 会议纪要", "青黛科技"), talk("【青黛科技】- 二次访谈", "青黛科技", { date: "2026-12-20" })];
+  q.app.metadataCache = { getCache: path => path === files[1] ? { frontmatter: { date: "2026-12-10" } } : null };
+  assert.deepEqual([...q.inbox.twins()].map(([path, { day, notes }]) => [path, day, notes.map(n => n.basename)]), files.slice(0, 3).map(path => [path, "2026-12-10", ["【青黛科技】- 会议纪要"]]));
+  const title = notes => twinLabel({ day: `${new Date().getFullYear()}-03-05`, notes });
+  assert.deepEqual([title([talk("甲")]), title([talk("甲"), talk("乙")]), twinLabel({ day: "2019-03-05", notes: [talk("甲")] })], ["03-05 已有《甲》", "03-05 已有《甲》等 2 篇", "2019-03-05 已有《甲》"]);
 });
 
 test("what went to the assistant is remembered for that version, and only what is still as shown can go", () => {
@@ -229,6 +296,19 @@ test("the archive page gives everything it lists to the assistant as one task, w
   await settle();
   w.filter("");
   assert.equal(text(w.all()), "交给助手 2 件", "only what is new");
+});
+
+test("the archive page says which files have a note already and which failed, and the task names that note", async t => {
+  const at = Date.now() - 20 * 86400_000, date = new Date(at - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10), NOTE = "Active Deals/北辰光电/【北辰光电】- 管理层访谈.md";
+  const FILE = `1. Inbox/${date} AI要点-北辰光电会议纪要.docx`; // saved again a week later
+  const w = await archive(t, { [FILE]: { mtime: at + 7 * 86400_000 }, "1. Inbox/Recording/processed/failed/录音-9.webm": { mtime: at },
+    [NOTE]: { fields: { project: "北辰光电", type: "meeting", date }, mtime: at + 1000 } }), panel = assistant(w), { row } = w;
+  assert.match(text(row("AI要点")), new RegExp(`${date.slice(5)} 已有《【北辰光电】- 管理层访谈》`));
+  assert.match(text(row("录音-9")), /自动处理失败/);
+  assert.doesNotMatch(text(row("录音-9")), /processed/);
+  button(row("AI要点"), "归档").click();
+  await settle();
+  assert.ok(panel.box.value.includes(`- \`${FILE}\`（${date}，同一天已有 \`${NOTE}\`）\n`), panel.box.value);
 });
 
 test("one row goes to the assistant that is chosen on the page", async t => {

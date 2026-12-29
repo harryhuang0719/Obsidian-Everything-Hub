@@ -551,6 +551,75 @@ test("files that need nothing are ticked, and the others go to the assistant as 
   assert.equal(w.box("访谈.md").checked, false);
 });
 
+const SUMMARY = "1. Inbox/AI要点-北辰光电会议纪要.md", TALK = "Active Deals/北辰光电/【北辰光电】- 管理层访谈.md";
+const twice = () => ({ notes: { [SUMMARY]: { fields: { date: dayFrom(-20) }, mtime: Date.now() - 6 * DAY, body: "对方介绍了扩产计划。" }, "1. Inbox/AI要点-北辰光电.docx": { mtime: Date.now() - 20 * DAY },
+  [TALK]: { fields: { project: "北辰光电", type: "meeting", date: dayFrom(-20) }, mtime: Date.now() - 19 * DAY, body: "逐字记录。" } } });
+
+test("a file whose talk already has a note is set apart, and is neither ticked by itself nor given to the assistant", async t => {
+  const w = await sheet(t, twice()), panel = assistant(w), NAME = "收件箱 · 可能已有纪要";
+  await w.start();
+  assert.deepEqual(titles(w.group(NAME)).sort(), ["AI要点-北辰光电.docx", "AI要点-北辰光电会议纪要.md"].sort());
+  // The day of the talk, not the day the file was saved.
+  for (const name of ["AI要点-北辰光电会议纪要.md", "AI要点-北辰光电.docx"]) assert.match(text(w.row(name).querySelector(".cdh-muted-text")), new RegExp(`^(?:\\d{4}-)?${dayFrom(-20).slice(5)} 已有《【北辰光电】- 管理层访谈》$`));
+  assert.match(text(w.group(NAME).querySelector(".cdh-clear-head")), /0\/2.*勾选后本机不再提示，文件保留/);
+  assert.deepEqual(titles(w.group("收件箱 · 待归档")), ["访谈.md"]);
+  for (const box of [...w.top().querySelectorAll("input[type=checkbox]")].filter(el => el.checked && !el.dataset.at.startsWith("all:"))) box.click();
+  w.box("访谈.md").click();
+  w.group(NAME).querySelector(".cdh-clear-head input").click();
+  assert.match(text(w.top().querySelector(".cdh-clear-summary")), /^2 件文件不再提示 · 1 件交给助手归档$/);
+  w.go().click();
+  await settle();
+  assert.match(panel.box.value, /这件资料[^]*访谈\.md/);
+  assert.deepEqual(w.hub.inbox.pending.map(item => item.name).sort(), ["空白.md", "访谈.md"].sort());
+});
+
+test("a file that its note names as the source needs nothing, whatever else is known about it", async t => {
+  const { notes } = twice();
+  Object.assign(notes[TALK], { mtime: Date.now() - DAY }).fields.source = SUMMARY;
+  const w = await sheet(t, { notes });
+  await w.start();
+  assert.ok(titles(w.group("收件箱 · 不用归档")).includes("AI要点-北辰光电会议纪要.md"));
+  assert.deepEqual(titles(w.group("收件箱 · 可能已有纪要")), ["AI要点-北辰光电.docx"]);
+});
+
+test("such a file can be read next to the note, and the list is still there afterwards", async t => {
+  const w = await sheet(t, twice());
+  await w.start();
+  w.box("AI要点-北辰光电会议纪要.md").click();
+  const look = title => button(w.row(title), "对照");
+  look("AI要点-北辰光电会议纪要.md").click();
+  await settle();
+  assert.equal(w.screen.modals.length, 2);
+  assert.equal(w.top().querySelectorAll(".cdh-reader").length, 2, "both records side by side");
+  assert.match(text(w.top()), /AI要点-北辰光电会议纪要[^]*管理层访谈/);
+  w.screen.modals.at(-1).close();
+  assert.ok(w.box("AI要点-北辰光电会议纪要.md").checked, "the ticks are as they were");
+  look("AI要点-北辰光电.docx").click();
+  await settle();
+  assert.equal(w.top().querySelectorAll(".cdh-reader").length, 1, "a file that cannot be shown here leaves the note alone");
+  assert.match(text(w.top()), /管理层访谈/);
+  w.screen.modals.at(-1).close();
+  w.emit("delete", w.drop(TALK));
+  await settle();
+  look("AI要点-北辰光电会议纪要.md").click();
+  assert.equal(w.screen.modals.length, 1);
+  assert.match(w.api.notices.at(-1), /那篇笔记已移动或删除，清单已更新/);
+  assert.equal(w.group("收件箱 · 可能已有纪要"), undefined);
+  assert.equal(w.box("AI要点-北辰光电会议纪要.md").checked, false, "it was ticked because of that note");
+});
+
+test("a tick for one note does not go over to another", async t => {
+  const w = await sheet(t, twice());
+  await w.start();
+  w.box("AI要点-北辰光电会议纪要.md").click();
+  w.emit("delete", w.drop(TALK));
+  w.emit("create", w.put("Active Deals/北辰光电/二次访谈.md", { fields: { project: "北辰光电", type: "meeting", date: dayFrom(-20) } }));
+  await settle();
+  w.screen.modals.at(-1).refresh();
+  assert.match(text(w.row("AI要点-北辰光电会议纪要.md")), /已有《二次访谈》/);
+  assert.equal(w.box("AI要点-北辰光电会议纪要.md").checked, false);
+});
+
 test("the open files can be hidden instead, and that is taken back like everything else", async t => {
   const w = await sheet(t, recorded()), panel = assistant(w), all = () => w.group("收件箱 · 待归档").querySelector(".cdh-clear-head input");
   await w.start();

@@ -973,7 +973,7 @@ export default class CdhDealHubPlugin extends Plugin {
     catch { new Notice("未能打开原件，请检查文件是否已下载。"); }
   }
 
-  public readNote(file: TFile, compare?: true, closeParent?: () => void): void {
+  public readNote(file: TFile, compare?: TFile | true, closeParent?: () => void): void {
     if (linkedFile(this, file, "") !== file) { new Notice("笔记已移动或尚未索引。"); return; }
     openFilePreview(this, file.path, path => void this.openOriginal(path), { compare, closeParent });
   }

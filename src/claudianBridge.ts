@@ -202,16 +202,17 @@ function filingRules({ profile: { owner, ownerRoot }, mode }: Filing, paths: rea
 }
 
 /** One task for files that have been waiting. Unlike an upload they need not belong together. */
-export function buildInboxPrompt({ files, ...filing }: Filing & { files: readonly { path: string; date: string }[] }): string {
+export function buildInboxPrompt({ files, ...filing }: Filing & { files: readonly { path: string; date: string; beside?: readonly string[] }[] }): string {
   const several = files.length > 1;
   return [
     `请把收件箱里的这${several ? ` ${files.length} ` : ""}件资料按当前${filing.mode === "general" ? "个人库" : "团队库"}规范整理并归档：`,
     "",
     "【待处理文件】",
-    ...files.map(({ path, date }) => `- \`${path}\`（${date}）`),
+    ...files.map(({ path, date, beside }) => `- \`${path}\`（${date}${beside?.length ? `，同一天已有 ${beside.map(note => `\`${note}\``).join("、")}` : ""}）`),
     "",
     "【归档要求】",
     ...(several ? ["- 逐件处理，完成一件再开始下一件；同一场会议的录音、转写和要点合成一篇。没有正文的跳过。"] : []),
+    ...(files.some(file => file.beside?.length) ? ["- 标了「同一天已有」的，先和那篇对照：是同一场会就把缺的内容补进那篇，在它的 `source` 属性里补上原件，不另建笔记。那篇在同事目录或同步来的镜像（如 `CDH Team/`）里的，不要改动，照常单独归档，在新笔记里链接那篇。不是同一场的，也单独归档。"] : []),
     ...filingRules(filing, files.map(file => file.path)),
     ...(several ? ["- 最后列出每件原件归档到哪里，没有完成的写明原因。"] : []),
   ].join("\n");

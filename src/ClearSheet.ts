@@ -3,11 +3,12 @@ import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
 import { calendarGap, clearingCount, collectClearing, handOver, READING, runClearing, undoClearing, type ClearChoice, type Clearing, type ClearResult } from "./clearing";
 import { actionStateLabels } from "./dayPlan";
-import type { NoBody } from "./inboxQueue";
+import { placeOf, twinLabel, type NoBody, type Twin } from "./inboxQueue";
 import type { PendingInboxItem } from "./indexEngine";
 import { MeetingReviewModal } from "./meetingArchive";
 import type { MeetingPlan } from "./minutesRules";
 import { mobile } from "./runtime";
+import type { NoteRecord } from "./types";
 import { localDay } from "./ui";
 import { changeSummary, dueLabel } from "./workflow";
 
@@ -18,7 +19,7 @@ const READ_LIMIT = 1500;
 
 /** Without `on` the row can only be looked at: it needs a decision of its own.
  * `tick` is what a tick here is about. A meeting with another note, or a file that is no longer empty, is another question. */
-interface Row { id: string; tick?: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem }
+interface Row { id: string; tick?: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem; twin?: NoteRecord }
 const tickOf = ({ id, tick = id }: Row) => tick;
 /** What the ticks of a group mean, where there are two ways. */
 interface Mode { label: string; options: readonly (readonly [value: boolean, text: string])[]; value: boolean; set(value: boolean): void }
@@ -62,6 +63,7 @@ export class ClearSheet extends Modal {
   private day = "";
   private empty: NoBody = () => undefined;
   private filed: ReadonlyMap<string, string> = new Map();
+  private twins: ReadonlyMap<string, Twin> = new Map();
   private readonly picks = new Map<string, boolean>();
   private readonly opened = new Set<string>();
   private later = false;
@@ -117,6 +119,7 @@ export class ClearSheet extends Modal {
     this.day = localDay();
     this.list = collectClearing(this.plugin);
     this.filed = this.plugin.inbox.filed();
+    this.twins = this.plugin.inbox.twins();
     this.gap = this.list.unread;
     this.draw(note);
     if (back || this.onTop) focusNear(root, spot);
@@ -134,7 +137,7 @@ export class ClearSheet extends Modal {
   }
 
   private groups(): Group[] {
-    const { list, empty, filed, plugin: { engine, work, profile, inbox } } = this;
+    const { list, empty, filed, twins, plugin: { engine, work, profile, inbox } } = this;
     const actions = list.actions.map(({ key, action }): Row => {
       const state = work.plan.state(key, action.id);
       return { id: `a:${key}:${action.id}`, title: action.text, on: state === "doing",
@@ -150,14 +153,15 @@ export class ClearSheet extends Modal {
     const projects = list.projects.map(({ company, items }): Row => ({ id: `p:${company.key}`, title: company.name, on: true,
       meta: line(changeSummary(items, profile.owner), items.slice(0, 2).map(item => item.label).join("、")) }));
     const files = list.inbox.map((item): Row => {
-      const { path, name, mtime, subfolder } = item, reason = empty(item) ?? filed.get(path);
-      return { id: `i:${path}`, tick: reason && `done:${path}`, title: name, on: !!reason, meta: line(localDay(new Date(mtime)).slice(5), reason ?? subfolder, inbox.handed(item)) };
+      const { path, name, mtime } = item, reason = empty(item) ?? filed.get(path), same = reason ? undefined : twins.get(path);
+      return { id: `i:${path}`, tick: reason ? `done:${path}` : same && `twin:${path}:${same.notes[0].path}`, title: name, on: !!reason, twin: same?.notes[0],
+        meta: line(same ? twinLabel(same) : line(localDay(new Date(mtime)).slice(5), reason ?? placeOf(item)), inbox.handed(item)) };
     });
-    const settled = files.filter(row => row.on), open = files.filter(row => !row.on), hint = "勾选后本机不再提示，文件保留";
+    const settled = files.filter(row => row.on), double = files.filter(row => row.twin), open = files.filter(row => !row.on && !row.twin), hint = "勾选后本机不再提示，文件保留";
     return [{ name: "行动", unit: "项", rows: actions, mode: { label: "对勾选的行动", options: [[false, "标为完成"], [true, "顺延到明天"]], value: this.later, set: value => { this.later = value; } } },
       { name: "会议", unit: "场", rows: meetings(list.meetings.filter(plan => plan.action !== "none")) },
       { name: MISSING, ...without, rows: meetings(list.meetings.filter(plan => plan.action === "none")) }, { name: "动态", unit: "个", rows: projects },
-      ...mobile ? [{ name: "收件箱", unit: "件", rows: [...settled, ...open], hint }] : [{ name: "收件箱 · 不用归档", unit: "件", rows: settled, hint },
+      ...mobile ? [{ name: "收件箱", unit: "件", rows: [...settled, ...double, ...open], hint }] : [{ name: "收件箱 · 不用归档", unit: "件", rows: settled, hint }, { name: "收件箱 · 可能已有纪要", unit: "件", rows: double, hint },
         { name: "收件箱 · 待归档", unit: "件", rows: open, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group],
       { name: FRESH, ...without, rows: this.opened.has(FRESH) ? meetings(list.waiting) : [] }];
   }
@@ -166,7 +170,7 @@ export class ClearSheet extends Modal {
 
   private choice(groups: readonly Group[]): Choice {
     const on = new Set(groups.flatMap(group => group.rows).filter(row => this.ticked(row)).map(row => row.id)), { list, later } = this;
-    const files = list.inbox.filter(({ path }) => on.has(`i:${path}`)), goes = (item: PendingInboxItem) => this.assist && !this.empty(item) && !this.filed.has(item.path);
+    const files = list.inbox.filter(({ path }) => on.has(`i:${path}`)), goes = (item: PendingInboxItem) => this.assist && !this.empty(item) && !this.filed.has(item.path) && !this.twins.has(item.path);
     return { later, actions: list.actions.filter(({ key, action }) => on.has(`a:${key}:${action.id}`)), meetings: [...list.meetings, ...list.waiting].filter(({ event }) => on.has(`m:${event.id}`)),
       projects: list.projects.filter(({ company }) => on.has(`p:${company.key}`)), inbox: files.filter(file => !goes(file)), handover: files.filter(goes) };
   }
@@ -265,7 +269,9 @@ export class ClearSheet extends Modal {
       const info = body.createSpan({ cls: "cdh-clear-info" });
       info.createSpan({ cls: "cdh-clear-title", text: row.title });
       info.createSpan({ cls: "cdh-muted-text", text: row.meta });
-      const { review } = row;
+      const { review, twin } = row;
+      if (twin) item.createEl("button", { cls: "cdh-cc-btn", text: "对照", attr: { "aria-haspopup": "dialog", "aria-label": `对照纪要：${row.title}`, "data-at": `look:${row.id}` } })
+        .addEventListener("click", () => this.compare(row.id.slice(2), twin));
       if (!review) return;
       const look = item.createEl("button", { cls: "cdh-cc-btn", text: "核对", attr: { "aria-haspopup": "dialog", "aria-label": `核对纪要：${row.title}`, "data-at": `look:${row.id}` } });
       look.addEventListener("click", () => this.cover(look, closed => new MeetingReviewModal(this.plugin, review, undefined, undefined, closed).open()));
@@ -283,6 +289,13 @@ export class ClearSheet extends Modal {
       });
     }
     update();
+  }
+
+  /** The waiting file next to the note of that day, or the note alone if the file cannot be read here. */
+  private compare(path: string, twin: NoteRecord): void {
+    const { vault } = this.plugin.app, note = vault.getFileByPath(twin.path), file = path.endsWith(".md") ? vault.getFileByPath(path) : null;
+    if (note) this.plugin.readNote(file ?? note, file ? note : undefined, () => this.close());
+    else { new Notice("那篇笔记已移动或删除，清单已更新。"); this.refresh(); }
   }
 
   private drawMode(head: HTMLElement, { label, options, value, set }: Mode, changed: () => void): void {

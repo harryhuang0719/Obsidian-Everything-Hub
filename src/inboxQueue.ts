@@ -1,8 +1,10 @@
 import { parseLinktext, type App } from "obsidian";
 import { hourMinute } from "./calendarDay";
 import type { PendingInboxItem, VaultIndexEngine } from "./indexEngine";
-import { availableMeetingNote, MIRROR } from "./minutesRules";
+import { availableMeetingNote, commonNames, MIRROR, sameTalk, talkDays } from "./minutesRules";
+import { parseDate } from "./normalizer";
 import { storeLocal } from "./runtime";
+import type { NoteRecord } from "./types";
 import { localDay } from "./ui";
 
 const KEY = "cdh-deal-hub:inbox-dismissed:v1";
@@ -10,6 +12,9 @@ const TIDY = 2000; // from here on, entries of files that have left the queue ar
 const SMALL = 1024;
 const FILED = /\/_?(?:processed|done|已处理|已归档)\//i;
 const FAILED = /\/_?failed\//i;
+/** Text, a recording, or a document that is called like a record. A deck or a contract from the day of a meeting is material, not a second record of it. */
+const RECORD = /\.(?:md|txt|m4a|webm|mp3|wav|ogg|opus|aac|flac|mp4)$|(?:纪要|会议|访谈|交流|要点|录音|转写|逐字稿|minutes|meeting|transcript).*\.(?:docx?|pdf|rtf)$/i;
+const MATERIAL = /材料|议程|邀请|通知/;
 /** Properties that say where a note comes from: source, source_file, recording and the like. */
 const ORIGIN = /^(?:source|recording|audio|original|原件|来源|录音)/i;
 
@@ -47,6 +52,13 @@ function names(text: string, path: string): boolean {
   }
   return false;
 }
+
+/** Notes of the talk that a waiting file is about, and the day of that talk. */
+export interface Twin { day: string; notes: readonly NoteRecord[] }
+export const twinLabel = ({ day, notes }: Twin) => `${day.slice(day.startsWith(localDay().slice(0, 5)) ? 5 : 0)} 已有《${notes[0].title}》${notes.length > 1 ? `等 ${notes.length} 篇` : ""}`;
+
+/** Why a file lies where it is, or its folder. */
+export const placeOf = ({ path, subfolder }: Pick<PendingInboxItem, "path" | "subfolder">) => FAILED.test(path) ? "自动处理失败" : subfolder;
 
 interface Dismissed { mtime: number; size: number }
 type Version = Pick<PendingInboxItem, "path" | "mtime" | "size">;
@@ -162,6 +174,21 @@ export class InboxQueue {
         // What came in after the note has only taken the place of the file it means.
         if (mtime <= note.mtime && !found.has(path) && (linked.has(path) || names(text, path))) found.set(path, `《${note.title}》已注明来源`);
       }
+    }
+    return found;
+  }
+
+  /** Waiting files whose talk already has notes here, by the day and the name they carry. The file can still hold more than those notes. */
+  twins(): Map<string, Twin> {
+    const { pending, app: { metadataCache } } = this, found = new Map<string, Twin>();
+    if (!pending.length) return found;
+    const notes = this.engine.getAllNotes(), common = commonNames(() => notes), days = new Map<string, NoteRecord[]>();
+    for (const note of notes) for (const day of talkDays(note)) (days.get(day) ?? days.set(day, []).get(day)!).push(note);
+    for (const { path, name, mtime } of pending) {
+      if (!RECORD.test(name) || MATERIAL.test(name)) continue;
+      const title = name.replace(/\.[^.]+$/, ""), said = parseDate(undefined, title, mtime).date || parseDate(metadataCache.getCache(path)?.frontmatter, "", mtime).date;
+      const day = said || localDay(new Date(mtime)), same = sameTalk(title, day, days.get(day) ?? [], common);
+      if (same.length) found.set(path, { day, notes: same });
     }
     return found;
   }

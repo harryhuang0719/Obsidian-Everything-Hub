@@ -5,7 +5,7 @@ import type { CalendarEventItem } from "./calendarService";
 import { ActionComposer, type FollowUpView } from "./FollowUpView";
 import { daySchedule, hourMinute, missingProject, type AgendaItem } from "./calendarDay";
 import { actionStateLabels } from "./dayPlan";
-import { pendingMeeting } from "./meetingArchive";
+import { pendingMeeting, reviewLabel } from "./meetingArchive";
 import { isMeetingAction, recentMeetingUpdates } from "./meetingBrief";
 import { localDay, renderBatch } from "./ui";
 import type { ActionEntry } from "./workday";
@@ -166,7 +166,7 @@ export function renderCalendarDay(main: HTMLElement, side: HTMLElement, plugin: 
     const toggle = line.createEl("button", { cls: "cdh-schedule-toggle", attr: { "aria-expanded": "false", "aria-label": `展开会议：${event.summary}` } });
     if (event === lead) toggle.addClass("is-leading");
     toggle.createSpan({ cls: "cdh-line-title", text: event.summary });
-    const stage = event.review?.state === "linked" ? "已关联纪要" : event.review?.state === "skipped" ? "无需归档" :
+    const stage = event.review?.state === "linked" ? "已关联纪要" : event.review?.state === "skipped" ? reviewLabel(event.review) :
       pendingMeeting(event) ? event.review?.waiting ? "等纪要" : "待核对纪要" : event.isPast ? "已结束" : event.startMs <= now ? "进行中" : "";
     const context = [event.matchedCompany?.name || (missingProject(event) ? "待关联项目" : ""), stage].filter(Boolean).join(" · ");
     if (context) toggle.createSpan({ cls: "cdh-muted-text", text: context });

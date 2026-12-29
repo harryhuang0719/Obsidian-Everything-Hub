@@ -1,6 +1,8 @@
 import { Notice, type App } from "obsidian";
 import type { CalendarEventItem } from "./calendarService";
 import type { VaultIndexEngine } from "./indexEngine";
+import type { MeetingReview } from "./meetingArchive";
+import { availableMeetingNote, MIRROR } from "./minutesRules";
 import { shouldIgnorePath } from "./normalizer";
 import { localDay } from "./ui";
 
@@ -21,7 +23,10 @@ interface Decision {
   recheck?: boolean; // skipped in a batch: late minutes may reopen it
 }
 export interface DecisionChange { id: string; before?: Decision; after?: Decision }
-interface Saved { records: Record<string, Decision>; series: Record<string, string> }
+interface Saved { vault?: string; records: Record<string, Decision>; series: Record<string, string> }
+/** Another vault on this device, and the note there. A record from before 3.3.0 has no name in it. */
+export interface DecidedIn { id: string; vault?: string; path?: string }
+interface Shared extends Decision { decidedIn: DecidedIn }
 
 function validPath(path: string) {
   return !!path && /\.md$/i.test(path) && !shouldIgnorePath(path) && !/[\\:\x00-\x1f]/.test(path) &&
@@ -31,25 +36,41 @@ function stamp(event: Meeting, original?: Decision): Decision {
   return { ...original, day: event.dateStr, start: event.dateOnly ? undefined : event.startMs, end: event.dateOnly ? undefined : event.endMs,
     key: event.matchedCompany?.key ?? original?.key, series: event.seriesId, legacy: original?.legacy ?? event.legacyId };
 }
+function usable(records: Record<string, Decision> | undefined): Record<string, Decision> {
+  const kept: Record<string, Decision> = Object.create(null);
+  for (const [id, item] of Object.entries(records ?? {})) {
+    if (!item || !/^\d{4}-\d\d-\d\d$/.test(item.day)) continue;
+    if (item.path != null && (typeof item.path !== "string" || !validPath(item.path))) continue;
+    kept[id] = { ...item };
+  }
+  return kept;
+}
+/** A personal vault repeats the team's notes in one folder. This is the name of the same note on the other side. */
+const counterpart = (path: string) => path.startsWith(MIRROR) ? path.slice(MIRROR.length) : MIRROR + path;
+/** Minutes say more than a skip, and a skip more than a mere project choice. */
+const weight = (path?: string | null) => path === undefined ? 0 : path ? 2 : 1;
+/** The day that an answer was given for. */
+const dayOf = (item: Decision) => item.decided ? localDay(new Date(item.decided)) : item.day;
+export const settled = (path: string | null, decidedIn?: DecidedIn): MeetingReview =>
+  ({ ...(path ? { state: "linked", path } : { state: "skipped" }), candidates: [], ...(decidedIn && { decidedIn }) });
 
 /** Sparse, local evidence, never a second calendar feed. Only deliberate links,
- * project choices and committed actions create records. No invitation content. */
+ * project choices and committed actions create records. No invitation content.
+ * The vaults of one device can read each other's records. Each writes only its own, and its own decision comes first. */
 export class MeetingLedger {
   protected records: Record<string, Decision> = Object.create(null);
   private series: Record<string, string> = Object.create(null);
   protected paths = new Map<string, string>();
   private legacy = new Map<string, string>();
+  private shared: Record<string, Shared> = Object.create(null);
+  private sharedSeries: Record<string, { key: string; vault?: string }> = Object.create(null);
+  private sharedPaths = new Map<string, string>();
   private unavailable = false;
 
   constructor(protected app: App) {
     try {
       const saved: Saved | undefined = app.loadLocalStorage?.(STORE);
-      const records: Record<string, Decision> = saved?.records ?? app.loadLocalStorage?.(OLD_LINKS) ?? {};
-      for (const [id, item] of Object.entries(records)) {
-        if (!item || !/^\d{4}-\d\d-\d\d$/.test(item.day)) continue;
-        if (item.path != null && (typeof item.path !== "string" || !validPath(item.path))) continue;
-        this.records[id] = { ...item };
-      }
+      this.records = usable(saved?.records ?? app.loadLocalStorage?.(OLD_LINKS));
       for (const [id, key] of Object.entries(saved?.series ?? {})) if (typeof key === "string" && key) this.series[id] = key;
       this.index();
     } catch { this.unavailable = true; }
@@ -65,9 +86,93 @@ export class MeetingLedger {
     }
   }
 
+  /** A window hears of every value that another window of the app has written. No name at all: the storage was emptied. */
+  concerns(key: string | null): boolean { return key === null || key.endsWith(`-${STORE}`); }
+
+  /** Read again each time. Another window may have written a moment ago. */
+  protected readShared(engine: VaultIndexEngine): void {
+    this.shared = Object.create(null);
+    this.sharedSeries = Object.create(null);
+    this.sharedPaths.clear();
+    const { appId } = this.app as App & { appId?: string }, end = `-${STORE}`, keys: string[] = [];
+    if (!appId) return;
+    try { for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)!); }
+    catch { return; }
+    for (const key of keys) {
+      const id = key.slice(0, -end.length);
+      if (!key.endsWith(end) || id === appId) continue;
+      try { this.addShared(id, JSON.parse(localStorage.getItem(key)!), engine); }
+      catch { /* A damaged record is a matter for its own vault. */ }
+    }
+  }
+
+  private addShared(vaultId: string, saved: Saved | null, engine: VaultIndexEngine): void {
+    const vault = typeof saved?.vault === "string" ? saved.vault : undefined;
+    // A vault that was moved gets a new id. What it wrote under the old one is not the word of another vault.
+    if (vault === this.app.vault.getName()) return;
+    for (const [id, item] of Object.entries(usable(saved?.records))) {
+      const known = this.shared[id], note = item.path ? engine.getNote(counterpart(item.path)) : undefined;
+      if (known && weight(known.decidedIn.path ?? known.path) >= weight(item.path)) continue;
+      const copy = note && availableMeetingNote(note) ? note.path : undefined;
+      if (copy) this.sharedPaths.set(copy, id);
+      this.shared[id] = { ...item, path: item.path ? copy && !this.claimedElsewhere(id, copy) ? copy : null : item.path,
+        decidedIn: { id: vaultId, vault, path: item.path ?? undefined } };
+    }
+    for (const [id, key] of Object.entries(saved?.series ?? {})) if (typeof key === "string" && key) this.sharedSeries[id] ??= { key, vault };
+  }
+
+  /** The decision of another vault, if it was made for this day. */
+  protected inOtherVault(event: Meeting): (Shared & { path: string | null }) | undefined {
+    const item = this.shared[event.id];
+    if (item && item.path !== undefined && !this.rescheduled(event, item)) return item as Shared & { path: string | null };
+  }
+
+  /** The project of this meeting in another vault, if this vault has it too: someone chose it there, or linked its minutes.
+   * A private entry has none. It must not become work here because of another vault. */
+  sharedProject(event: Meeting, engine: VaultIndexEngine): { key: string; scope: "once" | "series"; vault?: string; chosen: boolean } | undefined {
+    if (!event.isWorkMeeting) return;
+    const item: Shared | undefined = this.shared[event.id], group = event.seriesId ? this.sharedSeries[event.seriesId] : undefined;
+    const vault = item?.decidedIn.vault;
+    const found = item?.project ? { key: item.project, scope: "once" as const, vault, chosen: true } :
+      group ? { ...group, scope: "series" as const, chosen: true } :
+      item?.decidedIn.path && item.key ? { key: item.key, scope: "once" as const, vault, chosen: false } : undefined;
+    return found && engine.getCompany(found.key) ? found : undefined;
+  }
+
+  /** Minutes of this day in another vault that a note here could be: nobody can tell from here. If both have a project, it must be the same.
+   * Asks the records, because a meeting that was handled leaves the calendar after a week. */
+  protected minutesElsewhere(day: string, key: string | undefined): DecidedIn | undefined {
+    const found = Object.entries(this.shared).find(([id, item]) => !item.path && item.decidedIn.path && dayOf(item) === day &&
+      (!key || !item.key || item.key === key) && !(this.noteOf(id) && dayOf(this.records[id]) === this.records[id].day));
+    return found?.[1].decidedIn;
+  }
+
+  /** The note that this vault has linked, if it is still there. */
+  private noteOf(id: string) {
+    const path = this.records[id]?.path;
+    return path ? this.app.vault.getFileByPath(path) : null;
+  }
+
+  /** What counts here for a meeting that may have left the calendar. What another vault has not settled is its own affair. */
+  protected record(id: string): (Decision & { decidedIn?: DecidedIn }) | undefined {
+    const own = this.records[id], other = this.shared[id];
+    if (other?.path === undefined) return own;
+    if (own?.path !== undefined) {
+      // It gives way only to minutes for the day the meeting is on now. With a note of its own that was for another day: to those that are here.
+      // A skip for another day or in a batch, and a link whose note is gone: to any.
+      const lapsed = dayOf(own) !== own.day;
+      const minutes = this.noteOf(id) ? lapsed && other.path : (own.path || lapsed || own.recheck) && other.decidedIn.path;
+      if (!minutes || dayOf(other) !== own.day) return own;
+    }
+    return own ? { ...own, path: other.path, project: own.project ?? other.project, decidedIn: other.decidedIn } : other;
+  }
+
+  protected get known(): Set<string> { return new Set([...Object.keys(this.records), ...Object.keys(this.shared)]); }
+  protected get takenPaths(): string[] { return [...this.paths.keys(), ...this.sharedPaths.keys()]; }
+
   private save(records: Record<string, Decision>, series = this.series): void {
     if (this.unavailable) throw new Error("无法读取会议关联，重新加载后再试。");
-    const value: Saved = { records, series };
+    const value: Saved = { vault: this.app.vault.getName(), records, series };
     try {
       this.app.saveLocalStorage(STORE, value);
       if (JSON.stringify(this.app.loadLocalStorage(STORE)) !== JSON.stringify(value)) throw new Error();
@@ -172,7 +277,11 @@ export class MeetingLedger {
     return event.id === id || event.legacyId === id || this.legacy.get(id) === event.id;
   }
 
-  idForPath(path: string): string | undefined { return this.paths.get(path); }
+  /** The meeting of a note, unless this vault has given that meeting another answer. */
+  idForPath(path: string): string | undefined {
+    const id = this.sharedPaths.get(path);
+    return this.paths.get(path) ?? (id && this.record(id)?.path === path ? id : undefined);
+  }
   claimedElsewhere(id: string, path: string): boolean {
     const owner = this.paths.get(path);
     return !!owner && owner !== id;
@@ -219,8 +328,8 @@ export class MeetingLedger {
   }
 
   private historical(id: string, engine: VaultIndexEngine, now: number): Meeting | undefined {
-    const item = this.records[id];
-    if (!item || (item.path === null && !item.project && !item.action)) return;
+    const item = this.record(id), own = this.records[id];
+    if (!item || (item.path === null && !own?.path && !own?.project && !own?.action)) return;
     const dateOnly = !item.start && !item.end && !!item.path;
     const startMs = dateOnly ? new Date(`${item.day}T00:00:00`).getTime() : item.start;
     const endMs = dateOnly ? startMs : item.end;
@@ -238,8 +347,7 @@ export class MeetingLedger {
       startLocal: `${dateStr} ${startTime}:00`, endLocal: `${localDay(end)} ${endTime}:00`,
       calendarName: "", location: "", notes: "", calendarColor: "", meetingUrl: "", isPast: true,
       allDay: false, isHoliday: false, isToday: false, isWorkMeeting: true, matchedCompany: project ?? null,
-      review: item.path ? { state: "linked", path: item.path, candidates: [] }
-        : { state: item.path === null ? "skipped" : "pending", candidates: [] } };
+      review: item.path === undefined ? { state: "pending", candidates: [] } : settled(item.path, item.decidedIn) };
   }
 
   resolve(id: string, live: readonly Meeting[], engine: VaultIndexEngine): Meeting | undefined {
@@ -255,10 +363,10 @@ export class MeetingLedger {
       if (event.matchedCompany?.key === key) result.push(event);
     }
     const now = Date.now();
-    for (const id in this.records) {
+    for (const id of this.known) {
       if (active.has(id)) continue;
-      const record = this.records[id];
-      if (!record.path && record.project !== key && record.key !== key) continue;
+      const record = this.record(id);
+      if (!record || (!record.path && record.project !== key && record.key !== key)) continue;
       const event = this.historical(id, engine, now);
       if (event?.matchedCompany?.key === key) result.push(event);
     }

@@ -1924,7 +1924,7 @@ export class DealHubView extends ItemView {
 
   private addReviewButton(host: HTMLElement, event: CalendarEventItem): void {
     if (!event.review) return;
-    const labels = { pending: "核对纪要", candidate: "核对候选", skipped: "恢复", linked: "查看关联" };
+    const labels = { pending: "核对纪要", candidate: "核对候选", skipped: event.review.decidedIn ? "查看" : "恢复", linked: "查看关联" };
     const compact = phone && host.classList.contains("cdh-cc-actions");
     const label = labels[event.review.state];
     const button = host.createEl("button", { cls: "cdh-cc-btn cdh-review-btn", text: compact ? label.slice(0, 2) : label,

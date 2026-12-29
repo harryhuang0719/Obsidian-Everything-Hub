@@ -1,5 +1,5 @@
 import { Modal, Notice, TFile, setIcon } from "obsidian";
-import { MeetingLedger, type DecisionChange } from "./meetingLedger";
+import { MeetingLedger, settled, type DecidedIn, type DecisionChange } from "./meetingLedger";
 import { availableMeetingNote, commonNames, planMeetings, shortNames, suggestMinutes, type MeetingPlan, type Suggestion } from "./minutesRules";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
@@ -7,6 +7,7 @@ import type { VaultIndexEngine } from "./indexEngine";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { localDay } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
+import { mobile } from "./runtime";
 import { nextDay } from "./workflow";
 
 export { availableMeetingNote, suggestMinutes } from "./minutesRules";
@@ -19,6 +20,7 @@ export interface MeetingReview {
   candidates: Suggestion[];
   waiting?: boolean; // ended less than two days ago and nothing has been filed
   moved?: boolean; // decided for another day
+  decidedIn?: DecidedIn; // linked or skipped in another vault on this device, not here
 }
 /** `mtime` is the version of the note that was on screen. */
 export interface MeetingDecision { event: CalendarEventItem; path: string | null; mtime?: number }
@@ -33,13 +35,28 @@ export function owedMeeting(event: CalendarEventItem): boolean {
   return pendingMeeting(event) && !event.review?.waiting;
 }
 
-export function reviewLabel({ state, waiting, moved }: MeetingReview): string {
+export function reviewLabel({ state, waiting, moved, decidedIn }: MeetingReview): string {
   if (waiting) return "等纪要";
+  if (state === "skipped" && decidedIn?.path) return "另一个库已关联";
   const label = { pending: "待归档", candidate: "待核对", linked: "已关联", skipped: "无需归档" }[state];
   return moved ? `改期后${label}` : label;
 }
 
-/** Decisions belong to one occurrence and one vault. Calendar itself is always read-only. */
+export const vaultName = (vault?: string) => vault ? `「${vault}」` : "另一个库";
+
+/** Where a meeting was handled if it was not here, with the way to minutes that only that vault has. */
+export function renderDecidedIn(host: HTMLElement, { path: here, decidedIn }: MeetingReview): void {
+  if (!decidedIn || here) return;
+  const { id, vault, path } = decidedIn, line = host.createDiv({ cls: "cdh-meeting-line cdh-decided-in" });
+  if (!path) { line.createSpan({ cls: "cdh-muted-text", text: `已在${vaultName(vault)}设为无需归档` }); return; }
+  line.createSpan({ cls: "cdh-muted-text", text: `纪要在${vaultName(vault)}：${path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "")}`, attr: { title: path } });
+  line.createEl("button", { cls: "cdh-cc-btn cdh-open-elsewhere", text: "打开" }).addEventListener("click", () => {
+    // The id outlives a new name and tells two vaults of one name apart. Phones only look for the name.
+    window.open(`obsidian://open?vault=${encodeURIComponent(mobile && vault ? vault : id)}&file=${encodeURIComponent(path)}`);
+  });
+}
+
+/** Decisions belong to one occurrence. One vault makes them, and the others on this device follow. Calendar itself is always read-only. */
 export class MeetingArchive extends MeetingLedger {
   // Keep the source match distinct from the user's decisions. Re-applying an
   // overlay must be reversible without another database read.
@@ -66,10 +83,11 @@ export class MeetingArchive extends MeetingLedger {
   }
 
   private takenNotes(engine: VaultIndexEngine): NoteRecord[] {
-    return Array.from(this.paths.keys(), path => engine.getNote(path)).filter((note): note is NoteRecord => !!note);
+    return this.takenPaths.map(path => engine.getNote(path)).filter((note): note is NoteRecord => !!note);
   }
 
   apply(events: CalendarEventItem[], engine: VaultIndexEngine, now = Date.now()): void {
+    this.readShared(engine);
     if (!events.length) return;
     this.updateTimes(events);
     let recent: NoteRecord[] | undefined;
@@ -80,7 +98,7 @@ export class MeetingArchive extends MeetingLedger {
       if (recent) return recent;
       const cutoff = nextDay(event.dateStr, -1), all = engine.getAllNotes();
       common = this.commonName(engine, all);
-      claimed = new Set(this.paths.keys());
+      claimed = new Set(this.takenPaths);
       return recent = all.filter(n => n.hasExplicitDate && n.date >= cutoff && availableMeetingNote(n));
     };
     for (const event of events) {
@@ -88,22 +106,29 @@ export class MeetingArchive extends MeetingLedger {
       const record = this.records[event.id];
       const source = this.candidates.get(event) ?? { key: event.matchedCompany?.key, work: event.isWorkMeeting };
       this.candidates.set(event, source);
-      const note = record?.path ? engine.getNote(record.path) : undefined;
-      const linked = note && availableMeetingNote(note) ? note : undefined;
       const binding = this.binding(event);
-      const key = linked?.companyKey || binding?.key || (record?.path && record.key) || source.key ||
+      event.isWorkMeeting = !!(source.work || binding || record?.path);
+      // Another vault can settle a work meeting. It cannot turn a private entry into one, because this vault may publish those.
+      const other = event.isWorkMeeting ? this.inOtherVault(event) : undefined;
+      const moved = event.isPast && this.rescheduled(event, record);
+      const own = record?.path ? engine.getNote(record.path) : undefined;
+      const exists = !!record?.path && (own ? availableMeetingNote(own) : !!this.app.vault.getFileByPath(record.path));
+      // This vault's own answer counts while it holds: for this day, and with a note that is still there. A batch skip gives way to minutes.
+      const holds = !moved && (exists || (record?.path === null && !(record.recheck && other?.decidedIn.path)));
+      const path = (!holds && other?.path) || record?.path, note = path ? engine.getNote(path) : undefined;
+      const linked = note && availableMeetingNote(note) ? note : undefined;
+      const key = linked?.companyKey || binding?.key || (record?.path && record.key) || this.sharedProject(event, engine)?.key || source.key ||
         (source.work && (short ??= shortNames(engine.getAllCompanies(), this.commonName(engine, engine.getAllNotes())))(event.summary)?.key);
       event.matchedCompany = key ? engine.getCompany(key) ?? null : null;
-      event.isWorkMeeting = !!(source.work || binding || record?.path);
-      const exists = !!record?.path && (!!linked || (!note && !!this.app.vault.getFileByPath(record.path)));
-      const moved = event.isPast && this.rescheduled(event, record);
+      const late = () => suggestMinutes(event, evidence(event), claimed, common).length > 0;
       if (exists && !moved) {
-        event.review = { state: "linked", path: record!.path!, candidates: [] };
+        event.review = settled(record!.path!);
       } else if (!event.isPast || !event.isWorkMeeting) {
         event.review = null;
-      } else if (record?.path === null && !moved &&
-          !(record.recheck && suggestMinutes(event, evidence(event), claimed, common).length)) {
-        event.review = { state: "skipped", candidates: [] };
+      } else if (holds && !(record?.recheck && late())) {
+        event.review = settled(null);
+      } else if (other && !(other.recheck && late())) {
+        event.review = settled(other.path, other.decidedIn);
       } else {
         const candidates = suggestMinutes(event, evidence(event), claimed, common);
         if (moved && exists) candidates.push({ path: record!.path!, reason: "改期前已关联", score: 0 });
@@ -126,12 +151,22 @@ export class MeetingArchive extends MeetingLedger {
     return events.filter(event => event.startMs >= now - 7 * DAY || (event.startMs >= since && pendingMeeting(event)));
   }
 
+  suggestions(event: CalendarEventItem, engine: VaultIndexEngine): Suggestion[] {
+    const all = engine.getAllNotes();
+    return suggestMinutes(event, all, new Set(this.takenPaths), this.commonName(engine, all));
+  }
+
   plan(events: readonly CalendarEventItem[], engine: VaultIndexEngine, detailed: boolean, now = Date.now()): MeetingPlan[] {
     const open = events.filter(pendingMeeting);
     if (!open.length) return [];
     const all = engine.getAllNotes();
-    return planMeetings(open, all, now, { detailed, taken: this.takenNotes(engine), common: this.commonName(engine, all),
-      companies: engine.getAllCompanies() });
+    // Their minutes are in another vault, and may be here under another name.
+    const elsewhere = events.filter(({ review }) => review?.state === "skipped" && review.decidedIn?.path);
+    return planMeetings([...open, ...elsewhere], all, now, { detailed, taken: this.takenNotes(engine), common: this.commonName(engine, all),
+      companies: engine.getAllCompanies() }).slice(0, open.length).map((plan): MeetingPlan => {
+      const doubt = plan.action === "link" && this.minutesElsewhere(plan.event.dateStr, engine.getNote(plan.path!)?.companyKey);
+      return doubt ? { event: plan.event, action: "ask", reason: `当天另一场会的纪要在${vaultName(doubt.vault)}` } : plan;
+    });
   }
 
   /** Only an explicit local link verifies an occurrence. A dated note has no time of day. */
@@ -142,8 +177,9 @@ export class MeetingArchive extends MeetingLedger {
       if (path) occurrences.set(path, item);
     }
     const linked = new Map<string, { day: string; start?: number; end?: number }>();
-    for (const decision of Object.values(this.records)) {
-      if (decision.path) linked.set(decision.path, decision);
+    for (const id of this.known) {
+      const decision = this.record(id);
+      if (decision?.path) linked.set(decision.path, decision);
     }
     const today = localDay(new Date(now));
     const cutoff = Math.min(now, event.startMs);
@@ -265,7 +301,8 @@ export class MeetingReviewModal extends Modal {
     this.render(false);
   }
 
-  private render(confirmed: boolean): void {
+  /** `again`: another vault has settled this meeting, and this one is to have an answer of its own. */
+  private render(confirmed: boolean, again = false): void {
     const root = this.contentEl;
     root.empty();
     this.setTitle(confirmed ? "已关联纪要" : "核对会议纪要");
@@ -299,13 +336,16 @@ export class MeetingReviewModal extends Modal {
       try { plugin.meetings.decide(current, note ? note.path : note, plugin.engine); }
       catch (error) { feedback.setText(error instanceof Error ? error.message : "未能保存，请检查本机存储空间。"); return; }
       plugin.refreshMeetingLinks(true);
+      const now = plugin.meetings.resolve(current.id, plugin.calendarData.events, plugin.engine) ?? current;
       if (note && this.onFollowUp) {
-        this.event = plugin.meetings.resolve(current.id, plugin.calendarData.events, plugin.engine) ?? current;
+        this.event = now;
         this.render(true);
         return;
       }
       this.close();
-      new Notice(note === null ? "本次会议已设为无需归档" : note ? "已关联纪要" : "已恢复待核对");
+      const elsewhere = now.review?.decidedIn;
+      new Notice(note === null ? "本次会议已设为无需归档" : note ? "已关联纪要" :
+        elsewhere ? `已撤回本库的处理，仍按${vaultName(elsewhere.vault)}的结果` : "已恢复待核对");
     };
     const list = root.createDiv({ cls: "cdh-review-list" });
     const show = (note: NoteRecord, reason: string, linked = false) => {
@@ -323,10 +363,12 @@ export class MeetingReviewModal extends Modal {
       left.createSpan({ text: [note.date, note.member, reason].filter(Boolean).join(" · "), cls: "cdh-muted-text" });
       if (!linked) row.createEl("button", { text: "确认关联", cls: "cdh-cc-btn cdh-confirm-link" }).addEventListener("click", () => decide(note));
     };
-    if (review.state === "linked" || review.state === "skipped") {
+    if ((review.state === "linked" || review.state === "skipped") && !again) {
       const linked = review.path && plugin.engine.getNote(review.path);
       const note = linked && availableMeetingNote(linked) ? linked : undefined;
-      if (note) show(note, "已确认", true);
+      const { decidedIn } = review;
+      renderDecidedIn(list, review);
+      if (note) show(note, decidedIn ? `已在${vaultName(decidedIn.vault)}关联` : "已确认", true);
       else if (review.state === "linked") feedback.setText("关联笔记已失效，请解除关联后重新核对。");
       const followUp = this.onFollowUp;
       if (note && followUp && event.endMs <= Date.now()) {
@@ -359,7 +401,9 @@ export class MeetingReviewModal extends Modal {
         render(note.companyKey ? undefined : this.projectKey);
       }
       const footer = root.createDiv({ cls: "cdh-modal-footer" });
-      footer.createEl("button", { text: review.state === "linked" ? "解除关联" : "恢复待归档", cls: "cdh-cc-btn cdh-reset-link" })
+      // What another vault decided can only be taken back there. This vault can still have an answer of its own.
+      if (decidedIn) footer.createEl("button", { text: "在本库另行处理", cls: "cdh-cc-btn cdh-decide-here" }).addEventListener("click", () => this.render(false, true));
+      else footer.createEl("button", { text: review.state === "linked" ? "解除关联" : "恢复待归档", cls: "cdh-cc-btn cdh-reset-link" })
         .addEventListener("click", () => decide(undefined));
       footer.createEl("button", { text: "完成", cls: "cdh-ghost-btn" }).addEventListener("click", () => this.close());
       return;
@@ -368,6 +412,7 @@ export class MeetingReviewModal extends Modal {
     root.insertBefore(query, list);
     const selected = this.projectKey ? plugin.engine.getCompany(this.projectKey) : undefined;
     if (selected && selected.key !== event.matchedCompany?.key) query.value = selected.name;
+    const candidates = again ? plugin.meetings.suggestions(event, plugin.engine) : review.candidates;
     const render = () => {
       list.empty();
       const term = query.value.trim().toLowerCase();
@@ -380,7 +425,7 @@ export class MeetingReviewModal extends Modal {
           if (++count === 12) break;
         }
       } else {
-        for (const suggestion of review.candidates) {
+        for (const suggestion of candidates) {
           const note = plugin.engine.getNote(suggestion.path);
           if (note) show(note, suggestion.reason);
         }

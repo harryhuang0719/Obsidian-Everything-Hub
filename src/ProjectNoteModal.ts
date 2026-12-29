@@ -71,7 +71,8 @@ function meetingOptions(form: HTMLElement, plugin: CdhDealHubPlugin, company: Co
       throw new Error(path ? "本次会议已关联另一篇纪要，请在简报中管理关联。" :
         "本次会议已有纪要。请先在简报中管理关联，或改选其他笔记类型。");
     }
-    if (item.review?.state === "skipped") throw new Error("本次会议已跳过，请先在简报中恢复归档。");
+    if (item.review?.state === "skipped") throw new Error(item.review.decidedIn ?
+      "本次会议已在另一个库处理。如仍要新建，请改选其他笔记类型。" : "本次会议已跳过，请先在简报中恢复归档。");
     const binding = plugin.meetings.binding(item);
     if (assigned !== binding?.key || scope !== binding?.scope || matched !== item.matchedCompany?.key ||
         (assigned && assigned !== key) || (matched && matched !== key)) {
@@ -112,7 +113,7 @@ function meetingOptions(form: HTMLElement, plugin: CdhDealHubPlugin, company: Co
       options.hidden = !active || !!issue;
       hint.toggleClass("cdh-form-feedback", active && !!issue);
       hint.setText(!active ? "此类型不关联会议。" : issue ||
-        `仅在本机当前库关联这一次会议。勾选的内容会写入${plugin.profile.team ? "团队可见的" : ""}笔记。`);
+        `仅在本机关联这一次会议。勾选的内容会写入${plugin.profile.team ? "团队可见的" : ""}笔记。`);
       if (!active || issue) {
         includeTime.checked = false;
         if (includePrevious) includePrevious.checked = false;

@@ -49,7 +49,7 @@ function load(modules, { platform = mac, host = {}, natives = {}, globals = {} }
     obsidian[name] ??= class { constructor(app) { this.app = app; } };
   }
   const mod = { exports: {} };
-  const page = { window: globalThis, document: undefined, ...globals };
+  const page = { window: globalThis, document: undefined, localStorage: undefined, ...globals };
   compileFunction(bundle(modules), ["module", "exports", "require", ...Object.keys(page)])(mod, mod.exports, id => {
     if (id === "obsidian") return obsidian;
     if (Object.hasOwn(natives, id)) return natives[id];
@@ -58,19 +58,27 @@ function load(modules, { platform = mac, host = {}, natives = {}, globals = {} }
   return { ...mod.exports, notices, obsidian };
 }
 
-/** Same contract as the host: JSON in, a fresh object out, and a value over the remaining room is dropped without an error. */
-function storage(initial = {}) {
-  const values = new Map(Object.entries(initial).map(([key, value]) => [key, JSON.stringify(value)]));
-  const store = { values, limit: Infinity, writes: 0,
-    loadLocalStorage: key => values.has(key) ? JSON.parse(values.get(key)) : null,
+/** Same contract as the host: JSON in, a fresh object out, and a value over the remaining room is dropped without an error.
+ * With an id the values are those of a whole device, where the host puts the vault's id in front of its keys. */
+function storage(initial = {}, { id, values = new Map() } = {}) {
+  const at = key => id ? `${id}-${key}` : key;
+  for (const [key, value] of Object.entries(initial)) values.set(at(key), JSON.stringify(value));
+  const store = { values, appId: id, limit: Infinity, writes: 0,
+    loadLocalStorage: key => values.has(at(key)) ? JSON.parse(values.get(at(key))) : null,
     saveLocalStorage: (key, value) => {
       const json = JSON.stringify(value);
       if (json?.length > store.limit) return;
       store.writes++;
-      if (value == null) values.delete(key);
-      else values.set(key, json);
+      if (value == null) values.delete(at(key));
+      else values.set(at(key), json);
     } };
   return store;
 }
 
-module.exports = { mac, ios, win, TFile, TFolder, Events, load, storage };
+/** One device: every vault on it keeps its values in the same browser storage. */
+function device() {
+  const values = new Map();
+  return { values, localStorage: { get length() { return values.size; }, key: i => [...values.keys()][i] ?? null, getItem: key => values.get(key) ?? null } };
+}
+
+module.exports = { mac, ios, win, TFile, TFolder, Events, load, storage, device };

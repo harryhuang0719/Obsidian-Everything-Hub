@@ -3,27 +3,11 @@ const assert = require("node:assert/strict");
 const { load, storage, mac } = require("./support.cjs");
 const { withCalendar, eventRow: row, APPLE } = require("./plugin.cjs");
 const { text } = require("./dom.cjs");
+const { DAY, NOW, meeting, move, note, own } = require("./calendar.cjs");
 
-const HOUR = 3600_000, DAY = 24 * HOUR;
-const NOW = new Date("2026-12-20T18:00:00").getTime();
-const at = text => new Date(text.replace(" ", "T")).getTime();
 const { planMeetings, MeetingArchive, pendingMeeting, owedMeeting, reviewLabel, suggestMinutes } = load(["minutesRules", "meetingArchive"]);
 
-let serial = 0;
-function meeting(summary, start, extra = {}) {
-  const startMs = at(`${start}:00`), endMs = startMs + (extra.minutes ?? 60) * 60_000;
-  const company = extra.company && { key: extra.company, name: extra.company };
-  return { id: `m1:${++serial}`, summary, dateStr: start.slice(0, 10), startMs, endMs, startTime: start.slice(11), endTime: "", allDay: false, isHoliday: false,
-    isWorkMeeting: true, isPast: endMs <= NOW, location: "", notes: "", meetingUrl: "https://meet.example.com/a", calendarName: "日历",
-    matchedCompany: company || null, review: { state: "pending", candidates: [] }, ...extra };
-}
 const bare = { meetingUrl: "" };
-function note(path, date, extra = {}) {
-  const basename = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "");
-  return { path, basename, title: basename, date, hasExplicitDate: true, docType: "meeting", companyKey: "", company: "", isIndexOrUtility: false,
-    stageNote: "", mtime: 1, ...extra };
-}
-const own = (name, date, extra) => note(`Notes/${name}.md`, date, extra);
 const plan = (events, notes, options) => planMeetings(events, notes, NOW, options);
 const actions = plans => plans.map(p => p.action);
 
@@ -124,7 +108,7 @@ test("minutes are not owed in the first two days", () => {
 
 /** An archive over a mutable set of notes. */
 function archive({ notes = [], store = storage() } = {}) {
-  const app = { ...store, vault: { getFileByPath: path => notes.some(n => n.path === path) ? {} : null } };
+  const app = { ...store, vault: { getName: () => "Personal", getFileByPath: path => notes.some(n => n.path === path) ? {} : null } };
   const engine = { list: notes, getNote: path => notes.find(n => n.path === path), getAllNotes: () => notes, getCompany: key => ({ key, name: key }), getAllCompanies: () => [] };
   return { store, app, engine, notes, open: () => new MeetingArchive(app) };
 }
@@ -198,7 +182,6 @@ test("a decision belongs to the day it was made for, not to a rescheduled meetin
   book.apply([skipped, linked], w.engine, NOW);
   book.decide(skipped, null, w.engine);
   book.decide(linked, first.path, w.engine);
-  const move = (event, start) => ({ ...event, ...meeting("", start), id: event.id, summary: event.summary, matchedCompany: event.matchedCompany });
   // A change of hour on the same day keeps the decision.
   const sameDay = [move(skipped, "2026-12-10 16:00"), move(linked, "2026-12-10 17:00")];
   book.apply(sameDay, w.engine, NOW);
@@ -223,7 +206,7 @@ test("undo does not take back minutes that another meeting has claimed since", (
   const held = meeting("北辰光电交流", "2026-12-10 14:00", { company: "beichen" });
   book.apply([held], w.engine, NOW);
   book.decide(held, first.path, w.engine);
-  const again = { ...held, ...meeting("", "2026-12-15 14:00"), id: held.id, summary: held.summary, matchedCompany: held.matchedCompany };
+  const again = move(held, "2026-12-15 14:00");
   const other = meeting("北辰光电补充交流", "2026-12-10 16:00", { company: "beichen" });
   book.apply([again, other], w.engine, NOW);
   const batch = book.decideMany([{ event: again, path: null }], w.engine);

@@ -318,6 +318,7 @@ export default class CdhDealHubPlugin extends Plugin {
         else foreground();
       });
       this.registerDomEvent(window, "focus", foreground);
+      this.registerDomEvent(window, "storage", ({ key }) => { if (this.meetings.concerns(key)) this.refreshMeetingLinks(); });
       this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
         if (leaf?.view.getViewType() === VIEW_TYPE_HUB) foreground();
       }));

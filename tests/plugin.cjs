@@ -6,8 +6,8 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** Lets the 300 ms change queue and everything it starts run to completion. */
 const settle = () => wait(360);
 
-async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, platform = mac, data = {}, natives = {}, modules = [], globals = {}, ui } = {}) {
-  const store = storage(stored), files = new Map(), folders = new Map([["", new TFolder("")]]);
+async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, platform = mac, data = {}, natives = {}, modules = [], globals = {}, ui, on } = {}) {
+  const store = storage(stored, on && { id: on.id, values: on.device.values }), files = new Map(), folders = new Map([["", new TFolder("")]]);
   const folder = path => {
     if (folders.has(path)) return folders.get(path);
     const made = new TFolder(path), cut = path.lastIndexOf("/");
@@ -50,13 +50,13 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
       getFileByPath: path => files.get(path) ?? null, getAbstractFileByPath: path => files.get(path) ?? folders.get(path) ?? null,
       read: async file => text.get(file.path) ?? "", cachedRead: async file => text.get(file.path) ?? "" }) };
   app.saveLocalStorage = (...args) => store.saveLocalStorage(...args);
-  const commands = new Map(), uris = new Map(), saved = [];
+  const commands = new Map(), uris = new Map(), saved = [], heard = [];
   let settings;
   class Plugin {
     constructor(host) { this.app = host; this.manifest = { id: "cdh-deal-hub", version: "test" }; }
     loadData() { return Promise.resolve({ openOnStartup: false, ...data }); }
     saveData(value) { saved.push(JSON.parse(JSON.stringify(value))); return Promise.resolve(); }
-    registerEvent() {} registerInterval(id) { clearInterval(id); return id; } registerDomEvent() {} register() {}
+    registerEvent() {} registerInterval(id) { clearInterval(id); return id; } registerDomEvent(target, name, run) { heard.push({ name, run }); } register() {}
     registerView() {} addSettingTab(tab) { settings = tab; } addRibbonIcon() {}
     addCommand(command) { commands.set(command.id, command); }
     registerObsidianProtocolHandler(id, run) { uris.set(id, run); }
@@ -66,7 +66,7 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
   const screen = ui && page(ui === true ? {} : ui);
   const document = Object.assign(new Events(), { hidden: false, focused: true, hasFocus: () => document.focused });
   const api = load(["main", "workflow", "HubView", ...modules], { platform, natives, host: { ...screen?.host, Plugin },
-    globals: { ...(screen?.globals ?? { document }), activeDocument: screen?.document ?? document, ...globals } });
+    globals: { ...(screen?.globals ?? { document }), activeDocument: screen?.document ?? document, ...(on && { localStorage: on.device.localStorage }), ...globals } });
   const hub = new api.default(app);
   await hub.onload();
   for (let i = 0; i < 200 && !hub.engine.isMetadataReady; i++) await wait(5);
@@ -90,7 +90,9 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
     workspace.activeEditor = front ? tab : null;
     workspace.trigger("editor-change", {}, tab);
   };
-  return { hub, app, api, store, files, put, drop, meta, text, commands, uris, saved, unread, adapterFiles, document, typed,
+  /** What the browser reports to this window. */
+  const hear = (name, event = {}) => { for (const item of heard) if (item.name === name) item.run(event); };
+  return { hub, app, api, store, hear, files, put, drop, meta, text, commands, uris, saved, unread, adapterFiles, document, typed,
     emit: (event, ...args) => vaultEvents.trigger(event, ...args), changed: file => cacheEvents.trigger("changed", file), close: () => { view?.onClose(); hub.onunload(); screen?.window.close(); }, open, screen, settings, get view() { return view; } };
 }
 
@@ -101,8 +103,8 @@ const eventRow = (event_id, start, extra = {}) => ({ event_id, occurrence: start
   location: null, description: null, ...extra });
 
 /** The plugin on a Mac that may read the calendar. Rows are [title, days from now, extra]. */
-async function withCalendar(rows, { electron, ...options } = {}) {
-  const calendar = { fail: false, rows }, begun = Math.floor(Date.now() / 1000) - APPLE; // a meeting does not move while a test runs
+async function withCalendar(rows, { electron, begun = Math.floor(Date.now() / 1000) - APPLE, ...options } = {}) { // a meeting does not move while a test runs
+  const calendar = { fail: false, rows };
   const read = () => calendar.rows.map(([title, days, extra], i) =>
     eventRow(i + 1, begun + Math.round(days * 86400), { summary: title, location: "三楼", ...extra }));
   const execFile = (_bin, _args, _options, done) => calendar.fail ? done(new Error("denied"), "", "denied") : done(null, JSON.stringify(read()), "");

@@ -3,7 +3,7 @@ import { kitSelections, ProjectKitModal } from "./projectKit";
 import { canPreview } from "./filePreview";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
-import { availableMeetingNote, chooseMeetingProject, currentMeeting, meetingProject, MeetingReviewModal, pendingMeeting, reviewLabel } from "./meetingArchive";
+import { availableMeetingNote, chooseMeetingProject, currentMeeting, meetingProject, MeetingReviewModal, pendingMeeting, renderDecidedIn, reviewLabel, vaultName } from "./meetingArchive";
 import { watchMobileEditing } from "./mobileEditing";
 import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
 import { localDay, renderBatch } from "./ui";
@@ -150,7 +150,7 @@ class MeetingBriefModal extends Modal {
       });
     }
     if (review) {
-      const label = { pending: "核对纪要", candidate: "核对候选", linked: "管理关联", skipped: "恢复归档" }[review.state];
+      const label = { pending: "核对纪要", candidate: "核对候选", linked: "管理关联", skipped: review.decidedIn ? "查看处理结果" : "恢复归档" }[review.state];
       tools.createEl("button", { text: label, cls: `${pendingMeeting(event) ? "cdh-btn-primary" : "cdh-cc-btn"} cdh-meeting-review` })
         .addEventListener("click", () => {
           const current = latest();
@@ -169,8 +169,9 @@ class MeetingBriefModal extends Modal {
           plugin.openIntakeModal({ meetingId: current.id, company: company?.name, date: current.dateStr, titleHint: current.summary });
         });
     }
+    if (review) renderDecidedIn(root, review);
     if (linked && availableMeetingNote(linked)) {
-      this.fileRow(root, linked, ["本次纪要 · 已确认", linked.company].filter(Boolean).join(" · "), feedback);
+      this.fileRow(root, linked, [`本次纪要 · 已${review?.decidedIn ? `在${vaultName(review.decidedIn.vault)}` : ""}确认`, linked.company].filter(Boolean).join(" · "), feedback);
     } else if (review?.state === "linked") {
       feedback.setText("纪要正在索引或已移除。若仍无法打开，请在「管理关联」中核对。");
     } else if (review?.state === "candidate" && this.choice === undefined) {
@@ -178,7 +179,7 @@ class MeetingBriefModal extends Modal {
     }
 
     const project = root.createDiv({ cls: "cdh-meeting-project" });
-    const binding = plugin.meetings.binding(event);
+    const binding = plugin.meetings.binding(event), shared = binding ? undefined : plugin.meetings.sharedProject(event, plugin.engine);
     const choose = (key?: string) => {
       this.choice = key;
       this.render();
@@ -212,9 +213,9 @@ class MeetingBriefModal extends Modal {
         });
       const anchored = !!linked?.companyKey;
       if (assignable && !anchored) line.createEl("button", { cls: "cdh-ghost-btn cdh-change-meeting", text: "更换项目" }).addEventListener("click", () => choose(""));
-      const fixed = binding?.key === company.key && !anchored;
-      const reason = this.choice !== undefined ? source : event.archived ? "历史记录 · 不含原邀请或入会链接" : fixed ?
-        binding.scope === "series" ? "已沿用系列项目" : "本次已确认项目" : source;
+      const held = binding ?? shared, fixed = held?.key === company.key && !anchored;
+      const reason = this.choice !== undefined ? source : event.archived ? "历史记录 · 不含原邀请或入会链接" : !fixed ? source :
+        shared ? shared.chosen ? `沿用${vaultName(shared.vault)}里的选择` : `项目来自${vaultName(shared.vault)}里的纪要` : held.scope === "series" ? "已沿用系列项目" : "本次已确认项目";
       project.createDiv({ cls: "cdh-muted-text", text: reason });
       if (assignable && !anchored) {
         const controls = project.createDiv({ cls: "cdh-binding-options" });
@@ -224,8 +225,8 @@ class MeetingBriefModal extends Modal {
           el.addEventListener("click", () => save(reset ? undefined : company.key, scope));
         };
         if (!fixed) bind("确认本次关联", "once");
-        if (event.seriesId && (!fixed || binding.scope === "once")) bind("此系列沿用", "series");
-        if (fixed) bind(binding.scope === "series" ? "取消系列沿用" : "恢复自动匹配", binding.scope, true);
+        if (event.seriesId && (!fixed || held.scope === "once")) bind("此系列沿用", "series");
+        if (fixed && binding) bind(binding.scope === "series" ? "取消系列沿用" : "恢复自动匹配", binding.scope, true);
         if (!event.isWorkMeeting && plugin.feed.publishing) {
           project.createDiv({ cls: "cdh-muted-text", text: "确认后会作为工作会议，按当前日程权限发布。" });
         }

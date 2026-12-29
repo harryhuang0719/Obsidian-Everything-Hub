@@ -18,7 +18,7 @@ export interface Clearing {
   actions: readonly ActionEntry[];
   meetings: readonly MeetingPlan[];
   /** Meetings that just ended. They are mentioned, not counted. */
-  waiting: number;
+  waiting: readonly MeetingPlan[];
   projects: readonly UnreadProject[];
   inbox: readonly PendingInboxItem[];
   /** Why meetings are missing. A calendar that could not be read is not an empty one. */
@@ -43,14 +43,13 @@ export const calendarGap = ({ feed, calendarData }: CdhDealHubPlugin): string =>
 export function collectClearing(plugin: CdhDealHubPlugin, now = Date.now()): Clearing {
   const { feed, calendarData, engine, activity } = plugin, day = localDay(new Date(now)), unread = calendarGap(plugin);
   const plans = unread ? [] : plugin.meetings.plan(calendarData.events, engine, feed.readsMac, now);
-  const meetings = plans.filter(plan => plan.action !== "wait");
   const projects: UnreadProject[] = [];
   for (const [key, items] of activity.changes) {
     const company = engine.getCompany(key);
     if (company) projects.push({ company, items });
   }
   return { actions: actionEntries(plugin.settings.followUps, false).filter(({ action }) => action.due && action.due <= day),
-    meetings, waiting: plans.length - meetings.length, projects: projects.sort((a, b) => b.items[0].mtime - a.items[0].mtime),
+    meetings: plans.filter(plan => plan.action !== "wait"), waiting: plans.filter(plan => plan.action === "wait"), projects: projects.sort((a, b) => b.items[0].mtime - a.items[0].mtime),
     inbox: plugin.inbox.pending, unread };
 }
 
@@ -98,10 +97,12 @@ export async function runClearing(plugin: CdhDealHubPlugin, choice: ClearChoice)
     // The calendar entries on screen are the live ones. Only a new plan shows that a note or a project has turned up since.
     const plans = new Map(plugin.meetings.plan(plugin.calendarData.events, engine, plugin.feed.readsMac).map(plan => [plan.event.id, plan]));
     const batch = plugin.meetings.decideMany(choice.meetings.flatMap(({ event, action, path, mtime }) => {
-      if (action !== "link" && action !== "skip") return [];
+      if (action === "ask") return [];
       const live = currentMeeting(plugin, event), plan = plans.get(event.id);
       if (!live) { moved.push(event.summary); return []; }
-      if (plan && (plan.action !== action || plan.path !== path)) { reopened.push(event.summary); return []; }
+      // The reader said that there are no minutes. Only minutes speak against that, not the days that pass.
+      const same = !plan || (action === "link" || action === "skip" ? plan.action === action && plan.path === path : plan.action !== "link" && plan.action !== "ask");
+      if (!same) { reopened.push(event.summary); return []; }
       return [{ event: live, path: action === "link" ? path! : null, mtime }];
     }), engine);
     if (batch.changes.length) {

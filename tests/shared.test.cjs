@@ -136,7 +136,7 @@ test("minutes of a meeting that was handled in the other vault are not proposed 
   const proposed = () => [home.see(second).review.candidates, home.book.suggestions(home.see(second), home.engine)].map(list => list.map(({ path }) => path));
   team.decide(first, path);
   assert.deepEqual(proposed(), [[], []]);
-  assert.deepEqual(plans(), [[second.id, "ask", undefined]]);
+  assert.deepEqual(plans(), [[second.id, "none", undefined]]);
   team.decide(first, undefined);
   assert.deepEqual(proposed(), [[copy], [copy]], "taken back there, it is free again");
   assert.equal(home.book.idForPath(copy), undefined);
@@ -642,4 +642,142 @@ test("the same minutes, linked here before a meeting was moved and there afterwa
   assert.equal(reviewLabel(home.see(moved).review), "改期后待核对");
   team.decide(moved, "a.md");
   assert.deepEqual([home.see(moved).review.path, reviewLabel(home.see(moved).review)], [copy, "已关联"]);
+});
+
+test("minutes that were written before the meeting are known in the other vault at once", () => {
+  const [team, home] = pair({ notes: [minutes("a.md"), minutes("b.md")] }, { notes: [minutes("CDH Team/a.md")] }), next = talk("北辰光电交流", "2026-12-22 10:00");
+  const shown = event => { const mine = home.see(event); return [mine.review?.state, mine.review?.path, home.book.writtenElsewhere(mine)?.path]; };
+  const none = [undefined, undefined, undefined], here = ["linked", "CDH Team/a.md", undefined], write = (event, path = "a.md") => team.book.attachCreated(team.see(event), "beichen", path);
+  assert.deepEqual(shown(next), none);
+  write(next);
+  assert.deepEqual(shown(next), here);
+  team.decide(next, null);
+  assert.deepEqual([team.see(next).review, ...shown(next)], [null, ...none], "a skip says nothing before the meeting");
+  write(next);
+  const postponed = move(next, "2026-12-23 10:00");
+  assert.deepEqual([team.see(postponed).review.state, ...shown(postponed)], ["linked", ...here], "as in the vault that linked them");
+  const [copy] = home.notes.splice(0);
+  assert.deepEqual(shown(next), [undefined, undefined, "a.md"], "only there");
+  const held = { ...next, isPast: true };
+  assert.deepEqual([...shown(held), reviewLabel(home.see(held).review)], ["skipped", undefined, undefined, "另一个库已关联"], "afterwards the list says so");
+  home.notes.push(copy, minutes("own.md"));
+  home.decide(next, "own.md");
+  assert.deepEqual(shown(next), ["linked", "own.md", undefined], "this vault's own minutes come first");
+  home.notes.pop();
+  assert.deepEqual(shown(next), here, "its own are gone");
+  assert.deepEqual(shown(postponed), [undefined, undefined, "a.md"], "both answers are for another day");
+  const dinner = meeting("家庭聚餐", "2026-12-22 19:00", { isWorkMeeting: false });
+  write(dinner, "b.md");
+  assert.deepEqual([...shown(dinner), home.see(dinner).isWorkMeeting], [...none, false], "a private entry stays private");
+});
+
+test("what this vault has said about the day of a meeting stands before the meeting as well", () => {
+  const copy = "CDH Team/a.md", [team, home] = pair({ notes: [minutes("a.md")] }, { notes: [minutes(copy)] });
+  const morning = talk("北辰光电交流", "2026-12-20 10:00"), evening = move(morning, "2026-12-20 20:00");
+  const shown = event => { const mine = home.see(event); return [mine.review?.state, home.book.writtenElsewhere(mine)?.path, home.book.idForPath(copy)]; };
+  home.decide(morning, null);
+  team.book.attachCreated(team.see(evening), "beichen", "a.md");
+  // The day view, the brief and the page of the note say the same.
+  assert.deepEqual(shown(evening), [undefined, "a.md", undefined]);
+  assert.deepEqual(shown({ ...evening, isPast: true }), ["skipped", undefined, undefined]);
+  home.decide({ ...evening, isPast: true }, undefined);
+  assert.deepEqual(shown(evening), ["linked", undefined, evening.id]);
+});
+
+test("before a meeting another note can be chosen here, but nothing can be settled yet", async t => {
+  const title = "北辰光电下次交流", rows = [[title, 2]], copy = `CDH Team/${MINUTES}`;
+  const { team, home, tell } = await windows(t, { team: { rows }, home: { rows, notes: { [copy]: { fields: { type: "meeting", project: "北辰光电", date: dayFrom(2) } } } } });
+  team.hub.meetings.attachCreated(team.event(title), team.key("北辰光电"), MINUTES);
+  team.hub.refreshMeetingLinks(true);
+  await tell(home);
+  assert.deepEqual([home.review(title).state, home.review(title).path], ["linked", copy]);
+  home.view.showBrief(home.event(title));
+  await settle();
+  button(home.top(), "管理关联").click();
+  button(home.top(), "在本库另行处理").click();
+  assert.equal(home.top().querySelector(".cdh-skip-meeting"), null);
+  const query = home.top().querySelector("input[type=search]");
+  query.value = "交流纪要";
+  query.dispatchEvent(new home.screen.window.Event("input"));
+  const own = [...home.top().querySelectorAll(".cdh-review-row")].find(el => el.querySelector(".cdh-task-name").title === MINUTES);
+  own.querySelector(".cdh-confirm-link").click();
+  await settle();
+  assert.deepEqual(home.review(title), { state: "linked", path: MINUTES, candidates: [] });
+});
+
+test("before a meeting the minutes in the other vault are offered instead of new ones", async t => {
+  const title = "北辰光电下次交流", rows = [[title, 2]], { team, home, tell } = await windows(t, { team: { rows }, home: { rows } });
+  const brief = async () => { home.view.showBrief(home.event(title)); await settle(); return home.top(); };
+  const pane = async () => {
+    home.view.openAgenda("all", home.event(title).dateStr);
+    await settle();
+    [...home.root.querySelectorAll(".cdh-schedule-toggle")].find(el => text(el).includes(title)).click();
+    return home.root.querySelector(".cdh-day-prep");
+  };
+  assert.ok(button(await brief(), "新建并关联纪要"));
+  home.screen.modals.at(-1).close();
+  assert.ok(button(await pane(), "新建纪要"));
+  team.hub.meetings.attachCreated(team.event(title), team.key("北辰光电"), MINUTES);
+  team.hub.refreshMeetingLinks(true);
+  await tell(home);
+  const form = await brief();
+  assert.match(text(form), /纪要在「团队」：交流纪要/);
+  assert.equal(button(form, "新建并关联纪要"), undefined);
+  assert.ok(button(form, "快速记录"), "a quick note is still possible");
+  button(form, "打开").click();
+  home.screen.modals.at(-1).close();
+  const day = await pane();
+  assert.match(text(day), /纪要在「团队」：交流纪要/);
+  assert.equal(button(day, "新建纪要"), undefined);
+  day.querySelector(".cdh-open-elsewhere").click();
+  assert.deepEqual(home.opened, Array(2).fill(`obsidian://open?vault=${TEAM}&file=${encodeURIComponent(MINUTES)}`));
+});
+
+test("minutes that the other vault writes while the brief or the form is open here are not written twice", async t => {
+  const title = "北辰光电下次交流", rows = [[title, 2]], here = w => [...w.files.keys()].filter(path => !w.before.includes(path));
+  const start = async () => {
+    const { team, home, tell } = await windows(t, { team: { rows }, home: { rows } });
+    home.before = [...home.files.keys()];
+    const write = async () => {
+      team.hub.meetings.attachCreated(team.event(title), team.key("北辰光电"), MINUTES);
+      team.hub.refreshMeetingLinks(true);
+      await tell(home);
+    };
+    return { home, write };
+  };
+  const told = /本次会议已有纪要，在「团队」里。如仍要新建，请改选其他笔记类型。/;
+  // The brief was open: its button leads to a form that says so.
+  let { home, write } = await start();
+  home.view.showBrief(home.event(title));
+  await settle();
+  await write();
+  button(home.top(), "新建并关联纪要").click();
+  await settle();
+  assert.match(text(home.top()), told);
+  assert.equal(button(home.top(), "创建并关联").disabled, true);
+  // The form was open, and is sent.
+  ({ home, write } = await start());
+  home.hub.newProjectNote(home.key("北辰光电"), { kind: "meeting", date: dayFrom(2), meeting: home.event(title) });
+  await settle();
+  await write();
+  button(home.top(), "创建并关联").click();
+  await settle();
+  assert.match(text(home.top().querySelector("[role=alert]")), told);
+  assert.deepEqual([here(home), home.review(title)], [[], null]);
+});
+
+test("the day says where the minutes are, also when this vault does not have the project", async t => {
+  const title = "青黛交流", rows = [[title, 2]], path = "Active Deals/青黛光学/青黛交流纪要.md";
+  const { team, home, tell } = await windows(t, { home: { rows }, team: { rows, notes: { [path]: { fields: { project: "青黛光学", type: "meeting", date: dayFrom(2) } } } } });
+  team.hub.meetings.attachCreated(team.event(title), team.key("青黛光学"), path);
+  team.hub.refreshMeetingLinks(true);
+  await tell(home);
+  assert.equal(home.event(title).matchedCompany, null);
+  home.view.openAgenda("all", home.event(title).dateStr);
+  await settle();
+  [...home.root.querySelectorAll(".cdh-schedule-toggle")].find(el => text(el).includes(title)).click();
+  const day = home.root.querySelector(".cdh-day-prep");
+  assert.match(text(day), /关联项目.*纪要在「团队」：青黛交流纪要/);
+  day.querySelector(".cdh-open-elsewhere").click();
+  assert.deepEqual(home.opened, [`obsidian://open?vault=${TEAM}&file=${encodeURIComponent(path)}`]);
 });

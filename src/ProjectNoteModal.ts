@@ -2,7 +2,7 @@ import { Modal, Notice, setIcon } from "obsidian";
 import type { CalendarEventItem } from "./calendarService";
 import { actionStateLabels } from "./dayPlan";
 import type CdhDealHubPlugin from "./main";
-import { availableMeetingNote, currentMeeting } from "./meetingArchive";
+import { availableMeetingNote, currentMeeting, vaultName } from "./meetingArchive";
 import { watchMobileEditing } from "./mobileEditing";
 import { mobile } from "./runtime";
 import { assignmentCandidate } from "./noteAssignment";
@@ -73,6 +73,8 @@ function meetingOptions(form: HTMLElement, plugin: CdhDealHubPlugin, company: Co
     }
     if (item.review?.state === "skipped") throw new Error(item.review.decidedIn ?
       "本次会议已在另一个库处理。如仍要新建，请改选其他笔记类型。" : "本次会议已跳过，请先在简报中恢复归档。");
+    const elsewhere = plugin.meetings.writtenElsewhere(item);
+    if (elsewhere) throw new Error(`本次会议已有纪要，在${vaultName(elsewhere.vault)}里。如仍要新建，请改选其他笔记类型。`);
     const binding = plugin.meetings.binding(item);
     if (assigned !== binding?.key || scope !== binding?.scope || matched !== item.matchedCompany?.key ||
         (assigned && assigned !== key) || (matched && matched !== key)) {

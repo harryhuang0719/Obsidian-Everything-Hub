@@ -5,7 +5,7 @@ const { withCalendar, eventRow: row, APPLE } = require("./plugin.cjs");
 const { text } = require("./dom.cjs");
 const { DAY, NOW, meeting, move, note, own } = require("./calendar.cjs");
 
-const { planMeetings, MeetingArchive, pendingMeeting, owedMeeting, reviewLabel, suggestMinutes } = load(["minutesRules", "meetingArchive"]);
+const { planMeetings, MeetingArchive, pendingMeeting, owedMeeting, reviewLabel, suggestMinutes, titleNames } = load(["minutesRules", "meetingArchive"]);
 
 const bare = { meetingUrl: "" };
 const plan = (events, notes, options) => planMeetings(events, notes, NOW, options);
@@ -43,7 +43,7 @@ test("one file name in two folders is a copy only if the name says which talk it
 test("a note that already belongs to one meeting is not offered to another through its copy", () => {
   const noon = meeting("北辰光电财务", "2026-12-17 14:00", { company: "beichen" });
   const mine = own("交流", "2026-12-17", { companyKey: "beichen" }), mirror = note("CDH Team/Notes/交流.md", "2026-12-17", { companyKey: "beichen" });
-  assert.deepEqual(actions(plan([noon], [mine, mirror], { taken: [mine] })), ["ask"]);
+  assert.deepEqual(actions(plan([noon], [mine, mirror], { taken: [mine] })), ["none"]);
 });
 
 test("without a project only a counterparty's own name counts", () => {
@@ -54,12 +54,72 @@ test("without a project only a counterparty's own name counts", () => {
   assert.deepEqual(actions(plan([event("海若&远山控股")], [unrelated])), ["link"], "a name seen in one project is evidence");
   // The reader's own firm is in the title of every project.
   const others = ["a", "b"].map(key => own(`远山控股与${key}交流`, "2026-01-05", { companyKey: key }));
-  assert.deepEqual(actions(plan([event("海若&远山控股"), event("创始人融资沟通会"), event("海若")], [unrelated, ...others])), ["ask", "ask", "ask"]);
+  assert.deepEqual(actions(plan([event("海若&远山控股"), event("创始人融资沟通会"), event("海若")], [unrelated, ...others])), ["none", "none", "none"]);
+});
+
+test("a meeting that is called after a person finds the minutes that are called so too", () => {
+  const minutes = name => own(`${name}纪要`, "2026-12-17"), slot = title => meeting(title, "2026-12-17 10:00", bare);
+  for (const [title, name, action] of [["陈博士访谈", "陈博士访谈", "link"], ["专家访谈：李教授", "李教授访谈", "link"], ["王总交流", "与王总交流", "ask"], ["孙总 电话", "孙总电话", "ask"]]) {
+    const event = slot(title), notes = [minutes(name)];
+    event.review.candidates = suggestMinutes(event, notes, new Set());
+    assert.equal(event.review.candidates.length, 1, title);
+    assert.deepEqual(actions(plan([event], notes)), [action], title);
+  }
+  // A time behind a name does not hide the minutes either, and does not count as a name.
+  const late = slot("青禾算力周四上午十点");
+  assert.deepEqual(actions(plan([late], [minutes("青禾算力交流")])), ["link"]);
+  // What is left behind the time says what kind of meeting it is, and that is no name.
+  assert.deepEqual(actions(plan([slot("青禾周四上午内部例会")], [minutes("内部例会")])), ["skip"]);
+  assert.deepEqual(suggestMinutes(late, [minutes("海若交流")], new Set()), []);
+  // Minutes that are called exactly like the meeting come before others about the same company.
+  const [chosen] = plan([late], [minutes("青禾算力周四上午十点"), minutes("青禾算力专家访谈")]);
+  assert.deepEqual([chosen.action, chosen.path], ["link", "Notes/青禾算力周四上午十点纪要.md"]);
+  // Not even a time that stands before a person makes two titles alike.
+  assert.deepEqual(actions(plan([slot("本周四赵院士 Bob 电话")], [minutes("海若本周四沟通会")])), ["skip"]);
+  // One file in two folders stays one document.
+  const twice = ["甲", "乙"].map(folder => note(`Notes/${folder}/王总交流纪要.md`, "2026-12-17", { companyKey: "beichen" }));
+  assert.deepEqual(actions(plan([meeting("北辰光电", "2026-12-17 10:00", { company: "beichen" })], twice)), ["link"]);
+});
+
+test("a meeting about a field, a place or a colleague is not taken for one with a company", () => {
+  const companies = ["海若机器人", "青黛医疗科技", "沧澜战略咨询"].map(name => ({ key: name, name, aliases: [] }));
+  const notes = ["海若机器人访谈", "青黛医疗科技交流", "新加坡某基金沟通", "墨川药业访谈-林夏之", "远岸评审会"].map(name => own(`${name}纪要`, "2026-12-17", { companyKey: name }));
+  const slot = (title, there) => Object.assign(meeting(title, "2026-12-17 09:00", bare), { review: { state: "pending", candidates: suggestMinutes(meeting(title, "2026-12-17 09:00"), there, new Set()) } });
+  for (const title of ["机器人周会", "机器人例会周四上午", "机器人汇报", "医疗科技调研", "战略汇报", "战略周会", "新加坡出差", "新加坡考察周四下午", "林夏之周会", "云岫-评审会三点半"]) {
+    for (const there of [[], notes]) assert.deepEqual(actions(plan([slot(title, there)], there, { companies })), ["skip"], title);
+    const talk = meeting("海若机器人访谈", "2026-12-17 14:00");
+    assert.deepEqual(actions(plan([slot(title, notes), talk], notes, { companies })), ["skip", "link"], `${title} does not get in the way of a talk`);
+  }
+});
+
+test("a name with a visit or a time around it ticks only minutes that are about that name", () => {
+  const minutes = name => own(`${name}纪要`, "2026-12-17"), slot = title => meeting(title, "2026-12-17 10:00", bare);
+  const judge = (title, name) => { const event = slot(title), notes = [minutes(name)]; event.review.candidates = suggestMinutes(event, notes, new Set()); return plan([event], notes)[0].action; };
+  for (const title of ["青黛科技来访", "青黛科技周四上午", "与王总见面：青黛科技参观"]) {
+    for (const name of ["青黛科技交流", "与青黛科技沟通", "专家访谈：青黛科技", "20261217 王总 青黛科技苏州工厂"]) assert.equal(judge(title, name), "link", `${title} ${name}`);
+    // The name stands in these too, but they are about somebody else, or that is not clear.
+    for (const name of ["墨川药业访谈-青黛科技", "上海青黛科技交流"]) assert.equal(judge(title, name), "ask", `${title} ${name}`);
+  }
+  // Minutes belong to the meeting that is called like them, or that has their project. Another one about the same company does not change that.
+  const called = plan([slot("青黛科技交流"), slot("青黛科技来访")], [minutes("青黛科技交流")]);
+  assert.deepEqual(called.map(p => [p.action, p.reason]), [["link", "同日 · 标题有对方名称"], ["ask", "一篇纪要对应多场会议"]]);
+  const known = meeting("财务沟通", "2026-12-17 14:00", { company: "qingdai" });
+  const visit = slot("青黛科技来访"), theirs = own("青黛科技交流纪要", "2026-12-17", { companyKey: "qingdai" });
+  visit.review.candidates = suggestMinutes(visit, [theirs], new Set());
+  assert.deepEqual(actions(plan([visit, known], [theirs])), ["ask", "link"]);
+  // Some people begin a title with their own name. The minutes of a project are then about that project, not about them.
+  const report = slot("林夏之汇报"), talk = extra => own("林夏之-青黛科技访谈纪要", "2026-12-17", extra);
+  report.review.candidates = suggestMinutes(report, [talk()], new Set());
+  assert.deepEqual([{ companyKey: "qingdai" }, {}].map(extra => plan([report], [talk(extra)])[0].action), ["ask", "link"]);
+  assert.deepEqual(actions(plan([slot("青黛科技来访"), slot("青黛科技周四上午")], [minutes("青黛科技交流")])), ["ask", "ask"]);
+  // With a project only that project's minutes count, whatever the title says.
+  assert.deepEqual(actions(plan([meeting("青黛科技来访", "2026-12-17 10:00", { company: "beichen" })], [minutes("青黛科技交流")])), ["none"]);
+  assert.deepEqual(suggestMinutes(slot("海若 A 组"), [minutes("Alpha 交流")], new Set()), [], "a single letter says nothing");
 });
 
 test("a Latin word in both titles is a hint, never a reason to tick", () => {
   for (const [title, name] of [["Call with Bob", "Dinner with Acme Robotics"], ["Arch Labs", "Research discussion"], ["Weekly sync", "海若 weekly"], ["Acme Robotics", "Acme Robotics 访谈"]]) {
-    assert.deepEqual(actions(plan([meeting(title, "2026-12-17 10:00")], [own(name, "2026-12-17", { companyKey: "x" })])), ["ask"], title);
+    assert.deepEqual(actions(plan([meeting(title, "2026-12-17 10:00")], [own(name, "2026-12-17", { companyKey: "x" })])), ["none"], title);
   }
 });
 
@@ -68,7 +128,7 @@ test("question lists, drafts and working folders are not minutes", () => {
   const no = [own("管理层访谈问题清单", "2026-12-17"), own("访谈提纲", "2026-12-17"), own("minutes-draft", "2026-12-17"), own("访谈逐字稿", "2026-12-17"),
     note("CDH Team/Recording/访谈.md", "2026-12-17"), note("CDH Team/1. Inbox/访谈.md", "2026-12-17"), own("BP", "2026-12-17", { docType: "bp" })]
     .map(n => ({ ...n, companyKey: "beichen" }));
-  assert.deepEqual(actions(plan([talk], no)), ["ask"]);
+  assert.deepEqual(actions(plan([talk], no)), ["none"]);
   assert.deepEqual(suggestMinutes(talk, no, new Set()), []);
   const agenda = own("访谈议程与交割清单", "2026-12-17", { companyKey: "beichen" });
   assert.equal(plan([talk], [agenda, ...no])[0].path, agenda.path);
@@ -79,15 +139,15 @@ test("a title-only slot can go after three days, a recurring one at once, and on
   const weekly = meeting("晨会", "2026-12-20 09:00", { ...bare, seriesId: "s1:a" });
   const detailed = [meeting("客户来访", "2026-12-16 10:00", { ...bare, location: "三楼" }), meeting("客户来访", "2026-12-16 10:00", { ...bare, notes: "议题" }),
     meeting("客户来访", "2026-12-16 10:00"), meeting("北辰", "2026-12-16 10:00", { ...bare, company: "beichen" })];
-  assert.deepEqual(actions(plan([old, recent, weekly, ...detailed], [])), ["skip", "ask", "skip", "ask", "ask", "ask", "ask"]);
-  assert.deepEqual(actions(plan([old, weekly], [], { detailed: false })), ["ask", "wait"]);
+  assert.deepEqual(actions(plan([old, recent, weekly, ...detailed], [])), ["skip", "none", "skip", "none", "none", "none", "none"]);
+  assert.deepEqual(actions(plan([old, weekly], [], { detailed: false })), ["none", "wait"]);
 });
 
 test("a title-only slot that could be a known project or already has a hint is never offered for skipping", () => {
   const short = title => meeting(title, "2026-12-15 10:00", bare);
   const companies = [{ key: "beichen", name: "北辰光电", aliases: [] }, { key: "acme", name: "Acme Robotics", aliases: ["竞界"] }];
   const events = ["北辰", "Acme", "竞界 - 复盘", "北辰来访", "和北辰王总吃饭", "竞界参观", "内部同步"].map(short);
-  assert.deepEqual(actions(plan(events, [], { companies })), ["ask", "ask", "ask", "ask", "ask", "ask", "skip"]);
+  assert.deepEqual(actions(plan(events, [], { companies })), ["none", "none", "none", "none", "none", "none", "skip"]);
   // A project named like an everyday word must not hold back every plain title.
   const plain = ["项目管理平台", "公司治理研究"].map(name => ({ key: name, name, aliases: [] }));
   assert.deepEqual(actions(plan([short("项目例会"), short("公司年会")], [], { companies: plain })), ["skip", "skip"]);
@@ -102,7 +162,7 @@ test("a title-only slot that could be a known project or already has a hint is n
 
 test("minutes are not owed in the first two days", () => {
   const plans = plan([meeting("海若来访", "2026-12-19 10:00"), meeting("海若来访", "2026-12-18 16:00")], []);
-  assert.deepEqual(actions(plans), ["wait", "ask"]);
+  assert.deepEqual(actions(plans), ["wait", "none"]);
   assert.match(plans[0].reason, /等纪要/);
 });
 
@@ -173,6 +233,18 @@ test("late minutes reopen a batch skip but not a deliberate one", () => {
   w.notes.push(own("周会纪要", "2026-12-14"));
   later.apply([weekly], w.engine, NOW);
   assert.equal(weekly.review.state, "candidate");
+  // A name left in the title brings it back too, but only for minutes about that name. A word they merely share does not.
+  const settledLate = (title, name) => {
+    const event = meeting(title, "2026-12-15 14:00", bare);
+    later.apply([event], w.engine, NOW);
+    later.decideMany([{ event, path: null }], w.engine);
+    w.notes.push(own(`${name}纪要`, "2026-12-15", { companyKey: "z" }));
+    later.apply([event], w.engine, NOW);
+    w.notes.pop();
+    return event.review.state;
+  };
+  for (const [title, name] of [["青黛科技来访", "青黛科技交流"], ["青黛来访", "与青黛科技沟通"]]) assert.equal(settledLate(title, name), "candidate", title);
+  for (const [title, name] of [["产品汇报", "海若机器人产品交流"], ["战略汇报", "北辰光电战略沟通"], ["林夏之汇报", "青黛科技访谈-林夏之"]]) assert.equal(settledLate(title, name), "skipped", title);
 });
 
 test("a decision belongs to the day it was made for, not to a rescheduled meeting", () => {
@@ -234,12 +306,21 @@ test("a meeting named by the beginning of just one project's name belongs to it"
   assert.deepEqual(named(w, ["青禾苗圃", "看青禾", "青", "Qinghe 沟通"]), [undefined, undefined, undefined, undefined], "part of another word is no name");
 });
 
+test("a time or a form of address behind a name does not hide it", () => {
+  const w = archive();
+  projects(w, [["青禾生物科技"], ["北辰光电"], ["今天国际"], ["周一鸣工作室"], ["一点资讯"]]);
+  for (const title of ["青禾王总来访", "青禾来访", "与青禾交流", "和青禾王总、李总开会", "青禾投决会", "和青禾王总吃饭", "青禾二次交流", "青禾和远山对接", "青禾两点", "青禾李经理", "青禾周二上午十点", "青禾下周三", "青禾星期五下午两点", "青禾明天下午", "青禾明晚", "青禾三点半", "青禾王总交流", "青禾王博士 访谈", "周四 青禾"]) assert.deepEqual(named(w, [title]), ["青禾生物科技"], title);
+  // The same signs can be part of a name.
+  for (const [title, name] of [["今天国际 交流", "今天国际"], ["一点资讯 交流", "一点资讯"], ["青禾一点红", undefined], ["青禾周一鸣", undefined], ["王总 沟通", undefined], ["周二 上午十点", undefined]]) assert.deepEqual(named(w, [title]), [name], title);
+});
+
 test("a short name is what stands before the trade in a project's name, and nothing else", () => {
   const w = archive();
   projects(w, [["青禾生物科技股份有限公司"], ["远岸新材"], ["极昼"], ["大连云帆材料"], ["储能网联"], ["机器人工场"], ["具身智能装备"], ["昆山机电"], ["无锡市机电"], ["云岫算力"], ["林夏纪元"], ["光子聚变"], ["辰能源"],
-    ["海若机器人 Hairuo Robotics"], ["青黛新材料（B 轮）"], ["墨川药业-二期"], ["德国精密制造"], ["亦庄光学设备"], ["远光纪元", { aliases: ["新远光电"] }], ["投资咨询"]]);
+    ["海若机器人 Hairuo Robotics"], ["青黛新材料（B 轮）"], ["墨川药业-二期"], ["德国精密制造"], ["亦庄光学设备"], ["远光纪元", { aliases: ["新远光电"] }], ["投资咨询"], ["栖岳时代"], ["沧澜微纳"], ["星野未来"], ["循环机电"], ["探索智能"], ["松果物流"], ["松针电机"]]);
   const right = { "青禾 沟通": "青禾生物科技股份有限公司", "远岸 交流": "远岸新材", "极昼 开会": "极昼", "大连云帆 拜访": "大连云帆材料",
-    "海若 访谈": "海若机器人 Hairuo Robotics", "青黛 电话": "青黛新材料（B 轮）", "墨川 拜访": "墨川药业-二期" }; // what follows the name itself does not count
+    "海若 访谈": "海若机器人 Hairuo Robotics", "青黛 电话": "青黛新材料（B 轮）", "墨川 拜访": "墨川药业-二期", "栖岳 沟通": "栖岳时代", "沧澜 沟通": "沧澜微纳", "星野 沟通": "星野未来", "松果 沟通": "松果物流", "松针 沟通": "松针电机", // what follows the name itself does not count
+    "循环 访谈": "循环机电", "探索交流": "探索智能" }; // some of these words are the beginning of another name
   assert.deepEqual(named(w, Object.keys(right)), Object.values(right));
   const wrong = ["储能 专家访谈", "机器人 行业交流", "具身智能 论坛", "光子 专家访谈", // a field
     "大连 出差", "昆山 看厂房", "无锡市 考察", "德国 出差", "亦庄 考察", // a place
@@ -247,8 +328,15 @@ test("a short name is what stands before the trade in a project's name, and noth
     "林夏 沟通", // a person, and nothing in the project's name says that it is a company
     "远光 讨论", // the name goes on, and in the other name it is the middle
     "投资 周会", // money
-    "辰 讨论"]; // one letter is no name
+    "辰 讨论", "见辰 讨论", "青山和辰"]; // one letter is no name
   assert.deepEqual(named(w, wrong), wrong.map(() => undefined));
+});
+
+test("a word for a meeting that only seems to stand in a title takes nothing from the name", () => {
+  const w = archive();
+  projects(w, [["未来陶瓷"], ["统一科技"], ["公开智能"], ["通过光电"], ["建立新材"], ["二次元科技"], ["一行智能"], ["对接光电"]]);
+  const right = { "一行交流": "一行智能", "对接 沟通": "对接光电", "未来访谈": "未来陶瓷", "未来来访": "未来陶瓷", "未来公司交流": "未来陶瓷", "统一行业交流": "统一科技", "公开会议": "公开智能", "公开开会": "公开智能", "通过会议": "通过光电", "建立项目沟通": "建立新材", "二次元二次交流": "二次元科技" };
+  assert.deepEqual(named(w, Object.keys(right)), Object.values(right));
 });
 
 test("a place, a field and a name that is everywhere point to no project", () => {
@@ -258,6 +346,40 @@ test("a place, a field and a name that is everywhere point to no project", () =>
   assert.deepEqual(named(w, ["深圳 拜访", "数字孪生 专家访谈", "远山 会议"]), [undefined, undefined, undefined]);
   assert.deepEqual(named(w, ["青禾 X 远山"]), ["青禾生物科技"], "the reader's own firm does not get in the way");
   assert.deepEqual(named(w, ["浦东T1-青禾-某某航空XY5185|21:05起飞"]), [undefined], "an airport can be called like a project");
+});
+
+test("the names in a title are what is left without the kind of meeting, the time, the place and the trade", () => {
+  const right = { "极昼科技老股沟通": ["极昼"], "远山＆墨川": ["远山", "墨川"], "青黛 Alex": ["青黛", "Alex"], "【线上】海若机器人-融资路演": ["海若"], "沧澜新材 - 工厂拜访": ["沧澜"],
+    "远岸周二上午十点": ["远岸"], "云岫下周三下午三点半": ["云岫"], "云岫王总交流": ["云岫"], "今天国际": ["今天国际"], "王总": [], "云岫来访": ["云岫"], "Call with Bob (Acme Robotics)": ["Bob", "Acme Robotics"], "CDH x 青禾 管理层访谈": ["青禾"],
+    "北京 云帆 拜访": ["云帆"], "周一鸣 来访": ["周一鸣"], "云来访谈": ["云来"], "北辰 / 青禾 / 云岫 / 远山": ["北辰", "青禾", "云岫"], "青禾 青禾科技": ["青禾"], "XX / 青禾": ["青禾"],
+    // Small words before and between names. Some names begin with one of them.
+    "与青黛交流": ["青黛"], "约青黛王总": ["青黛"], "去青黛参观": ["青黛"], "青黛和墨川": ["青黛", "墨川"], "与青黛、墨川及远山三方会谈": ["青黛", "墨川", "远山"], "和青黛交流": ["和青黛", "青黛"], "和利时交流": ["和利时", "利时"],
+    "青黛开会": ["青黛"], "青黛二次交流": ["青黛"], "青黛第三次沟通会": ["青黛"], "青黛股东大会": ["青黛"], "青黛董事会": ["青黛"], "青黛B轮融资进展": ["青黛"], "青黛Pre-A轮": ["青黛"], "青黛 SPA讨论": ["青黛"], "腾讯会议：青黛": ["青黛"],
+    "远岸下午两点交流": ["远岸"], "青黛周二10点半": ["青黛"], "青黛 3点": ["青黛"], "青黛周二和周三": ["青黛"], "青黛月底": ["青黛"], "青黛李经理来访": ["青黛"], "青黛来公司": ["青黛"], "青黛王总李总张总周二上午": ["青黛"], "青黛周二十点": ["青黛"], "iFlow 沟通": ["iFlow"],
+    // Some words end one name and begin another. The beginning alone would be found everywhere, so the whole name is offered.
+    "未来陶瓷来访": ["未来陶瓷"], "时代玻璃交流": ["时代玻璃"], "探索智能装备参观": ["探索智能装备"],
+    // Of a longer word its beginning is offered too: it may hold more than the name.
+    "沧澜资本 交流": ["沧澜资本", "沧澜"], "远山资本周三交流": ["远山资本", "远山"], "青黛扩产计划": ["青黛扩产", "青黛"], "青黛新厂房二期土建招标情况": ["青黛"] };
+  assert.deepEqual(Object.fromEntries(Object.keys(right).map(title => [title, titleNames(title)])), right);
+  for (const title of ["内部例会", "策略会", "周会", "投决会", "半导体行业交流", "上海 出差", "Weekly sync", "下周三 上午十点", "Team Meeting", "项目讨论", "10:30", "", "海外专家电话会", "关于召开董事会的通知", "首次沟通", "王总李总", "公开会议", "未来 讨论", "碳化硅专家访谈"]) assert.deepEqual(titleNames(title), [], title);
+  // A trade can be read as one word or as two, 工业智能 or 工业 and 智能. In a long row of them that must not be tried out.
+  const begun = Date.now();
+  assert.deepEqual(titleNames(`${"工业智能工业软件".repeat(12)}某`), []);
+  assert.ok(Date.now() - begun < 200, "a long title takes no time");
+  assert.deepEqual(titleNames("青禾 与 远山 Alex", name => name === "远山" || name === "alex"), ["青禾"], "the reader's own people and firm");
+});
+
+test("none of the usual words stays on a name", () => {
+  const w = archive();
+  projects(w, [["青禾生物科技"]]);
+  const visit = "来访 到访 回访 拜会 走访 参观 考察 调研 会面 见面 约见 约谈 会谈 座谈 面谈 洽谈 对接 尽调 访厂 开会 汇报 一行 吃饭 饭局 聚餐 早餐 午饭 投决会 立项会 过会 董事会 股东会 股东大会 二次 第三次".split(" ");
+  const when = "早上 上午 中午 下午 傍晚 晚上 今早 明晚 昨晚 今天 明天 后天 昨天 周末 月初 月底 年底 周二 下周三 星期五 礼拜一 下周 本周 下个月 两点 三点钟 三点一刻 三点二十分 10点半".split(" ");
+  const who = "王总 王总监 王董 王博士 王教授 王老师 王院士 王经理 王主任 王院长 王所长 王女士".split(" ");
+  for (const word of [...visit, ...when, ...who]) assert.deepEqual(named(w, [`青禾${word}`]), ["青禾生物科技"], word);
+  const kind = "来公司 讨论 介绍 工厂 现场 内部 团队 合作 出差 例会 周会 月会 晨会 早会 年会 晚宴 咖啡 评审会 预审会 论坛 峰会 展会 发布会 启动会 说明会 研讨会 视频会 飞书 钉钉 培训 面试 供应商 后续 跟进 进展 更新 计划 方案 情况 安排 通知 邀请函 新一轮 天使轮 B轮 A++轮".split(" ");
+  const trade = "科技 电机 物流 充电 换电 太阳能 碳化硅 低温 循环 微纳 聚能 时代 未来 探索".split(" ");
+  for (const word of [...visit, ...when, ...who, ...kind, ...trade]) assert.deepEqual(titleNames(`青禾${word}`), ["青禾"], word);
+  for (const word of "投决 立项 董事 股东 启动 评审 预审 研讨 视频".split(" ")) assert.deepEqual(titleNames(`${word}会议青禾`), ["青禾"], word);
 });
 
 test("a short name neither beats what is known better nor turns a private entry into work", () => {

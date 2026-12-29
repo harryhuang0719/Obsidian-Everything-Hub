@@ -6,6 +6,13 @@ const { text, button } = require("./dom.cjs");
 
 const DAY = 86400_000;
 
+/** The search that belongs to the app. It reads every word of every note. */
+function appSearch(w, enabled = true) {
+  const asked = [], plugin = { enabled, instance: { openGlobalSearch: query => asked.push(query) } };
+  w.app.internalPlugins = { getPluginById: id => id === "global-search" ? plugin : null };
+  return asked;
+}
+
 /** Panes the way the host keeps them: a split is new, empty and in front, a pane at work does not hear a second call, a link to another pane is
  * a field of the pane and not part of its state, and a file without a view of its own opens in another app. A split opens in the window where
  * the reader was last. A hub in a sidebar does not count for that, and has the main window as its own. */
@@ -246,4 +253,47 @@ test("a long list of actions stays on its page, and the day page says how many t
   await settle();
   assert.equal(page(), "2");
   assert.notEqual(text(rows()[0]), before);
+});
+
+test("the brief of a meeting without a project looks up in the whole vault whom the title names", async t => {
+  const w = await desk(t, { ui: true, rows: [["极昼科技老股沟通", 1], ["青黛 Alex / 墨川 / Bob", 1.1], ["极昼 聚餐", 1.2, { calendar_name: "家庭", location: null }], ["策略会", 1.3], ["海若机器人二期", 1.4], ["鼎石 x 极昼", 1.5]],
+    // One firm in the titles of three projects: the reader's own.
+    notes: Object.fromEntries(["北辰光电", "海若机器人", "沧澜新材"].map(name => [`Active Deals/${name}/鼎石内部讨论.md`, { fields: { project: name } }])) });
+  const asked = appSearch(w);
+  await w.open("today");
+  const brief = title => { w.view.showBrief(w.hub.calendarData.events.find(e => e.summary === title)); return w.screen.modals.at(-1); };
+  const names = title => { const modal = brief(title), found = [...modal.modalEl.querySelectorAll(".cdh-meeting-lookup button")].map(text); modal.close(); return found; };
+  assert.deepEqual(names("青黛 Alex / 墨川 / Bob"), ["青黛", "Alex", "墨川"]);
+  w.hub.profile.members.push("Alex");
+  assert.deepEqual(names("青黛 Alex / 墨川 / Bob"), ["青黛", "墨川", "Bob"], "one's own people need no looking up");
+  assert.deepEqual(names("鼎石 x 极昼"), ["极昼"], "nor does one's own firm");
+  for (const title of ["海若机器人二期", "极昼 聚餐", "策略会"]) assert.deepEqual(names(title), [], title);
+  const other = brief("海若机器人二期");
+  button(other.modalEl, "更换项目").click();
+  assert.equal(other.modalEl.querySelector(".cdh-meeting-lookup"), null, "another project is chosen from a list");
+  other.close();
+  const modal = brief("极昼科技老股沟通");
+  assert.match(text(modal.modalEl.querySelector(".cdh-meeting-lookup")), /全库/);
+  button(modal.modalEl, "极昼").click();
+  assert.deepEqual([asked, w.screen.modals.length], [['"极昼"'], 0]);
+});
+
+test("what is typed on the search page can be looked up in every note in full", async t => {
+  const w = await desk(t, { ui: true }), asked = appSearch(w), root = await w.open("search"), full = () => button(root, "全文搜索");
+  const type = async value => { const box = root.querySelector(".cdh-search-input"); box.value = value; box.dispatchEvent(new w.screen.window.Event("input", { bubbles: true })); await wait(400); };
+  assert.equal(full().hidden, true, "there is nothing to look up yet");
+  await type('北辰 "估值" a\\b');
+  assert.equal(full().hidden, false);
+  full().click();
+  assert.deepEqual(asked, ['"北辰" "\\"估值\\"" "a\\\\b"'], "every word as it is typed");
+  root.querySelector('[data-scope="action"]').click();
+  assert.equal(full().hidden, true, "actions are not in the notes");
+  root.querySelector('[data-scope="note"]').click();
+  assert.equal(full().hidden, false);
+  for (const off of [() => appSearch(w, false), () => { w.app.internalPlugins = undefined; }]) {
+    off();
+    full().click();
+    assert.match(w.api.notices.pop(), /「搜索」.*核心插件/);
+  }
+  assert.equal(asked.length, 1);
 });

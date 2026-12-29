@@ -24,7 +24,7 @@ import { renderProjectTrail } from "./projectTrail";
 import { ProjectDesk } from "./projectDesk";
 import { ProjectSwitcher } from "./QuickModal";
 import { canPreview, openFilePreview } from "./filePreview";
-import { HubNavigator, addContextMenu, noteActions, sceneKind, sceneTitle } from "./navigation";
+import { HubNavigator, addContextMenu, noteActions, sceneKind, sceneTitle, searchVault } from "./navigation";
 import { linkedFile } from "./previewLinks";
 import type { WorkScene } from "./workScenes";
 import { openActionSource } from "./actionSource";
@@ -334,6 +334,8 @@ export class DealHubView extends ItemView {
 
   private rootEl!: HTMLElement;
   private statusBadgeEl!: HTMLElement;
+  private clearingEl!: HTMLButtonElement;
+  private countTimer?: number;
   private bodyEl!: HTMLElement;
   private backdropEl!: HTMLElement;
   private drawerEl!: HTMLElement;
@@ -539,6 +541,9 @@ export class DealHubView extends ItemView {
       if (this.activeTab === "archive") this.renderArchiveTab();
       else if (this.activeTab === "today") this.refreshBehindSheet();
     }));
+    for (const news of ["index-updated", "calendar-updated", "actions-updated", "activity-reviewed", "inbox-updated", "device-updated", "day-changed"]) {
+      this.registerEvent(this.engine.on(news, () => this.countSoon()));
+    }
     this.registerEvent(this.engine.on("search-ready", () => {
       if (this.activeTab === "search" && this.filter.query.trim()) this.refreshResults?.();
     }));
@@ -583,6 +588,7 @@ export class DealHubView extends ItemView {
     this.laneLayout?.detach();
     if (this.renderTimer) window.clearTimeout(this.renderTimer);
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    window.clearTimeout(this.countTimer);
     this.clearInputTimers();
     this.stopRailLayout();
     this.snippets?.disconnect();
@@ -1289,8 +1295,15 @@ export class DealHubView extends ItemView {
         refreshBtn.disabled = false;
       }
     });
-    actions.appendChild(intakeBtn);
     refreshBtn.setAttribute("aria-label", refreshBtn.title);
+    this.clearingEl = actions.createEl("button", { cls: "cdh-glass-pill cdh-open-clearing", attr: { "aria-haspopup": "dialog",
+      title: "到期行动、会议纪要、动态和收件箱一次处理，可撤销" } });
+    addSvgIcon(this.clearingEl, "check-check", "cdh-nav-icon");
+    if (!phone) this.clearingEl.createSpan({ text: "收尾" });
+    this.clearingEl.createSpan({ cls: "cdh-clear-count" });
+    this.clearingEl.addEventListener("click", () => this.plugin.openClearing());
+    this.countWaiting();
+    actions.appendChild(intakeBtn);
 
     const main = this.rootEl.createDiv({ cls: "cdh-main" });
     this.bodyEl = main.createDiv({ cls: "cdh-body" });
@@ -1310,6 +1323,18 @@ export class DealHubView extends ItemView {
       el.toggleClass("is-active", id === this.activeTab);
       el.setAttribute("aria-current", id === this.activeTab ? "page" : "false");
     });
+  }
+
+  /** News come in bursts. */
+  private countSoon(): void {
+    this.countTimer ??= window.setTimeout(() => { this.countTimer = undefined; this.countWaiting(); }, 60);
+  }
+
+  private countWaiting(): void {
+    const count = this.engine.isMetadataReady ? clearingCount(collectClearing(this.plugin)) : 0, label = this.clearingEl.querySelector<HTMLElement>(".cdh-clear-count")!;
+    label.setText(String(count));
+    label.hidden = !count;
+    this.clearingEl.setAttribute("aria-label", count ? `一键收尾，${count} 件待处理` : "一键收尾");
   }
 
   private updateStatusBadge(): void {
@@ -1618,13 +1643,6 @@ export class DealHubView extends ItemView {
     else if (unread) hint("bell", `${unread} 个项目有新动态`, () => this.showBoardScope("changes"));
     else hint("list-checks", "查看后续行动", () => this.openAgenda("actions"));
     bar.dataset.focusMeeting = current?.id ?? "";
-    const waiting = clearingCount(collectClearing(plugin, now));
-    const clear = bar.createEl("button", { cls: "cdh-link-btn cdh-open-clearing", attr: { "aria-haspopup": "dialog",
-      title: "到期行动、会议纪要、动态和收件箱一次处理，可撤销" } });
-    addSvgIcon(clear, "check-check", "cdh-xs-svg");
-    clear.createSpan({ text: phone ? "收尾" : "一键收尾" });
-    if (waiting) clear.createSpan({ cls: "cdh-clear-count", text: String(waiting) });
-    clear.addEventListener("click", () => plugin.openClearing());
     const favorites = bar.createEl("button", { cls: "cdh-link-btn cdh-open-favorites", attr: { title: "管理本机常用笔记", "aria-label": "常用笔记" } });
     addSvgIcon(favorites, "bookmark", "cdh-xs-svg");
     favorites.createSpan({ text: "常用" });
@@ -3651,6 +3669,9 @@ export class DealHubView extends ItemView {
     const countEl = modeBar.createSpan({ cls: "cdh-results-count", attr: { role: "status" } });
 
     const rightToggles = modeBar.createDiv({ cls: "cdh-toggle-group" });
+    const fullSearch = rightToggles.createEl("button", { cls: "cdh-link-btn", text: "全文搜索", attr: { title: "用 Obsidian 自带的搜索逐字查每篇笔记。「含正文」只看每篇的前一部分" } });
+    fullSearch.hidden = true;
+    fullSearch.addEventListener("click", () => searchVault(this.app, this.filter.query.trim().split(/\s+/)));
     const bodyLabel = rightToggles.createEl("label", { cls: "cdh-checkbox-label" });
     const bodyCheck = bodyLabel.createEl("input", { type: "checkbox" });
     bodyLabel.appendText(" 含正文");
@@ -3695,9 +3716,10 @@ export class DealHubView extends ItemView {
       if (!this.engine.isMetadataReady) { countEl.setText("正在整理笔记…"); return; }
       const documents = this.searchScope === "all" || this.searchScope === "note" || this.searchScope === "company";
       bodyLabel.hidden = !documents;
+      fullSearch.hidden = !documents || !q;
       bodyCheck.disabled = mobile || !documents || !this.plugin.settings.enableFullTextIndex;
       this.filter.includeBody = bodyCheck.checked = !bodyCheck.disabled && this.searchBodyEnabled;
-      bodyLabel.title = bodyCheck.disabled ? "在插件设置中启用按需正文检索" : "只对笔记加载正文，取消勾选可释放正文索引";
+      bodyLabel.title = bodyCheck.disabled ? "在插件设置中启用按需正文检索" : "加载每篇笔记的前一部分正文，取消勾选可释放索引";
       this.engine.setSearchUsage(this, documents ? q : "", this.filter.includeBody);
       if (q && this.filter.includeBody && this.searchScope !== "all") {
         this.snippets = new IntersectionObserver((entries, observer) => {

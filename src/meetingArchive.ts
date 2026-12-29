@@ -1,6 +1,6 @@
 import { Modal, Notice, TFile, setIcon } from "obsidian";
 import { MeetingLedger, settled, type DecidedIn, type DecisionChange } from "./meetingLedger";
-import { availableMeetingNote, commonNames, planMeetings, shortNames, suggestMinutes, type MeetingPlan, type Suggestion } from "./minutesRules";
+import { availableMeetingNote, commonNames, planMeetings, shortNames, suggestMinutes, titleNames, type MeetingPlan, type Suggestion } from "./minutesRules";
 import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
@@ -45,7 +45,7 @@ export function reviewLabel({ state, waiting, moved, decidedIn }: MeetingReview)
 export const vaultName = (vault?: string) => vault ? `「${vault}」` : "另一个库";
 
 /** Where a meeting was handled if it was not here, with the way to minutes that only that vault has. */
-export function renderDecidedIn(host: HTMLElement, { path: here, decidedIn }: MeetingReview): void {
+export function renderDecidedIn(host: HTMLElement, { path: here, decidedIn }: Pick<MeetingReview, "path" | "decidedIn">): void {
   if (!decidedIn || here) return;
   const { id, vault, path } = decidedIn, line = host.createDiv({ cls: "cdh-meeting-line cdh-decided-in" });
   if (!path) { line.createSpan({ cls: "cdh-muted-text", text: `已在${vaultName(vault)}设为无需归档` }); return; }
@@ -80,6 +80,13 @@ export class MeetingArchive extends MeetingLedger {
       this.common = { notes: all.length, test: commonNames(() => engine.getAllNotes()) };
     }
     return this.common.test;
+  }
+
+  /** Whom to look up before a meeting that has no project here. The reader's own firm and people are not among them. */
+  strangers(event: CalendarEventItem, engine: VaultIndexEngine, own: readonly string[]): string[] {
+    if (!event.isWorkMeeting || event.matchedCompany) return [];
+    const common = this.commonName(engine, engine.getAllNotes());
+    return titleNames(event.summary, name => common(name) || own.some(one => one.toLowerCase() === name));
   }
 
   private takenNotes(engine: VaultIndexEngine): NoteRecord[] {
@@ -120,11 +127,13 @@ export class MeetingArchive extends MeetingLedger {
       const key = linked?.companyKey || binding?.key || (record?.path && record.key) || this.sharedProject(event, engine)?.key || source.key ||
         (source.work && (short ??= shortNames(engine.getAllCompanies(), this.commonName(engine, engine.getAllNotes())))(event.summary)?.key);
       event.matchedCompany = key ? engine.getCompany(key) ?? null : null;
-      const late = () => suggestMinutes(event, evidence(event), claimed, common).length > 0;
+      const late = () => suggestMinutes(event, evidence(event), claimed, common, true).length > 0;
       if (exists && !moved) {
         event.review = settled(record!.path!);
       } else if (!event.isPast || !event.isWorkMeeting) {
-        event.review = null;
+        // Before the meeting there is nothing to settle, only minutes to know of. An answer given here for this day comes first.
+        const known = other && this.record(event.id);
+        event.review = known?.path && known.decidedIn ? settled(known.path, known.decidedIn) : null;
       } else if (holds && !(record?.recheck && late())) {
         event.review = settled(null);
       } else if (other && !(other.recheck && late())) {
@@ -436,7 +445,7 @@ export class MeetingReviewModal extends Modal {
     render();
     const footer = root.createDiv({ cls: "cdh-modal-footer" });
     footer.createEl("button", { text: "取消", cls: "cdh-ghost-btn" }).addEventListener("click", () => this.close());
-    footer.createEl("button", { text: "无需归档", cls: "cdh-ghost-btn cdh-skip-meeting" }).addEventListener("click", () => decide(null));
+    if (event.endMs <= Date.now()) footer.createEl("button", { text: "无需归档", cls: "cdh-ghost-btn cdh-skip-meeting" }).addEventListener("click", () => decide(null));
     const upload = footer.createEl("button", { cls: "cdh-btn-primary" });
     setIcon(upload.createSpan({ cls: "cdh-xs-svg" }), "upload-cloud");
     upload.createSpan({ text: "上传新纪要" });

@@ -5,7 +5,7 @@ import type { CalendarEventItem } from "./calendarService";
 import { ActionComposer, type FollowUpView } from "./FollowUpView";
 import { daySchedule, hourMinute, missingProject, type AgendaItem } from "./calendarDay";
 import { actionStateLabels } from "./dayPlan";
-import { pendingMeeting, reviewLabel } from "./meetingArchive";
+import { pendingMeeting, renderDecidedIn, reviewLabel } from "./meetingArchive";
 import { isMeetingAction, recentMeetingUpdates } from "./meetingBrief";
 import { localDay, renderBatch } from "./ui";
 import type { ActionEntry } from "./workday";
@@ -34,6 +34,8 @@ function preview(host: HTMLElement, event: Meeting, plugin: CdhDealHubPlugin, ro
   host.createDiv({ cls: "cdh-muted-text", text: when });
   const tools = host.createDiv({ cls: "cdh-schedule-tools" });
   if (event.meetingUrl && !event.isPast) tools.createEl("button", { cls: "cdh-cc-btn is-join", text: "入会" }).addEventListener("click", () => routes.join(event));
+  const elsewhere = plugin.meetings.writtenElsewhere(event);
+  if (elsewhere) renderDecidedIn(host, { decidedIn: elsewhere });
   if (!company) {
     if (missingProject(event)) tools.createEl("button", { cls: "cdh-btn-primary cdh-pick-project", text: "关联项目" }).addEventListener("click", () => routes.brief(event));
     if (pendingMeeting(event)) routes.review(tools, event);
@@ -44,7 +46,7 @@ function preview(host: HTMLElement, event: Meeting, plugin: CdhDealHubPlugin, ro
   project.addEventListener("click", () => routes.project(key));
   const linked = event.review?.state === "linked" ? event.review.path : undefined;
   if (pendingMeeting(event)) routes.review(tools, event);
-  if (!linked && event.isWorkMeeting && event.review?.state !== "skipped") {
+  if (!elsewhere && !linked && event.isWorkMeeting && event.review?.state !== "skipped") {
     tools.createEl("button", { cls: "cdh-cc-btn cdh-start-minutes", text: "新建纪要" }).addEventListener("click", () => {
       plugin.newProjectNote(key, { kind: "meeting", date: event.dateStr, meeting: event });
     });

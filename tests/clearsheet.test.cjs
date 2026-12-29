@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { desk, task, dayFrom, MINUTES, assistant } = require("./desk.cjs");
 const { settle, wait } = require("./plugin.cjs");
+const DAY = 86400_000;
 const { text, button } = require("./dom.cjs");
 const { ios } = require("./support.cjs");
 
@@ -14,23 +15,24 @@ async function sheet(t, options) {
   w.box = title => w.row(title).querySelector("input[type=checkbox]");
   w.ticked = () => [...w.top().querySelectorAll(".cdh-clear-row")].filter(el => el.querySelector("input")?.checked).map(el => text(el.querySelector(".cdh-clear-title")));
   w.go = () => w.top().querySelector(".cdh-clear-run");
-  w.start = async () => { button(w.root, "收尾").click(); await wait(20); return w.top(); };
+  w.entry = () => w.root.querySelector(".cdh-header .cdh-open-clearing");
+  w.count = () => { const el = w.entry().querySelector(".cdh-clear-count"); return el.hidden ? "" : text(el); };
+  w.start = async () => { w.entry().click(); await wait(20); return w.top(); };
   return w;
 }
 const key = w => w.key("北辰光电");
 const openActions = w => w.hub.settings.followUps[key(w)].filter(a => !a.completedAt && a.due && a.due <= dayFrom(0)).map(a => a.id);
 
-test("the day bar counts what waits and opens a list in which only the safe rows are ticked", async t => {
+test("the entry counts what waits and opens a list in which only the safe rows are ticked", async t => {
   const w = await sheet(t);
-  const entry = button(w.root.querySelector(".cdh-day-brief"), "收尾");
-  assert.match(text(entry), /9$/);
+  assert.equal(w.count(), "9");
   await w.start();
   assert.equal(text(w.top().querySelector(".modal-title")), "一键收尾");
   assert.deepEqual(w.ticked(), ["事项 late", "事项 today", "北辰光电交流", "内部例会", "海若机器人", "北辰光电", "空白.md"]);
   assert.match(text(w.row("北辰光电交流")), /关联《交流纪要》/);
   assert.match(text(w.row("内部例会")), /无需归档.*只有标题/);
   assert.match(text(w.row("空白.md")), /没有正文/);
-  assert.equal(w.row("云岫来访").querySelector("input"), null, "a meeting that needs a person cannot be ticked");
+  assert.equal(w.box("云岫来访").checked, false, "whether minutes are still to come is for a person to say");
   assert.ok(button(w.row("云岫来访"), "核对"));
   assert.equal(w.box("访谈.md").checked, false);
   assert.match(text(w.top()), /1 场会议刚结束，等纪要/);
@@ -48,13 +50,125 @@ test("one click handles the ticked rows, says what happened, and undo brings all
   assert.match(text(w.top()), /2 项行动已完成.*1 场会议已关联纪要.*1 场会议设为无需归档.*2 个项目的动态已读.*1 件文件不再提示/);
   assert.deepEqual(openActions(w), []);
   assert.equal(w.hub.inbox.dismissed, 1);
-  assert.match(text(button(w.root.querySelector(".cdh-day-brief"), "收尾")), /2$/, "the page behind the list is up to date");
+  assert.equal(w.count(), "2", "the page behind the list is up to date");
   button(w.top(), "撤销").click();
   await settle();
   assert.match(text(w.top()), /已撤销/);
   assert.deepEqual(openActions(w), ["late", "today"]);
   assert.equal(w.ticked().length, 7);
-  assert.match(text(button(w.root.querySelector(".cdh-day-brief"), "收尾")), /9$/);
+  assert.equal(w.count(), "9");
+});
+
+const PAGES = ["today", "board", "agenda", "search", "team", "archive"];
+test("the entry is in the header of every page, once, and keeps up with what happens elsewhere", async t => {
+  const w = await sheet(t), { hub } = w, meeting = title => hub.calendarData.events.find(e => e.summary === title);
+  for (const tab of PAGES) {
+    w.view.switchTab(tab);
+    await wait(20);
+    assert.deepEqual([w.count(), w.root.querySelectorAll(".cdh-open-clearing").length], ["9", 1], tab);
+  }
+  assert.equal(w.entry().getAttribute("aria-label"), "一键收尾，9 件待处理");
+  // The board, the search and the archive redraw for some of these only.
+  for (const tab of ["board", "search", "archive"]) {
+    w.view.switchTab(tab);
+    const change = async (count, run) => { await run(); await wait(90); assert.equal(w.count(), count, `${tab}: ${run}`); };
+    const file = hub.inbox.pending[0], due = async day => {
+      await hub.updateFollowUp(key(w), { kind: "save", previous: hub.settings.followUps[key(w)].find(a => a.id === "late"), text: "事项 late", due: dayFrom(day) });
+      hub.engine.trigger("actions-updated", key(w));
+    };
+    await change("8", () => due(3));
+    await change("7", () => { hub.meetings.decide(meeting("云岫来访"), null, hub.engine); hub.refreshMeetingLinks(true); });
+    let batch;
+    await change("6", () => { batch = hub.inbox.dismiss([file]); hub.engine.trigger("inbox-updated"); });
+    await change("4", async () => { w.calendar.fail = true; await hub.refreshCalendar(); });
+    await change("6", async () => { w.calendar.fail = false; await hub.refreshCalendar(); });
+    await change("7", () => { hub.inbox.restore(batch); hub.engine.trigger("inbox-updated"); });
+    await change("8", () => { hub.meetings.decide(meeting("云岫来访"), undefined, hub.engine); hub.refreshMeetingLinks(true); });
+    await change("9", () => due(-2));
+    const read = { key: key(w), path: MINUTES, mtime: hub.engine.getNote(MINUTES).mtime };
+    await change("8", () => { batch = hub.activity.readAll([read], k => hub.engine.getCompany(k)); hub.engine.trigger("activity-reviewed", read.key); });
+    await change("9", () => { hub.activity.undoRead(batch, k => hub.engine.getCompany(k)); hub.engine.trigger("activity-reviewed", read.key); });
+    // Past midnight more is due, and another device can have changed what is on this one. Neither says what it was.
+    const late = hub.settings.followUps[key(w)].find(a => a.id === "late");
+    await change("8", () => { late.due = dayFrom(3); hub.engine.trigger("day-changed"); });
+    await change("9", () => { late.due = dayFrom(-2); hub.engine.trigger("device-updated"); });
+  }
+});
+
+test("many changes at once are counted once", async t => {
+  const w = await sheet(t), { hub } = w, { plan } = hub.meetings;
+  w.view.switchTab("archive");
+  await wait(90);
+  let counted = 0;
+  hub.meetings.plan = (...args) => { counted++; return plan.apply(hub.meetings, args); };
+  for (let i = 0; i < 40; i++) hub.engine.trigger("actions-updated", key(w));
+  assert.equal(counted, 0, "not while they come in");
+  await wait(90);
+  assert.equal(counted, 1);
+});
+
+test("with nothing left the entry stays, without a number", async t => {
+  const w = await sheet(t);
+  for (const event of w.hub.calendarData.events) if (event.summary === "云岫来访") w.hub.meetings.decide(event, null, w.hub.engine);
+  w.hub.refreshMeetingLinks(true);
+  await w.start();
+  button(w.group("收件箱 · 待归档"), "不再提示").click();
+  w.box("访谈.md").click();
+  w.go().click();
+  await settle();
+  assert.equal(w.count(), "");
+  assert.equal(w.entry().getAttribute("aria-label"), "一键收尾");
+});
+
+test("while the index is being read the entry claims nothing", async t => {
+  const w = await sheet(t);
+  w.hub.engine.isMetadataReady = false;
+  w.hub.engine.trigger("index-updated");
+  await settle();
+  assert.equal(w.count(), "");
+  w.hub.engine.isMetadataReady = true;
+  w.hub.engine.trigger("index-updated");
+  await settle();
+  assert.equal(w.count(), "9");
+});
+
+const named = el => [...el.querySelectorAll(".cdh-clear-title")].map(text);
+test("a meeting without minutes is ticked by hand, and those that just ended can be brought in", async t => {
+  const w = await sheet(t), hint = /勾选后设为无需归档，来了纪要会再提示/;
+  await w.start();
+  assert.deepEqual([named(w.group("会议")), named(w.group("会议 · 没有纪要"))], [["北辰光电交流", "内部例会"], ["云岫来访"]]);
+  assert.match(text(w.group("会议 · 没有纪要").querySelector(".cdh-clear-head")), hint);
+  assert.equal(w.group("会议 · 刚结束"), undefined);
+  w.box("云岫来访").click();
+  assert.equal(text(w.go()), "处理 8 件");
+  assert.match(text(w.top().querySelector(".cdh-clear-summary")), /2 场会议无需归档/);
+  button(w.top(), "现在处理").click();
+  const fresh = w.group("会议 · 刚结束");
+  assert.deepEqual(named(fresh), ["青禾来访"]);
+  assert.match(text(fresh.querySelector(".cdh-clear-head")), hint);
+  assert.equal(w.screen.document.activeElement, w.box("青禾来访"), "the keyboard is on the first of them");
+  assert.doesNotMatch(text(w.top()), /1 场会议刚结束/);
+  assert.deepEqual([w.box("云岫来访").checked, w.box("青禾来访").checked, text(w.go())], [true, false, "处理 8 件"]);
+  w.box("青禾来访").click();
+  assert.equal(text(w.go()), "处理 9 件");
+  w.go().click();
+  await settle();
+  assert.match(text(w.top()), /3 场会议设为无需归档/);
+  assert.equal(w.count(), "1");
+  button(w.top(), "撤销").click();
+  await settle();
+  assert.equal(w.count(), "9");
+});
+
+test("a meeting with several possible notes can only be looked at", async t => {
+  const talk = name => [`Notes/${name}.md`, { fields: { type: "meeting", date: dayFrom(-4) } }];
+  const w = await sheet(t, { notes: Object.fromEntries([talk("云岫来访上午"), talk("云岫来访下午")]) });
+  await w.start();
+  assert.deepEqual([w.row("云岫来访").querySelector("input"), w.group("会议 · 没有纪要")], [null, undefined]);
+  assert.ok(button(w.row("云岫来访"), "核对"));
+  w.group("会议").querySelector(".cdh-clear-head input").click();
+  w.group("会议").querySelector(".cdh-clear-head input").click();
+  assert.match(text(w.top().querySelector(".cdh-clear-summary")), /关联 1 场会议 · 1 场会议无需归档/);
 });
 
 test("what could not be undone yet is still offered, and the rest is no longer claimed as done", async t => {
@@ -125,6 +239,54 @@ test("a decision made in the review dialog updates the list and keeps the other 
   assert.equal(w.box("事项 late").checked, false);
   assert.equal(text(w.go()), "处理 6 件");
   assert.notEqual(w.screen.document.activeElement, w.go(), "a held Enter key must not run into the button that does everything");
+});
+
+test("a tick belongs to what the row says would happen, and does not go over to anything else", async t => {
+  // The note this meeting was to be linked with is given to another one: what is left is a meeting without minutes.
+  const w = await sheet(t, { rows: [["墨川来访", -5.4]] });
+  await w.start();
+  w.box("北辰光电交流").click();
+  w.box("北辰光电交流").click();
+  assert.match(text(w.row("北辰光电交流")), /关联《交流纪要》/);
+  button(w.row("墨川来访"), "核对").click();
+  const query = w.top().querySelector("input[type=search]");
+  query.value = "交流纪要";
+  query.dispatchEvent(new w.screen.window.Event("input", { bubbles: true }));
+  w.top().querySelector(".cdh-confirm-link").click();
+  await settle();
+  assert.match(text(w.row("北辰光电交流")), /没有找到纪要/);
+  assert.deepEqual([w.box("北辰光电交流").checked, w.box("内部例会").checked, text(w.go())], [false, true, "处理 6 件"]);
+  // The other way round: this one was to stay without minutes, and then there are some.
+  w.box("云岫来访").click();
+  assert.match(text(w.top().querySelector(".cdh-clear-summary")), /2 场会议无需归档/);
+  const path = "Active Deals/云岫科技/云岫来访纪要.md", file = w.put(path, { fields: { project: "云岫科技", type: "meeting", date: dayFrom(-4) }, mtime: Date.now() - DAY });
+  w.emit("create", file);
+  w.changed(file);
+  await settle();
+  button(w.row("内部例会"), "核对").click();
+  button(w.top(), "取消").click();
+  await settle();
+  assert.match(text(w.row("云岫来访")), /关联《云岫来访纪要》/);
+  assert.deepEqual([w.box("云岫来访").checked, text(w.go())], [false, "处理 6 件"]);
+  w.go().click();
+  await settle();
+  assert.deepEqual(["北辰光电交流", "云岫来访"].map(title => w.hub.calendarData.events.find(e => e.summary === title).review.state), ["pending", "candidate"]);
+});
+
+test("a row that could only be looked at is not ticked by itself when its note goes to another meeting", async t => {
+  const w = await sheet(t, { rows: [["王总交流", -4.2, { location: null }], ["墨川来访", -5.4]],
+    notes: { [`Notes/${dayFrom(-4.2)} 王总交流纪要.md`]: { fields: { type: "meeting", date: dayFrom(-4.2), title: "王总交流纪要" }, mtime: Date.now() - 4 * DAY } } });
+  await w.start();
+  assert.match(text(w.row("王总交流")), /有 1 篇可能的纪要/);
+  const before = text(w.go());
+  button(w.row("墨川来访"), "核对").click();
+  const query = w.top().querySelector("input[type=search]");
+  query.value = "王总交流";
+  query.dispatchEvent(new w.screen.window.Event("input", { bubbles: true }));
+  w.top().querySelector(".cdh-confirm-link").click();
+  await settle();
+  assert.match(text(w.row("王总交流")), /设为无需归档/);
+  assert.deepEqual([w.box("王总交流").checked, w.box("内部例会").checked, text(w.go())], [false, true, before]);
 });
 
 test("notes that arrive in the meantime do not move the list under the pointer, with or without a calendar", async t => {
@@ -244,20 +406,20 @@ test("after a look at a meeting the keyboard is back on it, and after a decision
   for (const options of [{}, { ui: { width: 390 } }]) {
     const w = await sheet(t, { ...options, rows: [["沧澜来访", -3], ["青黛来访", -4.2]] });
     await w.start();
-    const rows = () => [...w.group("会议").querySelectorAll(".cdh-clear-row")].map(el => text(el.querySelector(".cdh-clear-title"))), here = () => text(w.screen.document.activeElement.closest(".cdh-clear-row")?.querySelector(".cdh-clear-title"));
-    const before = rows(), at = before.indexOf("云岫来访");
+    const rows = () => [...w.group("会议 · 没有纪要").querySelectorAll(".cdh-clear-row")].map(el => text(el.querySelector(".cdh-clear-title"))), here = () => text(w.screen.document.activeElement.closest(".cdh-clear-row")?.querySelector(".cdh-clear-title"));
+    const before = rows(), at = before.indexOf("沧澜来访");
     assert.ok(at > 0 && at < before.length - 1);
-    const look = () => { const open = button(w.row("云岫来访"), "核对"); open.focus(); open.click(); };
+    const look = () => { const open = button(w.row("沧澜来访"), "核对"); open.focus(); open.click(); };
     look();
     await w.hub.updateFollowUp(key(w), { kind: "save", text: "刚加的事项", due: dayFrom(0) }); // one more row above it by now
     w.screen.modals.at(-1).close();
     await wait(20);
     assert.ok(w.row("刚加的事项"));
-    assert.deepEqual([here(), w.screen.active()], ["云岫来访", "核对"]);
+    assert.deepEqual([here(), w.screen.active()], ["沧澜来访", "核对"]);
     look();
     button(w.top(), "无需归档").click();
     await wait(20);
-    assert.deepEqual(rows(), before.filter(name => name !== "云岫来访"));
+    assert.deepEqual(rows(), before.filter(name => name !== "沧澜来访"));
     assert.deepEqual([here(), w.screen.active()], [before[at + 1], "核对"]);
   }
 });
@@ -271,14 +433,14 @@ test("a held Enter key presses one button only", async t => {
 
 test("Enter that is still down when the list closes neither opens it again nor sends the task", async t => {
   const w = await sheet(t), panel = assistant(w), { document, window } = w.screen;
-  button(w.root, "收尾").focus();
+  w.entry().focus();
   await w.start();
   for (const name of ["行动", "会议", "动态", "收件箱 · 不用归档"]) w.group(name).querySelector(".cdh-clear-head input").click();
   w.box("访谈.md").click();
   w.go().click();
   while (w.screen.modals.length) await wait(0);
   const held = () => document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true }));
-  assert.equal(document.activeElement, button(w.root, "收尾"));
+  assert.equal(document.activeElement, w.entry());
   assert.equal(held(), false);
   await settle();
   assert.equal(document.activeElement, panel.box);
@@ -323,6 +485,8 @@ test("an empty desk is called clear, but not when the calendar could not be read
   assert.match(text(w.top()), /今天已清完/);
   assert.match(text(w.top()), /上次处理/);
   assert.equal(w.go(), null);
+  button(w.top(), "现在处理").click();
+  assert.deepEqual([named(w.top()), text(w.go())], [["青禾来访"], "没有勾选"], "a meeting that just ended can still be brought in");
   w.screen.modals.at(-1).close();
   w.calendar.fail = true;
   await w.hub.refreshCalendar();
@@ -363,7 +527,7 @@ const titles = root => [...root.querySelectorAll(".cdh-clear-title")].map(text);
 
 test("files that need nothing are ticked, and the others go to the assistant as one task", async t => {
   const w = await sheet(t, recorded()), panel = assistant(w);
-  button(w.root, "收尾").focus(); // closing a window gives the keyboard back to where it was
+  w.entry().focus(); // closing a window gives the keyboard back to where it was
   await w.start();
   assert.deepEqual(titles(w.group("收件箱 · 不用归档")).sort(), ["录音-1.webm", "空白.md"].sort());
   assert.match(text(w.row("录音-1.webm")), /《交流纪要》已注明来源/);
@@ -432,20 +596,25 @@ test("a draft in the assistant's box stays, the task goes to the clipboard, and 
 });
 
 test("a memo that has been written to since is no longer called empty in the open list", async t => {
-  const w = await sheet(t);
-  await w.start();
-  assert.ok(w.box("空白.md").checked);
-  w.drop("1. Inbox/空白.md");
-  w.changed(w.put("1. Inbox/空白.md", { mtime: Date.now(), body: "对方明天上午十点来签合同。" }));
-  await settle();
-  button(w.row("云岫来访"), "核对").click();
-  w.screen.modals.at(-1).close(); // the list is drawn again
-  await wait(20);
-  assert.deepEqual(titles(w.group("收件箱 · 待归档")).sort(), ["空白.md", "访谈.md"].sort());
-  assert.equal(w.box("空白.md").checked, false);
-  w.go().click();
-  await settle();
-  assert.ok(w.hub.inbox.pending.some(item => item.name === "空白.md"));
+  // Ticked by the list or by hand: that was a tick for not asking again, not for handing the file over.
+  for (const clicks of [0, 2]) {
+    const w = await sheet(t), { box } = assistant(w);
+    await w.start();
+    for (let i = 0; i < clicks; i++) w.box("空白.md").click();
+    assert.ok(w.box("空白.md").checked);
+    w.drop("1. Inbox/空白.md");
+    w.changed(w.put("1. Inbox/空白.md", { mtime: Date.now(), body: "对方明天上午十点来签合同。" }));
+    await settle();
+    button(w.row("云岫来访"), "核对").click();
+    w.screen.modals.at(-1).close(); // the list is drawn again
+    await wait(20);
+    assert.deepEqual(titles(w.group("收件箱 · 待归档")).sort(), ["空白.md", "访谈.md"].sort());
+    assert.equal(w.box("空白.md").checked, false);
+    w.go().click();
+    await settle();
+    assert.ok(w.hub.inbox.pending.some(item => item.name === "空白.md"));
+    assert.equal(box.value, "");
+  }
 });
 
 test("a file that changed while the list was open is not handed over", async t => {

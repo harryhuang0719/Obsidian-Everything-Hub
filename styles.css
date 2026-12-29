@@ -1265,8 +1265,6 @@ body.is-phone:not(.is-native-sheet) .modal.mod-lg.cdh-note-sheet:not(.is-typing)
   .cdh-status-pill { font-size: 10.5px; }
   .cdh-hub-container button.cdh-nav-btn { font-size: 12px; }
   .cdh-hub-container button.cdh-nav-btn .cdh-nav-icon { display: none; }
-  .cdh-hub-container button.cdh-cta-btn { width: 34px; padding: 0; }
-  .cdh-cta-btn > span:not(.cdh-nav-icon) { display: none; }
   .cdh-sec-head { gap: 4px; }
   .cdh-sec-head .cdh-kh-left { gap: 4px; }
   .cdh-sec-head button.cdh-micro-badge.is-neutral { display: none; }
@@ -1706,7 +1704,9 @@ body.has-leading-rail .mod-beside-rail .cdh-phone { --cdh-left: 0px; }
     position: absolute; z-index: 1; right: max(7px, var(--cdh-right)); bottom: var(--cdh-bottom); padding: 0;
     grid-template-columns: auto auto; gap: 0;
   }
-  .cdh-hub-container.cdh-phone .cdh-nav { padding-right: calc(146px + var(--cdh-right)); }
+  .cdh-hub-container.cdh-phone .cdh-nav { padding-right: calc(254px + var(--cdh-right)); }
+  .cdh-hub-container.cdh-phone:has(.cdh-return-file) .cdh-nav { padding-right: calc(334px + var(--cdh-right)); }
+  .cdh-hub-container.cdh-phone .cdh-header button.cdh-open-clearing { width: 66px; padding: 0; }
   .cdh-phone .cdh-drawer .cdh-stage-stepper { display: flex; }
 }
 
@@ -2491,6 +2491,7 @@ body.is-mobile:not(.is-native-sheet) .modal.cdh-edit-dialog.is-reading-find.is-t
   padding-top: 12px; margin-top: 8px; border-top: 1px solid var(--cdh-hairline); overflow-wrap: anywhere;
 }
 .cdh-meeting-project > button { align-self: flex-start; }
+.cdh-meeting-lookup { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .cdh-meeting-project input.cdh-text-input { width: 100%; box-sizing: border-box; }
 .cdh-meeting-results { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .cdh-meeting-results:empty { display: none; }
@@ -3190,12 +3191,11 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
 .cdh-mobile .cdh-header:has(.cdh-return-file) :is(.cdh-brand-title,.cdh-status-pill) {
   max-width: 100%; text-overflow: ellipsis; overflow: hidden;
 }
-@container hub (max-width: 995px) {
+@container hub (max-width: 1015px) {
   .cdh-hub-container.cdh-mobile .cdh-header:has(.cdh-return-file) button.cdh-cta-btn { width: 44px; padding: 0; }
   .cdh-mobile .cdh-header:has(.cdh-return-file) .cdh-cta-btn > span:last-child:not(.cdh-nav-icon) { display: none; }
 }
 @container hub (max-width: 375px) {
-  .cdh-mobile .cdh-header:has(.cdh-return-file) .cdh-brand-logo,
   .cdh-mobile .cdh-return-file .cdh-xs-svg { display: none; }
   .cdh-hub-container.cdh-mobile button.cdh-return-file { padding-inline: 6px; }
 }
@@ -3896,8 +3896,33 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
   .cdh-hub-container :is(.is-active,.is-selected,.is-pinned,.cdh-deal-card,.cdh-drawer) { outline: 1px solid ButtonText; }
 }
 
-/* One list for everything that waits, one button for what is ticked. */
+/* One list for everything that waits, one button for what is ticked. The button is in the header of every page.
+   Where that row gets full, its words go last. */
 .cdh-hub-container button.cdh-open-clearing { flex: none; padding-inline: 8px; --btn-ink: var(--cdh-ink-1); font-weight: 600; }
+@container hub (min-width: 866px) and (max-width: 1040px) {
+  .cdh-hub-container:not(.cdh-phone) button.cdh-nav-btn .cdh-nav-icon { display: none; }
+}
+@container hub (min-width: 866px) and (max-width: 1150px) {
+  .cdh-mobile:not(.cdh-phone) .cdh-header:has(.cdh-return-file) button.cdh-nav-btn .cdh-nav-icon { display: none; }
+}
+@container hub (max-width: 580px) {
+  .cdh-hub-container button.cdh-cta-btn { width: 34px; padding: 0; }
+  .cdh-cta-btn > span:not(.cdh-nav-icon) { display: none; }
+}
+@container hub (max-width: 535px) {
+  .cdh-open-clearing > span:not(.cdh-nav-icon,.cdh-clear-count) { display: none; }
+}
+@container hub (max-width: 400px) {
+  .cdh-hub-container:not(.cdh-mobile) .cdh-brand-logo { display: flex; }
+  .cdh-hub-container:not(.cdh-mobile) .cdh-brand-text { display: none; }
+}
+@container hub (max-width: 330px) {
+  .cdh-hub-container button.cdh-open-clearing { padding-inline: 3px; }
+}
+@container hub (max-width: 456px) {
+  .cdh-phone .cdh-header:has(.cdh-return-file) .cdh-brand-logo { display: flex; }
+  .cdh-phone .cdh-header:has(.cdh-return-file) .cdh-brand-text { display: none; }
+}
 .cdh-clear-count {
   min-width: 18px; padding: 0 5px; border-radius: var(--r-pill); font-size: 11.5px; line-height: 18px; text-align: center;
   background: var(--cdh-action); color: var(--cdh-on-accent);

@@ -6,16 +6,20 @@ import { actionStateLabels } from "./dayPlan";
 import type { NoBody } from "./inboxQueue";
 import type { PendingInboxItem } from "./indexEngine";
 import { MeetingReviewModal } from "./meetingArchive";
+import type { MeetingPlan } from "./minutesRules";
 import { mobile } from "./runtime";
 import { localDay } from "./ui";
 import { changeSummary, dueLabel } from "./workflow";
 
 const SHORT = 6;
+const MISSING = "会议 · 没有纪要", FRESH = "会议 · 刚结束";
 /** A note that is still in the cloud must not hold up the whole list. */
 const READ_LIMIT = 1500;
 
-/** Without `on` the row can only be looked at: it needs a decision of its own. */
-interface Row { id: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem }
+/** Without `on` the row can only be looked at: it needs a decision of its own.
+ * `tick` is what a tick here is about. A meeting with another note, or a file that is no longer empty, is another question. */
+interface Row { id: string; tick?: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem }
+const tickOf = ({ id, tick = id }: Row) => tick;
 /** What the ticks of a group mean, where there are two ways. */
 interface Mode { label: string; options: readonly (readonly [value: boolean, text: string])[]; value: boolean; set(value: boolean): void }
 interface Group { name: string; unit: string; rows: Row[]; hint?: string; mode?: Mode }
@@ -68,7 +72,7 @@ export class ClearSheet extends Modal {
   private prepared = false;
   /** Why the list on screen has no meetings. Empty for a complete one and for the report. */
   private gap = "";
-  /** The rows of the first complete list. Only these are ticked by themselves, what turns up later has not been seen yet. */
+  /** What the first complete list ticked. Nothing else is ticked by itself: what turns up later has not been seen yet, and a row that had to be looked at still has to. */
   private first?: ReadonlySet<string>;
 
   constructor(private plugin: CdhDealHubPlugin, private closed: () => void) { super(plugin.app); }
@@ -136,31 +140,34 @@ export class ClearSheet extends Modal {
       return { id: `a:${key}:${action.id}`, title: action.text, on: state === "doing",
         meta: line(engine.getCompany(key)?.name ?? action.project, dueLabel(action.due, this.day), state !== "doing" && actionStateLabels[state]) };
     });
-    const meetings = list.meetings.map(({ event, action, path, reason }): Row => {
-      const when = `${event.dateStr.slice(5)} ${event.startTime}`.trim();
-      if (action === "ask") return { id: `m:${event.id}`, title: event.summary, meta: line(when, reason), review: event };
-      return { id: `m:${event.id}`, title: event.summary, on: true, review: event,
-        meta: line(when, action === "link" ? `关联《${engine.getNote(path!)?.title ?? path}》` : "设为无需归档", reason) };
+    const meetings = (plans: readonly MeetingPlan[]) => plans.map(({ event, action, path, reason }): Row => {
+      const id = `m:${event.id}`, row = { id, tick: path && `${id}:${path}`, title: event.summary, review: event }, when = `${event.dateStr.slice(5)} ${event.startTime}`.trim();
+      if (action === "ask") return { ...row, meta: line(when, reason) };
+      if (action === "none" || action === "wait") return { ...row, on: false, meta: line(when, reason) };
+      return { ...row, on: true, meta: line(when, action === "link" ? `关联《${engine.getNote(path!)?.title ?? path}》` : "设为无需归档", reason) };
     });
+    const without = { unit: "场", hint: "勾选后设为无需归档，来了纪要会再提示" };
     const projects = list.projects.map(({ company, items }): Row => ({ id: `p:${company.key}`, title: company.name, on: true,
       meta: line(changeSummary(items, profile.owner), items.slice(0, 2).map(item => item.label).join("、")) }));
     const files = list.inbox.map((item): Row => {
       const { path, name, mtime, subfolder } = item, reason = empty(item) ?? filed.get(path);
-      return { id: `i:${path}`, title: name, on: !!reason, meta: line(localDay(new Date(mtime)).slice(5), reason ?? subfolder, inbox.handed(item)) };
+      return { id: `i:${path}`, tick: reason && `done:${path}`, title: name, on: !!reason, meta: line(localDay(new Date(mtime)).slice(5), reason ?? subfolder, inbox.handed(item)) };
     });
     const settled = files.filter(row => row.on), open = files.filter(row => !row.on), hint = "勾选后本机不再提示，文件保留";
     return [{ name: "行动", unit: "项", rows: actions, mode: { label: "对勾选的行动", options: [[false, "标为完成"], [true, "顺延到明天"]], value: this.later, set: value => { this.later = value; } } },
-      { name: "会议", unit: "场", rows: meetings }, { name: "动态", unit: "个", rows: projects },
+      { name: "会议", unit: "场", rows: meetings(list.meetings.filter(plan => plan.action !== "none")) },
+      { name: MISSING, ...without, rows: meetings(list.meetings.filter(plan => plan.action === "none")) }, { name: "动态", unit: "个", rows: projects },
       ...mobile ? [{ name: "收件箱", unit: "件", rows: [...settled, ...open], hint }] : [{ name: "收件箱 · 不用归档", unit: "件", rows: settled, hint },
-        { name: "收件箱 · 待归档", unit: "件", rows: open, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group]];
+        { name: "收件箱 · 待归档", unit: "件", rows: open, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group],
+      { name: FRESH, ...without, rows: this.opened.has(FRESH) ? meetings(list.waiting) : [] }];
   }
 
-  private ticked({ id, on }: Row): boolean { return on !== undefined && (this.picks.get(id) ?? (on && this.first?.has(id) !== false)); }
+  private ticked(row: Row): boolean { return row.on !== undefined && (this.picks.get(tickOf(row)) ?? (row.on && this.first?.has(tickOf(row)) !== false)); }
 
   private choice(groups: readonly Group[]): Choice {
     const on = new Set(groups.flatMap(group => group.rows).filter(row => this.ticked(row)).map(row => row.id)), { list, later } = this;
     const files = list.inbox.filter(({ path }) => on.has(`i:${path}`)), goes = (item: PendingInboxItem) => this.assist && !this.empty(item) && !this.filed.has(item.path);
-    return { later, actions: list.actions.filter(({ key, action }) => on.has(`a:${key}:${action.id}`)), meetings: list.meetings.filter(({ event }) => on.has(`m:${event.id}`)),
+    return { later, actions: list.actions.filter(({ key, action }) => on.has(`a:${key}:${action.id}`)), meetings: [...list.meetings, ...list.waiting].filter(({ event }) => on.has(`m:${event.id}`)),
       projects: list.projects.filter(({ company }) => on.has(`p:${company.key}`)), inbox: files.filter(file => !goes(file)), handover: files.filter(goes) };
   }
 
@@ -176,7 +183,7 @@ export class ClearSheet extends Modal {
     if (note.length) root.createDiv({ cls: "cdh-clear-note", text: note.join(" · "), attr: { role: "status" } });
     if (!this.plugin.engine.isMetadataReady) { root.createDiv({ cls: "cdh-empty-small", text: "正在读取库内索引，完成后自动显示。" }); return; }
     const groups = this.groups().filter(group => group.rows.length);
-    if (!this.busy && this.list.unread !== READING) this.first ??= new Set(groups.flatMap(group => group.rows.map(row => row.id)));
+    if (!this.busy && this.list.unread !== READING) this.first ??= new Set(groups.flatMap(group => group.rows.filter(row => row.on).map(tickOf)));
     if (groups.length) {
       const list = root.createDiv({ cls: "cdh-clear-list" });
       const footer = root.createDiv({ cls: "cdh-clear-footer" });
@@ -214,7 +221,14 @@ export class ClearSheet extends Modal {
 
   private drawAsides(host: HTMLElement): void {
     const { waiting, unread } = this.list;
-    if (waiting) host.createDiv({ cls: "cdh-clear-aside", text: `${waiting} 场会议刚结束，等纪要，两天后还没有才列入。` });
+    if (waiting.length && !this.opened.has(FRESH)) {
+      const aside = host.createDiv({ cls: "cdh-clear-aside", text: `${waiting.length} 场会议刚结束，等纪要，两天后还没有才列入。` });
+      aside.createEl("button", { cls: "cdh-link-btn", text: "现在处理", attr: { "data-at": FRESH } }).addEventListener("click", () => {
+        this.opened.add(FRESH);
+        this.refresh([], { name: `m:${waiting[0].event.id}`, place: 0 });
+        this.contentEl.querySelector(".cdh-clear-list")?.lastElementChild?.scrollIntoView({ block: "nearest" });
+      });
+    }
     if (unread) host.createDiv({ cls: "cdh-clear-aside", text: `会议没有检查：${unread}` });
   }
 
@@ -235,7 +249,7 @@ export class ClearSheet extends Modal {
     };
     all?.addEventListener("click", () => {
       const on = choices.some(row => !this.ticked(row));
-      for (const row of choices) this.picks.set(row.id, on);
+      for (const row of choices) this.picks.set(tickOf(row), on);
       update();
     });
     if (mode) this.drawMode(head, mode, changed);
@@ -246,7 +260,7 @@ export class ClearSheet extends Modal {
       if (row.on !== undefined) {
         const box = body.createEl("input", { type: "checkbox", attr: { "data-at": row.id } });
         boxes.set(row, box);
-        box.addEventListener("change", () => { this.picks.set(row.id, box.checked); update(); });
+        box.addEventListener("change", () => { this.picks.set(tickOf(row), box.checked); update(); });
       }
       const info = body.createSpan({ cls: "cdh-clear-info" });
       info.createSpan({ cls: "cdh-clear-title", text: row.title });

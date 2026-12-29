@@ -9,7 +9,7 @@ import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
 import { localDay, renderBatch } from "./ui";
 import { compareActions, dueLabel, type FollowUp } from "./workflow";
 import { actionStateLabels } from "./dayPlan";
-import { noteActions } from "./navigation";
+import { noteActions, searchVault } from "./navigation";
 
 interface BriefActions {
   actionProject?: string;
@@ -169,7 +169,8 @@ class MeetingBriefModal extends Modal {
           plugin.openIntakeModal({ meetingId: current.id, company: company?.name, date: current.dateStr, titleHint: current.summary });
         });
     }
-    if (review) renderDecidedIn(root, review);
+    const elsewhere = plugin.meetings.writtenElsewhere(event);
+    renderDecidedIn(root, review ?? { decidedIn: elsewhere });
     if (linked && availableMeetingNote(linked)) {
       this.fileRow(root, linked, [`本次纪要 · 已${review?.decidedIn ? `在${vaultName(review.decidedIn.vault)}` : ""}确认`, linked.company].filter(Boolean).join(" · "), feedback);
     } else if (review?.state === "linked") {
@@ -203,6 +204,15 @@ class MeetingBriefModal extends Modal {
         if (this.choice === "") project.createEl("button", { cls: "cdh-ghost-btn", text: "取消更换" }).addEventListener("click", () => choose());
         else if (binding) project.createEl("button", { cls: "cdh-ghost-btn", text: "移除失效关联" }).addEventListener("click", () => save(undefined, binding.scope));
       }
+      const names = plugin.meetings.strangers(event, plugin.engine, plugin.profile.members);
+      if (names.length) {
+        const lookup = project.createDiv({ cls: "cdh-meeting-lookup" });
+        lookup.createSpan({ cls: "cdh-muted-text", text: "在全库笔记里找" });
+        for (const name of names) lookup.createEl("button", { cls: "cdh-cc-btn", text: name, attr: { title: `用 Obsidian 搜索「${name}」` } }).addEventListener("click", () => {
+          this.close();
+          searchVault(this.app, [name]);
+        });
+      }
     } else {
       const line = project.createDiv({ cls: "cdh-meeting-line" });
       line.createEl("button", { text: company.name, cls: "cdh-meeting-project-link", attr: { "aria-label": `打开项目：${company.name}` } })
@@ -232,7 +242,7 @@ class MeetingBriefModal extends Modal {
         }
       }
       const quick = project.createDiv({ cls: "cdh-meeting-controls" });
-      if (review?.state !== "linked" && review?.state !== "skipped" && event.isWorkMeeting && company.key === event.matchedCompany?.key) {
+      if (review?.state !== "linked" && review?.state !== "skipped" && !elsewhere && event.isWorkMeeting && company.key === event.matchedCompany?.key) {
         const minutes = quick.createEl("button", { cls: "cdh-cc-btn cdh-new-minutes", text: "新建并关联纪要", attr: { "aria-haspopup": "dialog" } });
         minutes.addEventListener("click", () => {
           const current = latest();

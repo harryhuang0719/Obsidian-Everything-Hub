@@ -10,7 +10,7 @@
 
 Hub 把现有 Markdown 笔记、附件、会议和行动按项目串起来。继续使用 Obsidian 原生编辑器，无需先整理目录，也不需要 AI 账户。下方均为虚构项目的界面演示。
 
-**v3.3.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.3.0) · [English quick start](#english-quick-start)
+**v3.4.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.4.0) · [English quick start](#english-quick-start)
 
 ## 快速安装
 
@@ -95,7 +95,7 @@ suppliers: [远岸材料]
 </p>
 
 - **今日**：日期居中，选出最多三件重点。会上临时切去笔记，手机点黄色 **Hub** 返回，原标签不用关。
-- **一键收尾**：到期行动、会后纪要、项目动态和收件箱列在一张清单里，勾好一次处理，可整批撤销。拿不准的会议不替你决定，留给你核对。[怎么用](docs/USAGE.md#一键收尾)
+- **一键收尾**：每个页面顶部都有入口。到期行动、会后纪要、项目动态和收件箱列在一张清单里，勾好一次处理，可整批撤销。拿不准的会议不替你决定，留给你核对。[怎么用](docs/USAGE.md#一键收尾)
 - **看板**：拖动改变阶段，不移动文件。手机可点拖柄选阶段，电脑可用触控板横移。切到「项目清单」，按跟进日、下次会议或材料数比较不同阶段的项目。
 - **日程**：「一周」看冲突，「时间轴」看当天。点会议打开简报和资料包；会后关联纪要，再安排跟进。同一台设备上有几个库时，一场会[只需处理一次](docs/USAGE.md#一场会只处理一次)。空闲时段只预填本库行动，不创建系统日历事件。
 - **检索**：项目、笔记、会议、行动、文件、人物一起搜。点组名展开，常用条件可保存。人物按同名来源展示，不自动认定为同一个人。

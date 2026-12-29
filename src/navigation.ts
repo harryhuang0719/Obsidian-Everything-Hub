@@ -1,4 +1,4 @@
-import { Menu, Modal, Notice, setIcon, type TFile } from "obsidian";
+import { Menu, Modal, Notice, setIcon, type App, type TFile } from "obsidian";
 import { kitFile, ProjectKitModal, toggleMaterial } from "./projectKit";
 import type CdhDealHubPlugin from "./main";
 import type { DealHubView, TabId } from "./HubView";
@@ -18,6 +18,14 @@ export interface NavContext {
   view?: DealHubView;
   scene?: WorkScene;
   leave?: () => void;
+}
+
+/** The app's own search reads every note to its end. The hub's index only holds how a note begins. */
+export function searchVault(app: App, words: readonly string[]): void {
+  const { internalPlugins } = app as App & { internalPlugins?: { getPluginById?(id: string): { enabled?: boolean; instance?: { openGlobalSearch?(query: string): void } } | null } };
+  const search = internalPlugins?.getPluginById?.("global-search");
+  if (!search?.enabled || !search.instance?.openGlobalSearch) { new Notice("Obsidian 自带的「搜索」没有启用，请在「设置 → 核心插件」里打开。"); return; }
+  search.instance.openGlobalSearch(words.map(word => `"${word.replace(/["\\]/g, "\\$&")}"`).join(" "));
 }
 
 interface Command { label: string; icon: string; run(): void; native?: boolean }

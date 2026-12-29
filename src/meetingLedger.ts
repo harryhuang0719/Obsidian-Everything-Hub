@@ -121,10 +121,16 @@ export class MeetingLedger {
     for (const [id, key] of Object.entries(saved?.series ?? {})) if (typeof key === "string" && key) this.sharedSeries[id] ??= { key, vault };
   }
 
-  /** The decision of another vault, if it was made for this day. */
+  /** The decision of another vault, if it was made for this day. A meeting that is still to come keeps its minutes when it is moved. */
   protected inOtherVault(event: Meeting): (Shared & { path: string | null }) | undefined {
     const item = this.shared[event.id];
-    if (item && item.path !== undefined && !this.rescheduled(event, item)) return item as Shared & { path: string | null };
+    if (item && item.path !== undefined && !(event.isPast && this.rescheduled(event, item))) return item as Shared & { path: string | null };
+  }
+
+  /** Minutes that were written in another vault for a meeting still to come, if they are not here. Afterwards the review says it. */
+  writtenElsewhere(event: Meeting): DecidedIn | undefined {
+    const from = this.shared[event.id]?.decidedIn;
+    if (from?.path && event.isWorkMeeting && !event.isPast && !event.review) return from;
   }
 
   /** The project of this meeting in another vault, if this vault has it too: someone chose it there, or linked its minutes.

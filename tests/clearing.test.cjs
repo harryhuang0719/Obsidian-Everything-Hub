@@ -7,12 +7,13 @@ const { settle } = require("./plugin.cjs");
 const copy = value => JSON.parse(JSON.stringify(value));
 const modules = ["clearing", "meetingArchive"];
 const open = async (t, options) => desk(t, { modules, ...options });
-/** Everything a person could tick, all ticked. */
-const everything = (w, list, later = false) => ({ later,
-  actions: list.actions, meetings: list.meetings.filter(p => p.action !== "ask"), projects: list.projects, inbox: list.inbox });
+/** What the program proposes for the meetings, and everything a person could tick in the other groups. */
+const proposed = list => list.meetings.filter(p => p.action === "link" || p.action === "skip");
+const everything = (w, list, later = false) => ({ later, actions: list.actions, meetings: proposed(list), projects: list.projects, inbox: list.inbox });
+const only = meetings => ({ later: false, actions: [], meetings, projects: [], inbox: [] });
 const waiting = w => {
   const list = w.api.collectClearing(w.hub);
-  return { actions: list.actions.map(a => a.action.id), meetings: list.meetings.map(p => [p.event.summary, p.action]), waiting: list.waiting,
+  return { actions: list.actions.map(a => a.action.id), meetings: list.meetings.map(p => [p.event.summary, p.action]), waiting: list.waiting.map(p => p.event.summary),
     projects: list.projects.map(p => [p.company.name, p.items.length]), inbox: list.inbox.map(i => i.name).sort(), unread: list.unread };
 };
 
@@ -20,7 +21,7 @@ test("the list holds what is due, undecided, unread and unfiled, and nothing els
   const w = await open(t);
   assert.deepEqual(waiting(w), {
     actions: ["late", "today"],
-    meetings: [["北辰光电交流", "link"], ["内部例会", "skip"], ["云岫来访", "ask"]], waiting: 1,
+    meetings: [["北辰光电交流", "link"], ["内部例会", "skip"], ["云岫来访", "none"]], waiting: ["青禾来访"],
     projects: [["海若机器人", 1], ["北辰光电", 1]], inbox: ["空白.md", "访谈.md"], unread: "" });
   const [link] = w.api.collectClearing(w.hub).meetings;
   assert.equal(link.path, MINUTES);
@@ -45,7 +46,7 @@ test("one confirmation handles every group, says what it did and can be taken ba
   const result = await w.api.runClearing(w.hub, everything(w, w.api.collectClearing(w.hub)));
   assert.deepEqual(result.done, ["2 项行动已完成", "1 场会议已关联纪要", "1 场会议设为无需归档", "2 个项目的动态已读", "2 件文件不再提示"]);
   assert.deepEqual(result.left, []);
-  assert.deepEqual(waiting(w), { ...before, actions: [], meetings: [["云岫来访", "ask"]], projects: [], inbox: [] });
+  assert.deepEqual(waiting(w), { ...before, actions: [], meetings: [["云岫来访", "none"]], projects: [], inbox: [] });
   assert.deepEqual(heard.sort(), ["actions-updated", "activity-reviewed", "calendar-updated", "inbox-updated"]);
   assert.equal(w.hub.lastClearing, result);
 
@@ -92,7 +93,7 @@ test("rows that changed after they were shown stay as they are and are counted",
 });
 
 test("no meeting is decided while the calendar cannot be read, and the reason is given", async t => {
-  const w = await open(t), meetings = w.api.collectClearing(w.hub).meetings.filter(p => p.action !== "ask");
+  const w = await open(t), meetings = proposed(w.api.collectClearing(w.hub));
   w.calendar.fail = true;
   await w.hub.refreshCalendar();
   const { done, left } = await w.api.runClearing(w.hub, { later: false, actions: [], meetings, projects: [], inbox: [] });
@@ -120,6 +121,45 @@ test("a meeting whose evidence has changed since the list was drawn is left for 
   assert.deepEqual(result.done, []);
   assert.deepEqual(result.left.slice().sort(), titles.map(title => `${title}：依据有变化，请重新核对。`).sort());
   assert.ok(w.hub.calendarData.events.filter(e => titles.includes(e.summary)).every(e => ["pending", "candidate"].includes(e.review.state)));
+});
+
+test("a meeting without minutes, and one that just ended, can be settled in the list, and minutes that come later open them again", async t => {
+  const w = await open(t), before = waiting(w), list = w.api.collectClearing(w.hub), [guest] = list.meetings.filter(p => p.action === "none"), [fresh] = list.waiting;
+  assert.deepEqual([guest, fresh].map(p => [p.event.summary, p.action]), [["云岫来访", "none"], ["青禾来访", "wait"]]);
+  const settle_ = () => w.api.runClearing(w.hub, only([guest, fresh]));
+  assert.deepEqual(await settle_().then(({ done, left }) => [done, left]), [["2 场会议设为无需归档"], []]);
+  const rest = waiting(w);
+  assert.deepEqual([rest.meetings.map(([title]) => title), rest.waiting], [["北辰光电交流", "内部例会"], []]);
+  await w.api.undoClearing(w.hub);
+  assert.deepEqual(waiting(w), before);
+  await settle_();
+  for (const [title, day] of [["云岫来访", -4], ["青禾来访", -0.4]]) w.emit("create", w.put(`Notes/${title}纪要.md`, { fields: { type: "meeting", date: dayFrom(day) } }));
+  await settle();
+  assert.deepEqual(waiting(w).meetings.filter(([title]) => /来访/.test(title)).map(([title]) => title), ["云岫来访", "青禾来访"]);
+});
+
+test("minutes that turn up between the list and the click keep their meeting from being settled without them", async t => {
+  const w = await open(t), list = w.api.collectClearing(w.hub), shown = [...list.meetings.filter(p => p.action === "none"), ...list.waiting];
+  // Two notes for the first, which need a choice, and one for the second.
+  for (const [name, day] of [["云岫来访纪要", -4], ["云岫来访补充", -4], ["青禾来访纪要", -0.4]]) w.emit("create", w.put(`Notes/${name}.md`, { fields: { type: "meeting", date: dayFrom(day) } }));
+  await settle();
+  const { done, left } = await w.api.runClearing(w.hub, only(shown));
+  assert.deepEqual([done, left], [[], ["云岫来访：依据有变化，请重新核对。", "青禾来访：依据有变化，请重新核对。"]]);
+});
+
+test("that time has passed since the list was drawn is no new evidence", async t => {
+  const w = await open(t), list = w.api.collectClearing(w.hub), by = title => list.meetings.find(p => p.event.summary === title);
+  // Two days are over, so what was waiting counts as missing. Three days are over, so it is even proposed.
+  const shown = [{ ...by("云岫来访"), action: "wait" }, { ...by("内部例会"), action: "none" }];
+  assert.deepEqual((await w.api.runClearing(w.hub, only(shown))).done, ["2 场会议设为无需归档"]);
+});
+
+test("a meeting that needs a choice is not settled by the list, whoever asks for it", async t => {
+  const talk = name => [`Notes/${name}.md`, { fields: { type: "meeting", date: dayFrom(-4) } }];
+  const w = await open(t, { notes: Object.fromEntries([talk("云岫来访上午"), talk("云岫来访下午")]) }), [ask] = w.api.collectClearing(w.hub).meetings.filter(p => p.event.summary === "云岫来访");
+  assert.equal(ask.action, "ask");
+  const { done, left } = await w.api.runClearing(w.hub, only([ask]));
+  assert.deepEqual([done, left], [[], []]);
 });
 
 test("undoing a decision on an older meeting lists it again at once", async t => {

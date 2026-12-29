@@ -1465,7 +1465,7 @@ export class DealHubView extends ItemView {
         const { restored, editing } = await this.plugin.undoFollowUps(batch);
         if (editing.length) {
           again();
-          new Notice("这条行动正在编辑，关闭后可以再撤销。");
+          new Notice("这条行动有未保存的修改，取消后可以再撤销。");
           return;
         }
         if (!restored) new Notice("这条行动之后又有改动，没有撤销。");
@@ -1898,10 +1898,15 @@ export class DealHubView extends ItemView {
     });
   }
 
+  /** The one way to the form of an action, or to the draft that is in its way. The form on screen must always be the one that is kept,
+   * so it is drawn where the project is shown now. A menu can outlive the list it was opened from. */
   private openAction(key: string, id: string): void {
-    if (!this.engine.getCompany(key)) { new Notice("项目已变更，请重新确认。"); return; }
-    if (!this.actions.edit(key, id)) return;
-    this.openCompanyDrawer(key);
+    const company = this.engine.getCompany(key);
+    if (!company) { new Notice("项目已变更，请重新确认。"); return; }
+    if (!this.actions.edit(key, id) && !this.actions.hasDraft(key)) return;
+    const slot = this.selectedCompanyKey === key && this.drawerEl.querySelector<HTMLElement>(".cdh-follow-ups");
+    if (slot) this.actions.renderProject(slot, company);
+    else this.openCompanyDrawer(key);
     this.drawerEl.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
   }
 
@@ -4656,13 +4661,7 @@ export class DealHubView extends ItemView {
           preview: path => this.preview(path), meeting: event => this.showBrief(event),
           source: action => void openActionSource(this.plugin, comp.key, action, path => open(path, !mobile)),
           material: (host, path, title) => kitToggle(host, this.plugin, comp.key, path, title),
-          followUp: id => {
-            const live = this.engine.getCompany(comp.key);
-            const slot = this.drawerEl.querySelector<HTMLElement>(".cdh-follow-ups");
-            if (!live || !slot || !this.actions.edit(comp.key, id)) return;
-            this.actions.renderProject(slot, live);
-            slot.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
-          },
+          followUp: id => this.openAction(comp.key, id),
         });
         return;
       }

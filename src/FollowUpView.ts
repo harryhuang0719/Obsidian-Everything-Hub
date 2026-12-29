@@ -23,10 +23,20 @@ interface Draft {
   text: string;
   due: string;
   time?: string;
+  /** What the form held when it was opened. While that is still so, nobody has written anything that could be lost. */
+  opened?: string;
+}
+
+function content({ text, due, time, state }: Draft): string {
+  return JSON.stringify([text, due, time ?? "", state ?? ""]);
+}
+
+function written(draft: Draft): boolean {
+  return draft.opened !== content(draft);
 }
 
 function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
-  commit: (edit: FollowUpEdit, editor: HTMLElement) => void, multiline = false, initial: ActionState = "doing"): void {
+  commit: (edit: FollowUpEdit, editor: HTMLElement) => void, multiline = false, state: () => ActionState = () => "doing"): HTMLElement {
   const editor = host.createDiv({ cls: "cdh-action-editor" });
   const attr = { "aria-label": "行动内容", maxlength: "300" };
   const placeholder = "例如：确认样品交付时间";
@@ -64,8 +74,8 @@ function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
     "aria-label": "行动状态（仅本机）", title: "状态仅在本机保存，日期用于提醒跟进",
   } });
   for (const [value, text] of Object.entries(actionStateLabels)) status.createEl("option", { value, text });
-  status.value = draft.state ?? initial;
-  status.addEventListener("change", () => { draft.state = status.value as ActionState; });
+  status.value = draft.state ?? state();
+  status.addEventListener("change", () => { draft.state = status.value === state() ? undefined : status.value as ActionState; });
   const previous = draft.previous;
   if (previous) {
     const remove = buttons.createEl("button", { cls: "cdh-ghost-btn cdh-action-remove", text: "删除" });
@@ -99,6 +109,13 @@ function renderActionEditor(host: HTMLElement, draft: Draft, cancel: () => void,
       else save.click();
     }
   });
+  return editor;
+}
+
+/** What is written in a form while it is being saved would be gone with it. */
+function lock(editor: HTMLElement): void {
+  editor.inert = true;
+  editor.setAttribute("aria-busy", "true");
 }
 
 interface ActionContext { key?: string; file?: TFile; clip?: CapturedAction; suggestion?: string; due?: string; time?: string }
@@ -253,13 +270,13 @@ export function selectionButton(plugin: CdhDealHubPlugin, root: HTMLElement, but
 }
 
 const REFUSED = { changed: "这条行动刚有改动，请看过最新内容再操作。", conflict: "这条行动有两个版本，请在设置中选择要保留的一个。",
-  editing: "这条行动正在编辑，请先保存或取消。" } as const;
+  editing: "这条行动有未保存的修改，请先保存或取消。", elsewhere: "这条行动在另一个工作台标签页里有未保存的修改，请到那里保存或取消。" } as const;
 
 export class FollowUpView {
   private drafts = new Map<string, Draft>();
   private pending = new Set<string>();
   private pressed = { at: 0, x: 0, y: 0 };
-  private showDone = false;
+  private unfolded = new Set<string>();
   filter: ActionFilter = "open";
 
   constructor(
@@ -273,13 +290,19 @@ export class FollowUpView {
     private moved: (key: string, batch: ActionBatch) => void,
   ) {}
 
-  hasDraft(key: string): boolean { return this.drafts.has(key); }
-  isEditing(key: string, id: string): boolean { return this.drafts.get(key)?.previous?.id === id; }
+  /** A form that was only looked at is none, unless it is just being saved. */
+  private draft(key: string): Draft | undefined {
+    const draft = this.drafts.get(key);
+    return draft && (this.pending.has(key) || written(draft)) ? draft : undefined;
+  }
+
+  hasDraft(key: string): boolean { return !!this.draft(key); }
+  isEditing(key: string, id: string): boolean { return this.draft(key)?.previous?.id === id; }
 
   entries(includeDone = true): Entry[] { return actionEntries(this.plugin.settings.followUps, includeDone); }
 
   start(key: string, source?: ActionSource, suggestion?: string, occurrence?: string): boolean {
-    const draft = this.drafts.get(key);
+    const draft = this.draft(key);
     if (draft) {
       if (!source && !suggestion) return true;
       if (occurrence ? draft.occurrence === occurrence : !draft.occurrence && !draft.previous && source &&
@@ -289,32 +312,44 @@ export class FollowUpView {
     }
     // A file version can carry several independent commitments. Only the
     // explicit edit path reuses an action ID.
-    this.drafts.set(key, {
+    const next: Draft = {
       source, occurrence, fromUpdate: !!source && !suggestion,
       text: (suggestion ?? (source ? `跟进：${source.label}` : "")).slice(0, 300), due: localDay(),
-    });
+    };
+    if (!next.text) next.opened = content(next);
+    this.drafts.set(key, next);
     return true;
+  }
+
+  /** A form without changes follows its action, and goes when the action is finished, reopened or removed. */
+  private form(key: string): Draft | undefined {
+    const shown = this.drafts.get(key), old = shown?.previous;
+    if (!old || this.draft(key)) return shown;
+    const now = this.plugin.settings.followUps[key]?.find(a => a.id === old.id);
+    this.drafts.delete(key);
+    if (now && !now.completedAt === !old.completedAt) this.edit(key, now.id);
+    return this.drafts.get(key);
   }
 
   private async commit(key: string, edit: FollowUpEdit, host: HTMLElement): Promise<void> {
     if (this.pending.has(key)) return;
     this.pending.add(key);
-    host.inert = true;
-    host.setAttribute("aria-busy", "true");
+    lock(host);
+    let failed = "";
     try {
       const draft = this.drafts.get(key);
       const flags = edit.kind === "save" ? { state: draft?.state, occurrence: draft?.occurrence, time: draft?.time } : undefined;
       await this.plugin.updateFollowUp(key, edit, undefined, flags);
-    } catch (e) {
-      const msg = `行动未保存：${e instanceof Error ? e.message : String(e)}`;
+    } catch (e) { failed = `行动未保存：${e instanceof Error ? e.message : String(e)}`; }
+    host.inert = false;
+    host.removeAttribute("aria-busy");
+    this.pending.delete(key);
+    if (failed) {
       const error = host.querySelector<HTMLElement>(".cdh-action-error");
-      if (error?.isConnected) error.setText(msg);
-      else new Notice(msg);
+      if (error?.isConnected) { error.setText(failed); return; }
+      new Notice(failed);
+      this.plugin.engine.trigger("actions-updated", key, false, true); // the form was drawn again in the meantime and is still locked
       return;
-    } finally {
-      host.inert = false;
-      host.removeAttribute("aria-busy");
-      this.pending.delete(key);
     }
     let reviewed = false;
     if (edit.kind === "save" && edit.source && this.drafts.get(key)?.fromUpdate) {
@@ -334,24 +369,29 @@ export class FollowUpView {
     return false;
   }
 
-  private async move(key: string, action: FollowUp, kind: ActionMove, row: HTMLElement): Promise<void> {
-    const id = `${key}/${action.id}`, shown = this.showDone;
+  private async move(key: string, action: FollowUp, kind: ActionMove, row: HTMLElement, inSheet: boolean): Promise<void> {
+    const id = `${key}/${action.id}`;
     if (this.pending.has(id)) return;
+    let unsaved = false;
+    const unfold = inSheet && kind === "toggle" && !action.completedAt && !this.unfolded.has(key);
     this.pending.add(id);
     row.inert = true;
     row.setAttribute("aria-busy", "true");
-    if (kind === "toggle" && !action.completedAt) this.showDone = true;
+    if (unfold) this.unfolded.add(key);
     try {
       const batch = await this.plugin.updateFollowUps([{ key, item: action }], kind);
       if (batch.changes.length) { this.moved(key, batch); return; }
-      new Notice(REFUSED[batch.skipped[0].reason]);
+      const { reason } = batch.skipped[0];
+      unsaved = reason === "editing" && this.isEditing(key, action.id);
+      new Notice(REFUSED[reason === "editing" && !unsaved ? "elsewhere" : reason]);
     } catch (e) { new Notice(`行动未保存：${e instanceof Error ? e.message : String(e)}`); }
     finally {
       row.inert = false;
       row.removeAttribute("aria-busy");
       this.pending.delete(id);
     }
-    this.showDone = shown;
+    if (unfold) this.unfolded.delete(key);
+    if (unsaved) this.openAction(key, action.id);
   }
 
   renderProject(host: HTMLElement, company: CompanyEntity): void {
@@ -360,7 +400,7 @@ export class FollowUpView {
     const actions = this.plugin.settings.followUps[key] ?? [];
     const active = actions.filter(a => !a.completedAt);
     const done = actions.length - active.length;
-    const draft = this.drafts.get(key);
+    const draft = this.form(key);
     const head = host.createDiv({ cls: "cdh-fb-head" });
     head.createSpan({ cls: "cdh-fb-title", text: active.length ? `下一步 · ${active.length}` : "下一步" });
     const add = head.createEl("button", { cls: "cdh-link-btn cdh-action-add", attr: { "aria-label": "添加行动" } });
@@ -368,36 +408,37 @@ export class FollowUpView {
     add.createSpan({ text: "添加行动" });
     add.addEventListener("click", () => {
       this.start(key);
-      if (!draft) this.renderProject(host, company);
+      if (this.drafts.get(key) !== draft) this.renderProject(host, company);
       host.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
     });
-    const edit = (action: FollowUp) => {
-      if (this.edit(key, action.id)) this.renderProject(host, company);
-      host.querySelector<HTMLInputElement>(".cdh-action-text")?.focus();
-    };
-    if (draft) renderActionEditor(host, draft, () => {
-      this.drafts.delete(key);
-      this.renderProject(host, company);
-      host.querySelector<HTMLElement>(".cdh-action-add")?.focus();
-    }, (edit, editor) => void this.commit(key, edit, editor), false,
-      draft.previous ? this.plugin.work.plan.state(key, draft.previous.id) : "doing");
+    if (draft) {
+      const editor = renderActionEditor(host, draft, () => {
+        this.drafts.delete(key);
+        this.renderProject(host, company);
+        host.querySelector<HTMLElement>(".cdh-action-add")?.focus();
+      }, (edit, editor) => void this.commit(key, edit, editor), false,
+        () => draft.previous ? this.plugin.work.plan.state(key, draft.previous.id) : "doing");
+      if (this.pending.has(key)) lock(editor);
+    }
     if (active.length) {
       const list = host.createDiv({ cls: "cdh-action-list" });
-      this.pages.draw(`next:${key}`, list, active, 5, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
+      this.pages.draw(`next:${key}`, list, active, 5, action => this.renderRow(list, { key, action }, () => this.openAction(key, action.id), "project"));
     } else if (!draft && !done) {
       add.title = "添加跟进行动并安排日程";
     }
     if (done) {
-      const toggle = host.createEl("button", { cls: "cdh-link-btn cdh-completed-toggle", text: `${this.showDone ? "收起" : "查看"}已完成 · ${done}`,
-        attr: { "aria-expanded": String(this.showDone) } });
+      const open = this.unfolded.has(key);
+      const toggle = host.createEl("button", { cls: "cdh-link-btn cdh-completed-toggle", text: `${open ? "收起" : "查看"}已完成 · ${done}`,
+        attr: { "aria-expanded": String(open) } });
       toggle.addEventListener("click", () => {
-        this.showDone = !this.showDone;
+        if (open) this.unfolded.delete(key);
+        else this.unfolded.add(key);
         this.renderProject(host, company);
         host.querySelector<HTMLElement>(".cdh-completed-toggle")?.focus({ preventScroll: true });
       });
-      if (this.showDone) {
+      if (open) {
         const list = host.createDiv({ cls: "cdh-action-list" });
-        this.pages.draw(`done:${key}`, list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => edit(action), "project"));
+        this.pages.draw(`done:${key}`, list, actions.filter(a => a.completedAt), 4, action => this.renderRow(list, { key, action }, () => this.openAction(key, action.id), "project"));
       }
     }
   }
@@ -429,7 +470,7 @@ export class FollowUpView {
     const row = host.createDiv({ cls: `cdh-action-row ${done ? "is-done" : `is-${state}`}` });
     const check = row.createEl("button", { cls: "cdh-task-check", attr: { "aria-label": `${done ? "重新打开" : "完成"}：${action.text}` } });
     setIcon(check, done ? "check-circle-2" : "circle");
-    check.addEventListener("click", event => { if (!this.repeated(event)) void this.move(key, action, "toggle", row); });
+    check.addEventListener("click", event => { if (!this.repeated(event)) void this.move(key, action, "toggle", row, inSheet); });
     const body = row.createDiv({ cls: "cdh-task-body" });
     const project = this.plugin.engine.getCompany(key);
     if (inSheet || project) {
@@ -463,7 +504,7 @@ export class FollowUpView {
       else new Notice("会议关联已变化，请重新打开行动。");
     });
     if (done) return;
-    const later = () => void this.move(key, action, "later", row);
+    const later = () => void this.move(key, action, "later", row, inSheet);
     const label = action.due && action.due >= today ? "延期 1 天" : "移到明天";
     if (!mobile && !inSheet && scope !== "focus") row.createEl("button", { cls: "cdh-link-btn cdh-task-later", text: label,
       attr: { "aria-label": `延期：${action.text}` } }).addEventListener("click", event => { if (!this.repeated(event)) later(); });
@@ -481,7 +522,7 @@ export class FollowUpView {
       }));
       const focus = focusCommand(this.plugin, { key, id: action.id });
       option(focus.label, focus.icon, focus.run);
-      if (project) option("编辑内容与日期", "pencil", inSheet ? open : () => this.openAction(key, action.id));
+      if (project) option("编辑内容与日期", "pencil", () => this.openAction(key, action.id));
       option(label, "calendar-clock", later);
       menu.addSeparator();
       for (const next of ["doing", "waiting", "decision"] as const) {
@@ -501,13 +542,14 @@ export class FollowUpView {
   edit(key: string, id: string): boolean {
     const item = this.plugin.settings.followUps[key]?.find(a => a.id === id);
     if (!item) { new Notice("行动已变更，请刷新档案。"); return false; }
-    const current = this.drafts.get(key);
-    if (current && current.previous !== item) {
+    if (this.hasDraft(key)) {
+      if (this.isEditing(key, id)) return true;
       new Notice("请先保存或取消正在编辑的行动。");
       return false;
     }
-    if (!current) this.drafts.set(key, { previous: item, text: item.text, due: item.due,
-      time: this.plugin.work.plan.time(key, item), source: item.source });
+    const draft: Draft = { previous: item, text: item.text, due: item.due, time: this.plugin.work.plan.time(key, item), source: item.source };
+    draft.opened = content(draft);
+    this.drafts.set(key, draft);
     return true;
   }
 

@@ -10,7 +10,7 @@
 
 Hub 把现有 Markdown 笔记、附件、会议和行动按项目串起来。继续使用 Obsidian 原生编辑器，无需先整理目录，也不需要 AI 账户。下方均为虚构项目的界面演示。
 
-**v3.2.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.2.0) · [English quick start](#english-quick-start)
+**v3.2.1** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.2.1) · [English quick start](#english-quick-start)
 
 ## 快速安装
 

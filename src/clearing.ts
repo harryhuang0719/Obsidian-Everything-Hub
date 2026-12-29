@@ -56,10 +56,16 @@ export function collectClearing(plugin: CdhDealHubPlugin, now = Date.now()): Cle
 
 export const clearingCount = (list: Pick<Clearing, "actions" | "meetings" | "projects" | "inbox">) => list.actions.length + list.meetings.length + list.projects.length + list.inbox.length;
 
-const KEPT = { changed: "项行动刚有改动", conflict: "项行动有两个版本，请在设置中选择", editing: "项行动正在编辑" } as const;
+const KEPT = { changed: "项行动刚有改动", conflict: "项行动有两个版本，请在设置中选择" } as const;
 
 function tell(list: string[], count: number, text: string): void {
   if (count) list.push(`${count} ${text}`);
+}
+
+/** The form that holds the change is usually out of sight, so its project is named. */
+function tellUnsaved(plugin: CdhDealHubPlugin, list: string[], keys: readonly string[], advice: string): void {
+  const names = new Set(keys.map(key => plugin.engine.getCompany(key)?.name ?? key));
+  tell(list, keys.length, `项行动有未保存的修改，${advice}：${[...names].join("、")}`);
 }
 
 /** One group failing must not stop or hide the others. */
@@ -82,7 +88,8 @@ export async function runClearing(plugin: CdhDealHubPlugin, choice: ClearChoice)
     const batch = await plugin.updateFollowUps(choice.actions.map(({ key, action }) => ({ key, item: action })), choice.later ? "later" : "toggle");
     if (batch.changes.length) result.actions = batch;
     tell(done, batch.changes.length, choice.later ? "项行动顺延到明天" : "项行动已完成");
-    for (const reason of ["changed", "conflict", "editing"] as const) tell(left, batch.skipped.filter(item => item.reason === reason).length, KEPT[reason]);
+    for (const reason of ["changed", "conflict"] as const) tell(left, batch.skipped.filter(item => item.reason === reason).length, KEPT[reason]);
+    tellUnsaved(plugin, left, batch.skipped.filter(item => item.reason === "editing").map(item => item.ref.key), "请到项目档案保存或取消");
   });
   if (choice.meetings.length) await attempt(left, "会议没有处理", () => {
     const gap = calendarGap(plugin);
@@ -161,7 +168,7 @@ export async function undoClearing(plugin: CdhDealHubPlugin): Promise<{ done: st
     else delete result.actions;
     const added = actions.changes.every(change => !change.before);
     report(restored + kept, restored, "项行动", added ? "已移除" : undefined);
-    tell(left, editing.length, "项行动正在编辑，关闭后可以再撤销");
+    tellUnsaved(plugin, left, editing.map(item => item.key), "取消后可以再撤销");
     tell(left, unpinned, "件今日重点已满，没有放回");
   });
   if (meetings) await attempt(left, "会议没有撤销", async () => {

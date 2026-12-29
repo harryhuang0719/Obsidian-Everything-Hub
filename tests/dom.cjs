@@ -108,7 +108,23 @@ function page({ width = 1280 } = {}) {
       return this;
     }
   }
-  class Menu { addItem() { return this; } addSeparator() { return this; } showAtPosition() {} showAtMouseEvent() {} }
+  /** The menus that were opened. One can still be used after the page behind it has changed: menus.at(-1).pick("…"). */
+  const menus = [];
+  class Menu {
+    items = [];
+    addItem(build) {
+      const item = { title: "", run() {}, setTitle(text) { item.title = text; return item; }, onClick(run) { item.run = run; return item; } };
+      for (const name of ["setIcon", "setDisabled", "setWarning"]) item[name] = () => item;
+      build(item);
+      this.items.push(item);
+      return this;
+    }
+    addSeparator() { return this; }
+    setUseNativeMenu() { return this; }
+    pick(title) { this.items.find(item => item.title.includes(title)).run(); }
+    showAtPosition() { menus.push(this); }
+    showAtMouseEvent() { menus.push(this); }
+  }
   const globals = { window, document, activeDocument: document, navigator: window.navigator, getComputedStyle: el => window.getComputedStyle(el), requestAnimationFrame: run => setTimeout(run, 0), cancelAnimationFrame: clearTimeout,
     CSS: { escape: text => text }, createDiv: options => create("div", options), createSpan: options => create("span", options),
     createEl: create, createFragment: () => document.createDocumentFragment() };
@@ -116,7 +132,7 @@ function page({ width = 1280 } = {}) {
     "KeyboardEvent", "MutationObserver", "ResizeObserver", "IntersectionObserver"]) globals[name] = window[name];
   /** What has the keyboard. Nothing, if that element is gone or cannot be used any more. */
   const active = () => { const el = document.activeElement; return !el || el === document.body || el.disabled ? "" : text(el) || el.getAttribute("aria-label") || text(el.closest("label")) || el.tagName; };
-  return { dom, window, document, globals, modals, active, host: { Component, ItemView, Modal, Menu, Setting, PluginSettingTab, SuggestModal: Modal, FuzzySuggestModal: Modal } };
+  return { dom, window, document, globals, modals, menus, active, host: { Component, ItemView, Modal, Menu, Setting, PluginSettingTab, SuggestModal: Modal, FuzzySuggestModal: Modal } };
 }
 
 /** What a person would read. */

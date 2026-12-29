@@ -189,13 +189,21 @@ test("undo names what has been touched since and leaves it", async t => {
   assert.deepEqual(waiting(w).actions, ["today"]);
 });
 
-test("an action that is open for editing during the undo can be taken back once the form is closed", async t => {
+test("actions with an unsaved change stay, and the result names the project where the form is", async t => {
+  const w = await open(t);
+  w.hub.isEditing = () => true;
+  const { done, left } = await w.api.runClearing(w.hub, { ...everything(w, w.api.collectClearing(w.hub)), meetings: [], projects: [], inbox: [] });
+  assert.deepEqual([done, left], [[], ["2 项行动有未保存的修改，请到项目档案保存或取消：北辰光电"]]);
+  assert.deepEqual(waiting(w).actions, ["late", "today"]);
+});
+
+test("an action with an unsaved change during the undo can be taken back once that is cancelled", async t => {
   const w = await open(t), key = w.key("北辰光电"), { isEditing } = w.hub, { plan } = w.hub.work;
   plan.setTime(key, "today", dayFrom(0), "09:30");
   await w.api.runClearing(w.hub, everything(w, w.api.collectClearing(w.hub), true));
   await w.hub.updateFollowUp(key, { kind: "remove", previous: w.hub.settings.followUps[key].find(a => a.id === "late") });
   w.hub.isEditing = (_key, id) => id === "today";
-  assert.deepEqual((await w.api.undoClearing(w.hub)).left, ["1 项行动之后又有改动，保持现状", "1 项行动正在编辑，关闭后可以再撤销"]);
+  assert.deepEqual((await w.api.undoClearing(w.hub)).left, ["1 项行动之后又有改动，保持现状", "1 项行动有未保存的修改，取消后可以再撤销：北辰光电"]);
   assert.deepEqual(waiting(w).actions, []);
   w.hub.isEditing = isEditing;
   assert.deepEqual(await w.api.undoClearing(w.hub), { done: ["1 项行动已恢复"], left: [] });

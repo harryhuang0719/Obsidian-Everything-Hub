@@ -112,4 +112,15 @@ async function withCalendar(rows, { electron, ...options } = {}) {
   return Object.assign(w, { calendar });
 }
 
-module.exports = { plugin, withCalendar, eventRow, APPLE, settle, wait };
+const STORE = "cdh-deal-hub:replicas-v1", PEER = "aaaaaaaa-0000-4000-8000-000000000001";
+/** What this device knows so far, its own changes and those of others. Needs the module "sharedState". */
+const docs = w => JSON.parse(w.store.values.get(STORE)).packets.map(p => p.doc);
+/** What the same person's other device leaves in the sync folder after an edit. */
+function elsewhere(w, seen, edit) {
+  const before = w.api.project(seen).state, after = JSON.parse(JSON.stringify(before));
+  edit(after.followUps);
+  const doc = w.api.commitReplica({ schema: 1, actor: PEER, rows: {} }, seen, before, after);
+  w.adapterFiles.set(`00-System/DealHub/personal-${PEER}.json`, { raw: JSON.stringify({ seq: 1, doc }), at: Date.now() + 5000 });
+}
+
+module.exports = { plugin, withCalendar, docs, elsewhere, STORE, PEER, eventRow, APPLE, settle, wait };

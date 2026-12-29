@@ -1,6 +1,7 @@
 // One made-up desk with something waiting in every group, for the clearing tests.
 const { withCalendar, settle } = require("./plugin.cjs");
 const { TFolder } = require("./support.cjs");
+const { text } = require("./dom.cjs");
 
 const DAY = 86400_000;
 const dayFrom = n => { const d = new Date(Date.now() + n * DAY); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, "0")).join("-"); };
@@ -64,4 +65,43 @@ async function moveFolder(w, from, to) {
   await settle();
 }
 
-module.exports = { desk, task, dayFrom, MINUTES, assistant, moveOutside, moveFolder };
+/** The day page, with its rows, the bar at the bottom and a pointer. */
+async function day(t, options) {
+  const w = await desk(t, { ui: true, rows: [], ...options });
+  w.root = await w.open("today");
+  w.row = title => [...w.root.querySelectorAll(".cdh-body .cdh-action-row")].find(el => text(el).includes(title));
+  w.check = title => w.row(title).querySelector(".cdh-task-check");
+  w.toast = () => { const el = w.root.querySelector(".cdh-toast"); return el.classList.contains("is-hidden") ? "" : text(el); };
+  w.open_ = () => w.hub.settings.followUps[w.key("北辰光电")].filter(a => !a.completedAt).map(a => a.id).sort();
+  w.press = (el, options) => el.dispatchEvent(new w.screen.window.MouseEvent("click", { bubbles: true, detail: 1, ...options }));
+  return w;
+}
+
+/** The day page with the archive of a project, where the forms of its actions are. */
+async function archive(t, options) {
+  const w = await day(t, options), key = w.project = w.key("北辰光电"), { press } = w;
+  let y = 0;
+  w.press = (el, more) => press(el, { clientX: 5, clientY: y += 60, ...more }); // never the same place twice
+  w.drawer = w.root.querySelector(".cdh-drawer");
+  w.show = tab => w.view.openCompanyDrawer(key, tab);
+  w.shut = () => w.drawer.querySelector(".cdh-drawer-close").click();
+  w.line = title => [...w.drawer.querySelectorAll(".cdh-follow-ups .cdh-action-row")].find(el => text(el).includes(title));
+  w.edit = title => w.line(title).querySelector(".cdh-task-name").click();
+  /** Opens the menu of a row. The answer chooses from it. */
+  w.more = title => { const el = w.line(title).querySelector(".cdh-action-more"); el.focus(); el.click(); return name => w.screen.menus.at(-1).pick(name); };
+  w.form = () => w.drawer.querySelector(".cdh-action-editor");
+  w.field = name => w.form().querySelector(`.cdh-action-${name}`);
+  w.put = (name, value) => {
+    const el = w.field(name);
+    el.value = value;
+    el.dispatchEvent(new w.screen.window.Event(name === "state" ? "change" : "input", { bubbles: true }));
+  };
+  w.save = async () => { w.field("save").click(); await settle(); };
+  w.item = id => w.hub.settings.followUps[key].find(a => a.id === id);
+  w.clock = id => w.hub.work.plan.time(key, w.item(id));
+  w.state = id => w.hub.work.plan.state(key, id);
+  w.draft = () => w.view.hasProjectDraft(key);
+  return w;
+}
+
+module.exports = { desk, day, archive, task, dayFrom, MINUTES, assistant, moveOutside, moveFolder };

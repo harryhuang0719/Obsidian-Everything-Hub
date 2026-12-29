@@ -274,7 +274,7 @@ export async function fetchMacCalendarEvents(
     seen.add(identity.id);
 
     const startMs = Math.round((r.actual_start + APPLE_EPOCH) * 1000);
-    const endMs = r.actual_end == null ? startMs : Math.round((r.actual_end + APPLE_EPOCH) * 1000);
+    const endMs = r.actual_end == null ? startMs : Math.max(startMs, Math.round((r.actual_end + APPLE_EPOCH) * 1000)); // some invitations end before they begin
     const startLocal = calendarLocal(new Date(startMs));
     const endLocal = calendarLocal(new Date(endMs));
     const dateStr = startLocal.slice(0, 10);

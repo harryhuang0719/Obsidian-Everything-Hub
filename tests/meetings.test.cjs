@@ -404,3 +404,13 @@ test("the agenda counts what is owed and labels a fresh meeting as waiting", asy
   assert.match(text(root.querySelector(".cdh-cal-section")), /1 场待归档/);
   assert.match(text(root.querySelector(".cdh-cal-section")), /等纪要/);
 });
+
+test("a meeting that ends before it begins keeps its place, and the other devices still get all of them", async t => {
+  const start = Math.floor(Date.now() / 1000) - APPLE + 86400;
+  const w = await withCalendar([["海若来访", 1, { actual_end: start - 1800 }], ["青禾来访", 2]], { modules: ["calendarSnapshot"] });
+  t.after(w.close);
+  const { events } = w.hub.calendarData, [odd] = events;
+  assert.deepEqual([odd.summary, odd.endMs - odd.startMs, odd.endTime], ["海若来访", 0, odd.startTime]);
+  const sent = JSON.parse(w.api.encodeCalendar(w.hub.calendarData));
+  assert.deepEqual(sent.events.map(e => e.summary), ["海若来访", "青禾来访"]);
+});

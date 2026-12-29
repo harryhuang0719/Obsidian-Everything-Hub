@@ -66,7 +66,7 @@ test("what could not be undone yet is still offered, and the rest is no longer c
   w.hub.isEditing = (_key, id) => id === "today";
   button(w.top(), "撤销").click();
   await settle();
-  assert.match(text(w.top().querySelector(".cdh-clear-note")), /1 项行动正在编辑，关闭后可以再撤销/);
+  assert.match(text(w.top().querySelector(".cdh-clear-note")), /1 项行动有未保存的修改，取消后可以再撤销：北辰光电/);
   assert.equal(due(), dayFrom(1));
   assert.doesNotMatch(text(w.top().querySelector(".cdh-clear-last")), /会议|顺延/);
   w.hub.isEditing = isEditing;

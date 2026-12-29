@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plugin } = require("./plugin.cjs");
+const { plugin, docs, elsewhere, STORE, PEER } = require("./plugin.cjs");
 const { load, storage } = require("./support.cjs");
 
 const DAY = 86400_000;
@@ -10,7 +10,6 @@ const task = (id, due = "", more = {}) => ({ id, project: "北辰光电", text: 
 const notes = Object.fromEntries(["北辰光电", "海若机器人"].map(name => [`Active Deals/${name}/plan.md`, { fields: { project: name } }]));
 const copy = value => JSON.parse(JSON.stringify(value));
 const PRIVATE = { "cdh-deal-hub:private-vault": "Personal" };
-const STORE = "cdh-deal-hub:replicas-v1", PEER = "aaaaaaaa-0000-4000-8000-000000000001";
 
 /** A personal vault that syncs between devices, with a count of what it publishes and announces. */
 async function desk(t, followUps, options = {}) {
@@ -24,14 +23,6 @@ async function desk(t, followUps, options = {}) {
   w.app.vault.adapter.write = (...args) => { w.published++; return write(...args); };
   w.hub.engine.on("actions-updated", keys => w.announced.push(typeof keys === "string" ? keys : [...keys].sort()));
   return w;
-}
-const docs = w => JSON.parse(w.store.values.get(STORE)).packets.map(p => p.doc);
-/** What the same person's other device leaves in the sync folder after an edit. */
-function elsewhere(w, seen, edit) {
-  const before = w.api.project(seen).state, after = copy(before);
-  edit(after.followUps);
-  const doc = w.api.commitReplica({ schema: 1, actor: PEER, rows: {} }, seen, before, after);
-  w.adapterFiles.set(`00-System/DealHub/personal-${PEER}.json`, { raw: JSON.stringify({ seq: 1, doc }), at: Date.now() + 5000 });
 }
 
 test("finishing several actions is one saved change, frees today's focus and can be undone completely", async t => {

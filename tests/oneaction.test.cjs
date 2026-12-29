@@ -1,19 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { desk, dayFrom } = require("./desk.cjs");
+const { day, dayFrom } = require("./desk.cjs");
 const { settle, wait } = require("./plugin.cjs");
 const { text, button } = require("./dom.cjs");
-
-async function day(t, options) {
-  const w = await desk(t, { ui: true, rows: [], ...options });
-  w.root = await w.open("today");
-  w.row = title => [...w.root.querySelectorAll(".cdh-action-row")].find(el => text(el).includes(title));
-  w.check = title => w.row(title).querySelector(".cdh-task-check");
-  w.toast = () => { const el = w.root.querySelector(".cdh-toast"); return el.classList.contains("is-hidden") ? "" : text(el); };
-  w.open_ = () => w.hub.settings.followUps[w.key("北辰光电")].filter(a => !a.completedAt).map(a => a.id).sort();
-  w.press = (el, options) => el.dispatchEvent(new w.screen.window.MouseEvent("click", { bubbles: true, detail: 1, ...options }));
-  return w;
-}
 
 test("finishing one action offers an undo that brings it back where it was", async t => {
   const w = await day(t);
@@ -101,12 +90,12 @@ test("undo waits for an action that is open for editing, for as long as that tak
   hurry(w);
   w.press(w.row("事项 late").querySelector(".cdh-task-later"));
   await settle();
-  w.hub.isEditing = () => true; // the form is opened to look at the new date
+  w.hub.isEditing = () => true; // something is being typed into its form
   button(toast, "撤销").click();
   await settle();
-  assert.match(w.api.notices.at(-1), /正在编辑，关闭后可以再撤销/);
+  assert.match(w.api.notices.at(-1), /有未保存的修改，取消后可以再撤销/);
   await wait(900);
-  w.hub.isEditing = isEditing; // and closed without a change
+  w.hub.isEditing = isEditing; // and taken back
   button(toast, "撤销").click();
   await settle();
   assert.equal(w.hub.settings.followUps[w.key("北辰光电")].find(a => a.id === "late").due, dayFrom(-2));

@@ -30,6 +30,7 @@ import { linkedFile } from "./previewLinks";
 import type { WorkScene } from "./workScenes";
 import { openActionSource } from "./actionSource";
 import { LaneLayout } from "./laneLayout";
+import { renderSameNames } from "./sameCompany";
 import { changeSummary, dueLabel, type FollowUp } from "./workflow";
 import { actionable, formatFileSize, holdsNote, ListPages, localDay, projectHeading, renderBatch } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
@@ -913,6 +914,7 @@ export class DealHubView extends ItemView {
 
   public get activeProjectKey(): string | null { return this.selectedCompanyKey; }
   isEditing(key: string, id: string): boolean { return this.actions.isEditing(key, id); }
+  private names = { open: false, focus: false };
   public hasProjectDraft(key: string): boolean { return this.memoDrafts.has(key) || this.actions.hasDraft(key); }
 
   private projectScene(): Extract<WorkScene, { kind: "project" }> | undefined {
@@ -969,6 +971,7 @@ export class DealHubView extends ItemView {
   }
 
   private makeDesk(key: string, preferred?: string, restoring = false): ProjectDesk {
+    key = this.engine.getCompany(key)?.key ?? key;
     return new ProjectDesk(this.plugin, this.leaf, key, {
       back: () => this.openCompanyDrawer(key), close: () => this.closeCompanyDrawer(),
       navigate: () => this.navigate(),
@@ -983,10 +986,12 @@ export class DealHubView extends ItemView {
   }
 
   private selectProject(companyKey: string, tab: DetailTab, desk?: ProjectDesk, restore?: ProjectLocation): void {
-    if (!this.engine.getCompany(companyKey)) {
+    const company = this.engine.getCompany(companyKey);
+    if (!company) {
       new Notice("找不到对应档案，请刷新索引后再试。");
       return;
     }
+    companyKey = company.key;
     this.drawerEl.querySelector<HTMLTextAreaElement>(".cdh-memo-input:focus")?.blur();
     const onLeft = this.split && this.bodyEl.contains(this.rootEl.ownerDocument.activeElement);
     if (!this.selectedCompanyKey || (onLeft && !restore)) {
@@ -1007,6 +1012,7 @@ export class DealHubView extends ItemView {
     this.detailFacet = restore?.facet;
     this.meetingsOpen = restore?.meetingsOpen ?? false;
     this.detailTab = tab;
+    if (companyKey !== this.selectedCompanyKey) this.names.open = false;
     this.selectedCompanyKey = companyKey;
     this.syncDrawerMode();
     this.panelObserver?.observe(this.rootEl);
@@ -1846,13 +1852,13 @@ export class DealHubView extends ItemView {
       if (stage) button.createSpan({ cls: "cdh-resume-stage", text: stage });
       button.addEventListener("click", run);
     };
-    const mode = this.plugin.getVaultMode(), projects = state.recent.filter(entry => entry.kind === "project" && this.engine.getCompany(entry.id));
+    const mode = this.plugin.getVaultMode(), projects = [...new Set(state.recent.filter(entry => entry.kind === "project").map(entry => this.engine.getCompany(entry.id)?.key))].filter(key => key !== undefined); // two old entries can be one card now
     const project = (id: string) => {
       const company = this.engine.getCompany(id)!;
       add(company.name, "folder-open", `打开档案：${company.name}`, () => this.openCompanyDrawer(id), getStageMeta(mode, this.plugin.getEffectiveStage(company)).shortLabel);
     };
-    const first = projects.slice(0, 4);
-    for (const { id } of first) project(id);
+    const rest = new Set(projects.slice(4));
+    for (const key of projects.slice(0, 4)) project(key);
     const scenes = work.scenes;
     if (scenes.items.length || scenes.last) {
       add("工作现场", "compass", "管理本机工作现场", () => this.navigate());
@@ -1894,7 +1900,10 @@ export class DealHubView extends ItemView {
     });
     for (const entry of work.state.recent) {
       if (entry.kind !== "project") noteButton(entry.id, "file-text");
-      else if (projects.includes(entry) && !first.includes(entry)) project(entry.id);
+      else {
+        const key = this.engine.getCompany(entry.id)?.key;
+        if (key && rest.delete(key)) project(key);
+      }
     }
     if (search || work.state.recent.length || work.state.edited.length || scenes.last) {
       const clear = list.createEl("button", { cls: "cdh-link-btn cdh-clear-recents", text: "清除记录", attr: { title: "清除最近项目、检索、编辑记录和上次现场，保留具名现场与常用" } });
@@ -4361,6 +4370,7 @@ export class DealHubView extends ItemView {
   private renderDrawer(): void {
     if (this.detailTimer) window.clearTimeout(this.detailTimer);
     this.refreshLibrary = undefined;
+    const onNames = !!this.drawerEl.querySelector(".cdh-same-names")?.contains(this.rootEl.ownerDocument.activeElement);
     this.drawerEl.empty();
     if (!this.selectedCompanyKey) {
       this.drawerEl.addClass("is-hidden");
@@ -4372,6 +4382,8 @@ export class DealHubView extends ItemView {
       this.closeCompanyDrawer();
       return;
     }
+    this.selectedCompanyKey = comp.key;
+    if (this.desk) this.desk.key = comp.key;
     this.drawerEl.setAttribute("aria-label", `${comp.name}档案`);
     this.drawerEl.removeClass("is-hidden");
     this.backdropEl.removeClass("is-hidden");
@@ -4601,6 +4613,8 @@ export class DealHubView extends ItemView {
     }
 
     if (!badges.childElementCount) badges.remove();
+    this.names.focus = onNames;
+    renderSameNames(this.drawerEl, this.plugin, comp, this.names, () => this.renderDrawer());
     const memoBox = this.drawerEl.createDiv({ cls: "cdh-drawer-memo-box" });
     const memoHead = memoBox.createDiv({ cls: "cdh-fb-head" });
     memoHead.createSpan({ text: isGeneral ? "项目备忘" : "投资判断与备忘", cls: "cdh-drawer-sec-label" });
@@ -4866,6 +4880,7 @@ export class DealHubView extends ItemView {
           keep.addEventListener("click", () => {
             this.memoDrafts.delete(comp.key);
             this.memoBases.delete(comp.key);
+            this.engine.regroup();
             this.renderBody();
             if (this.selectedCompanyKey) this.renderDrawer();
           });
@@ -4881,6 +4896,7 @@ export class DealHubView extends ItemView {
     if (this.memoDrafts.get(comp.key) === value) {
       this.memoDrafts.delete(comp.key);
       this.memoBases.delete(comp.key);
+      this.engine.regroup();
     } else if (this.memoDrafts.has(comp.key)) this.memoBases.set(comp.key, value.trim());
     if (this.activeTab === "board" || this.activeTab === "team" || this.activeTab === "agenda") this.refreshBehindSheet();
     else if (this.activeTab === "search") {
@@ -4915,6 +4931,7 @@ export class DealHubView extends ItemView {
       card.draggable = draggable;
       trigger.focus();
       if (this.deferredBoardWidth !== undefined) this.fitMobileBoard(this.deferredBoardWidth);
+      this.engine.regroup();
     });
     save.addEventListener("click", async () => {
       save.disabled = cancel.disabled = input.readOnly = true;

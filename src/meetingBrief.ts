@@ -234,7 +234,7 @@ class MeetingBriefModal extends Modal {
         });
       const anchored = !!linked?.companyKey;
       if (assignable && !anchored) line.createEl("button", { cls: "cdh-ghost-btn cdh-change-meeting", text: "更换项目" }).addEventListener("click", () => choose(""));
-      const held = binding ?? shared, fixed = held?.key === company.key && !anchored;
+      const held = binding ?? shared, fixed = !!held && plugin.engine.getCompany(held.key)?.key === company.key && !anchored;
       const reason = this.choice !== undefined ? source : event.archived ? "历史记录 · 不含原邀请或入会链接" : !fixed ? source :
         shared ? shared.chosen ? `沿用${vaultName(shared.vault)}里的选择` : `项目来自${vaultName(shared.vault)}里的纪要` : held.scope === "series" ? "已沿用系列项目" : "本次已确认项目";
       project.createDiv({ cls: "cdh-muted-text", text: reason });

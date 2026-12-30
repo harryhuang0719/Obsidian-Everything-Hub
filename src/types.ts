@@ -95,7 +95,11 @@ export interface CompanyEntity {
   needsReviewCount: number;
   notes: NoteRecord[];
   attachments: AttachmentRecord[];
+  /** The spellings of the name that share this card, the plain one first. */
+  joined?: JoinedName[];
 }
+
+export interface JoinedName { key: string; name: string; count: number; stage(mode: VaultMode): BoardStage }
 
 export interface SearchFilter {
   query: string;

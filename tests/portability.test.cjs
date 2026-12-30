@@ -111,7 +111,7 @@ function notebook({ team = true, roots = team ? ["20-Mei", "30-Lin"] : [], platf
     const notes = new Map(all.flatMap(c => c.notes).map(n => [n.path, n]));
     return { app, profile, engine: {
       isMetadataReady: true, getAllCompanies: () => all, getNote: p => notes.get(p),
-      getCompany: k => all.find(c => c.key === k), getCompanyForFile: p => all.find(c => c.key === notes.get(p)?.companyKey),
+      getCompany: k => all.find(c => c.key === k), cardKey: k => k, getCompanyForFile: p => all.find(c => c.key === notes.get(p)?.companyKey),
     }, work: { state: { edited: [] } } };
   };
   return { api, app, entries, saved, project, create, destinations, reindex, profile, add, library };

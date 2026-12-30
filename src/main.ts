@@ -39,6 +39,7 @@ import type { ClearResult } from "./clearing";
 import { ClearSheet } from "./ClearSheet";
 import { Reminders } from "./reminders";
 import { VaultIndexEngine } from "./indexEngine";
+import { SameNames } from "./sameCompany";
 import { IntakeDropzoneModal, IntakePrefill } from "./IntakeModal";
 import { ProjectSwitcher, QuickEntityModal } from "./QuickModal";
 import { FollowUpEdit, ProjectActivity, editActions, putActions, type ActionChange, type ActionMove, type ActionRef, type NewAction } from "./workflow";
@@ -66,6 +67,9 @@ export interface ActionBatch {
 export default class CdhDealHubPlugin extends Plugin {
   public settings: PluginSettings = { ...DEFAULT_SETTINGS };
   public engine!: VaultIndexEngine;
+  public sameNames!: SameNames;
+  /** The project of an action that is being written over a note. */
+  public composing?: string;
   public activity!: ProjectActivity;
   public inbox!: InboxQueue;
   public meetings!: MeetingArchive;
@@ -121,6 +125,13 @@ export default class CdhDealHubPlugin extends Plugin {
     this.bindVault();
     if (!cold) await this.devices.load(this.settings);
     this.engine = new VaultIndexEngine(this.app);
+    this.engine.ties = this.sameNames = new SameNames(this.app, key => {
+      const { stageOverrides, pinnedCompanies, companyMemos, followUps } = this.settings;
+      return !!stageOverrides[key] || pinnedCompanies.includes(key) || !!companyMemos[key] || !!followUps[key]?.length ||
+        this.composing === key || !!this.work?.plan.hasFocus(key) || !!this.work?.kitPaths(key).length ||
+        this.app.workspace.getLeavesOfType(VIEW_TYPE_HUB).some(({ view }) => view instanceof DealHubView && view.hasProjectDraft(key));
+    });
+    for (const news of ["device-updated", "plan-updated", "kit-updated", "day-changed"]) this.registerEvent(this.engine.on(news, () => this.engine.regroup()));
     this.activity = new ProjectActivity(this.app, (from, to) => this.follow(from, to), path => this.release(path));
     this.inbox = new InboxQueue(this.app, this.engine);
     this.meetings = new MeetingArchive(this.app);
@@ -137,7 +148,10 @@ export default class CdhDealHubPlugin extends Plugin {
         this.activity.refresh(this.engine.getAllCompanies());
         const added = this.activity.absorbed - before;
         if (added) new Notice(`动态已校正：${added} 张早已在库里的图片不再算作新增。`);
-      } else for (const key of changed) this.activity.refreshCompany(key, this.engine.getCompany(key));
+      } else for (const key of changed) {
+        const company = this.engine.getCompany(key);
+        this.activity.refreshCompany(key, company?.key === key ? company : undefined); // a joined name has no news of its own
+      }
       // The first snapshot can arrive before indexing finishes. Resolve links
       // against the final entities in the same render batch, without disk I/O.
       if (this.feed.readsMac && this.calendarData.events.length) {
@@ -1302,6 +1316,7 @@ export default class CdhDealHubPlugin extends Plugin {
         Object.assign(this.settings, changes);
         this.original = sharedFields(this.settings);
       }
+      this.engine?.regroup(); // what a spelling has of its own came or went
     });
   }
 
@@ -1424,6 +1439,7 @@ class CdhDealHubSettingTab extends PluginSettingTab {
             this.plugin.settings.vaultMode = v as VaultModeSetting;
             this.plugin.updateHubLabel();
             await this.plugin.saveSettings();
+            this.plugin.engine.regroup(); // the other workspace has its own focus and kits
             this.plugin.engine.trigger("index-updated");
           })
       );

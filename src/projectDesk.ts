@@ -47,7 +47,7 @@ export class ProjectDesk {
   private strip?: HTMLElement;
   private reader?: HTMLElement;
 
-  constructor(private plugin: CdhDealHubPlugin, private hub: WorkspaceLeaf, readonly key: string,
+  constructor(private plugin: CdhDealHubPlugin, private hub: WorkspaceLeaf, public key: string,
     private actions: DeskActions, preferred?: string, restoring = false) {
     const { engine, work } = plugin;
     const company = engine.getCompany(key)!;

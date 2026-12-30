@@ -181,6 +181,7 @@ export class ActionComposer extends Modal {
     const { plugin, context, draft, contentEl: host } = this;
     const project = plugin.engine.getCompany(key);
     if (!project) { new Notice("项目已变化，请重新选择。"); return; }
+    key = plugin.composing = project.key;
     host.empty();
     this.setTitle(context.clip ? "选段转行动" : "添加行动");
     const head = host.createDiv({ cls: "cdh-compose-head" });
@@ -221,7 +222,12 @@ export class ActionComposer extends Modal {
     }
   }
 
-  onClose(): void { this.stopEditing?.(); this.contentEl.empty(); }
+  onClose(): void {
+    this.stopEditing?.();
+    this.contentEl.empty();
+    this.plugin.composing = undefined;
+    this.plugin.engine.regroup();
+  }
 }
 
 /** Selection can collapse on iOS between pointerdown and click. Keep only
@@ -358,6 +364,7 @@ export class FollowUpView {
       if (reviewed) this.plugin.activity.flush();
     }
     this.drafts.delete(key);
+    this.plugin.engine.regroup();
     this.plugin.engine.trigger("actions-updated", key, reviewed);
   }
 
@@ -416,6 +423,7 @@ export class FollowUpView {
         this.drafts.delete(key);
         this.renderProject(host, company);
         host.querySelector<HTMLElement>(".cdh-action-add")?.focus();
+        this.plugin.engine.regroup();
       }, (edit, editor) => void this.commit(key, edit, editor), false,
         () => draft.previous ? this.plugin.work.plan.state(key, draft.previous.id) : "doing");
       if (this.pending.has(key)) lock(editor);

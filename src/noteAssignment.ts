@@ -132,7 +132,7 @@ export interface AssignmentPreview {
  * strings in memory, never a saved backup or a mutable frontmatter object. */
 export async function previewAssignment(plugin: CdhDealHubPlugin, file: TFile, note: NoteRecord, target: CompanyEntity): Promise<AssignmentPreview> {
   const { app, engine, profile } = plugin;
-  const { path } = note, { key, name } = target;
+  const { path, companyKey: card } = note, { key, name } = target;
   const validate = () => {
     const current = engine.getNote(path), project = engine.getCompany(key);
     if (!currentProfile(plugin, profile) || !current || assignmentCandidate(plugin, current) !== file ||
@@ -148,9 +148,9 @@ export async function previewAssignment(plugin: CdhDealHubPlugin, file: TFile, n
   const record = (frontmatter: Fields) => parseNoteRecord(file,
     { tags: app.metadataCache.getFileCache(file)?.tags, frontmatter }, profile);
   const original = record(fields);
-  if (reserved(fields) || original.isIndexOrUtility || original.companyKey !== note.companyKey ||
+  if (reserved(fields) || original.isIndexOrUtility || engine.cardKey(original.companyKey) !== card ||
       original.title !== note.title || file.stat.mtime !== note.mtime) throw new AssignmentError(STALE);
-  if (original.companyKey === key) throw new AssignmentError("这篇笔记已在该项目中，无需更改。");
+  if (engine.cardKey(original.companyKey) === key) throw new AssignmentError("这篇笔记已在该项目中，无需更改。");
   const property: Property = !original.companyKey && !Object.hasOwn(fields, "project") && !Object.hasOwn(fields, "hub_project") &&
     record({ ...fields, project: name }).companyKey === key ? "project" : "hub_project";
   const changed = record({ ...fields, [property]: name });
@@ -160,11 +160,11 @@ export async function previewAssignment(plugin: CdhDealHubPlugin, file: TFile, n
   const from = engine.getCompany(original.companyKey)?.name || original.company;
   const save = async (confirmed: boolean, active: () => boolean) => {
     if (ownerRoot && !confirmed) throw new AssignmentError("请确认这是你的成员目录。");
-    validate();
-    if (!active()) throw new AssignmentError(STALE);
+    // The card of the note may have become the chosen one since the preview.
+    const stale = () => { validate(); return !active() || engine.getNote(path)?.companyKey !== card; };
+    if (stale()) throw new AssignmentError(STALE);
     await app.vault.process(file, text => {
-      validate();
-      if (!active() || text !== before || record(fields).companyKey !== original.companyKey || file.stat.mtime !== note.mtime) {
+      if (stale() || text !== before || record(fields).companyKey !== original.companyKey || file.stat.mtime !== note.mtime) {
         throw new AssignmentError(STALE);
       }
       checkEditors(plugin, file, text);

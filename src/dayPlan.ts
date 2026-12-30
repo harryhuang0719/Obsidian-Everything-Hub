@@ -107,6 +107,8 @@ export class DayPlan {
 
   focus(day: string): readonly FocusRef[] { return this.plan.days[day] ?? EMPTY; }
 
+  hasFocus(key: string): boolean { return Object.values(this.plan.days).some(refs => refs.some(ref => ref.key === key)); }
+
   yesterday(day: string): readonly FocusRef[] {
     const today = this.focus(day), last = this.focus(nextDay(day, -1));
     return today.length ? last.filter(ref => !today.some(pin => sameFocus(ref, pin))) : last;

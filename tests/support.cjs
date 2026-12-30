@@ -42,7 +42,7 @@ function getFrontMatterInfo(text) {
 /** Loads real source against a small host. Node modules are refused unless a test hands them over. */
 function load(modules, { platform = mac, host = {}, natives = {}, globals = {} } = {}) {
   const notices = [];
-  const obsidian = { Platform: platform, TFile, TFolder, Events, moment, setIcon: (el, name) => el?.setAttribute?.("data-icon", name), setTooltip() {},
+  const obsidian = { Platform: platform, parseYaml: require("js-yaml").load, TFile, TFolder, Events, moment, setIcon: (el, name) => el?.setAttribute?.("data-icon", name), setTooltip() {},
     normalizePath: path => path, debounce: run => run, getFrontMatterInfo, parseLinktext: link => ({ path: link.split("#")[0], subpath: link.slice(link.split("#")[0].length) }),
     Notice: class { constructor(text) { notices.push(String(text)); } }, ...host };
   for (const name of ["Plugin", "ItemView", "Component", "SuggestModal", "FuzzySuggestModal", "Modal", "Menu", "PluginSettingTab", "Setting", "MarkdownView", "MarkdownRenderer"]) {

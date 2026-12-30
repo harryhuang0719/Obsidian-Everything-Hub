@@ -9,6 +9,7 @@ import {
   parseNoteRecord,
   shouldIgnorePath,
 } from "./normalizer";
+import { plainNames, type NameTies, type PlainName } from "./sameCompany";
 import {
   AttachmentRecord,
   BUCKET_META,
@@ -19,6 +20,7 @@ import {
   SearchCompanyHit,
   SearchFilter,
   SearchNoteHit,
+  entityToDefaultStage,
 } from "./types";
 
 interface IndexedDoc {
@@ -174,6 +176,8 @@ function ranked(notes: NoteRecord[], field: "space" | "sector" | "subsector" | "
   return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)!);
 }
 
+const topBucket = (notes: readonly NoteRecord[]): BucketId => notes.map(n => n.bucket).reduce((a, b) => BUCKET_META[b].priority < BUCKET_META[a].priority ? b : a);
+
 function compareCompanies(a: CompanyEntity, b: CompanyEntity): number {
   return b.latestDateMs - a.latestDateMs || b.noteCount - a.noteCount;
 }
@@ -253,6 +257,15 @@ export class VaultIndexEngine extends Events {
   // Path references only. Keep attachment-only groups even when no project
   // is visible, and preserve insertion order for tied aliases and sectors.
   private companyPaths = new Map<string, Set<string>>();
+  // One company in two spellings is one card. Membership above keeps the key as it is
+  // written, the records and the cards have the key of the plainer name.
+  private plainNames = new Map<string, PlainName[]>();
+  private spellings = new Map<string, Set<string>>();
+  private joined = new Map<string, string>();
+  private written = new Map<string, string>();
+  public ties?: NameTies;
+  private building = 0;
+  private regroupLater = false;
   private counts = new IndexCounts();
   private miniSearch: MiniSearch<IndexedDoc> | null = null;
   private sortedCompanies?: CompanyEntity[];
@@ -320,6 +333,7 @@ export class VaultIndexEngine extends Events {
     this.notesByPath.clear();
     this.attachmentsByPath.clear();
     this.companyPaths.clear();
+    for (const names of [this.plainNames, this.spellings, this.joined, this.written]) names.clear();
     this.companiesByKey.clear();
     this.sortedCompanies = undefined;
     this.counts = new IndexCounts();
@@ -349,13 +363,104 @@ export class VaultIndexEngine extends Events {
   private storeNote(note: NoteRecord, old?: NoteRecord): void {
     if (old) this.counts.note(old, -1);
     this.counts.note(note, 1);
-    this.updateMembership(note.path, old?.companyKey, note.companyKey);
-    this.notesByPath.set(note.path, note);
+    this.updateMembership(note.path, this.keyAsWritten(old), note.companyKey);
+    this.notesByPath.set(note.path, this.onCard(note));
   }
 
   private storeAttachment(att: AttachmentRecord, old?: AttachmentRecord): void {
-    this.updateMembership(att.path, old?.companyKey, att.companyKey);
-    this.attachmentsByPath.set(att.path, att);
+    this.updateMembership(att.path, this.keyAsWritten(old), att.companyKey);
+    this.attachmentsByPath.set(att.path, this.onCard(att));
+  }
+
+  private keyAsWritten(record?: NoteRecord | AttachmentRecord): string | undefined {
+    return record && (this.written.get(record.path) ?? record.companyKey);
+  }
+
+  /** The key of the card that has the notes written under this one. */
+  public cardKey(key: string): string { return this.joined.get(key) ?? key; }
+
+  /** The record itself changes: whoever is reading its body goes by its identity. */
+  private onCard<T extends NoteRecord | AttachmentRecord>(record: T): T {
+    const key = this.joined.get(record.companyKey);
+    if (!key) this.written.delete(record.path);
+    else {
+      this.written.set(record.path, record.companyKey);
+      record.companyKey = key;
+    }
+    return record;
+  }
+
+  /** The plainer names of a key, from the names in its notes as they are now. Workstreams are named after folders and have none. */
+  private learnNames(key: string): void {
+    for (const { key: base } of this.plainNames.get(key) ?? []) this.spellings.get(base)?.delete(key);
+    const names = new Set<string>(), found = new Map<string, PlainName>();
+    for (const path of this.companyPaths.get(key) ?? []) {
+      const note = this.notesByPath.get(path);
+      if (note && !/^(?:Eigen|Quant|Coding)$/.test(note.space)) names.add(note.company);
+    }
+    for (const name of names) for (const plain of plainNames(name)) if (plain.key.length < key.length && !found.get(plain.key)?.sure) found.set(plain.key, plain);
+    if (!found.size) { this.plainNames.delete(key); return; }
+    this.plainNames.set(key, [...found.values()].sort((a, b) => Number(b.sure) - Number(a.sure) || b.key.length - a.key.length || (a.key < b.key ? -1 : 1)));
+    for (const base of found.keys()) (this.spellings.get(base) ?? this.spellings.set(base, new Set()).get(base)!).add(key);
+  }
+
+  private hasNotes(key: string): boolean {
+    for (const path of this.companyPaths.get(key) ?? []) if (this.notesByPath.has(path)) return true;
+    return false;
+  }
+
+  /** Every plainer name is shorter, so this ends. */
+  private plainCard(key: string): string | undefined {
+    const plain = this.plainNames.get(key), said = this.ties?.choice(key);
+    if (!plain || said === false || !this.hasNotes(key) || this.ties?.held(key)) return;
+    // An answer goes before what the names suggest.
+    const base = (plain.find(p => p.key === said && this.hasNotes(p.key)) ?? plain.find(p => p.sure && this.hasNotes(p.key)))?.key;
+    return base && (this.plainCard(base) ?? base);
+  }
+
+  /** Settles which spellings share a card after these keys gained or lost notes. Returns the cards to build again. */
+  private settleNames(keys: Iterable<string>, onlyMoved = false): Set<string> {
+    const cards = new Set<string>(), queue = new Set(keys);
+    for (const key of queue) { // a set also visits what is added on the way
+      for (const spelling of this.spellings.get(key) ?? []) queue.add(spelling);
+      const before = this.joined.get(key), now = this.plainCard(key);
+      if (before !== now) {
+        if (now) this.joined.set(key, now);
+        else this.joined.delete(key);
+        for (const path of this.companyPaths.get(key) ?? []) {
+          const record = (this.notesByPath.get(path) ?? this.attachmentsByPath.get(path))!;
+          record.companyKey = key;
+          this.onCard(record);
+        }
+        cards.add(key);
+        if (before) cards.add(before);
+        if (now) cards.add(now);
+      } else if (!onlyMoved) cards.add(now ?? key);
+    }
+    return cards;
+  }
+
+  /** An answer about two names, or something that another device put on one of them. */
+  public regroup(): void {
+    if (!this.isMetadataReady || this.building) { this.regroupLater = true; return; } // cards that are half built keep their parts until they are done
+    this.regroupLater = false;
+    const cards = this.settleNames(this.plainNames.keys(), true);
+    if (!cards.size) return;
+    for (const _ of this.rebuildCompanies(cards)) { /* a few cards, at once */ }
+    this.trigger("index-updated", cards);
+  }
+
+  /** Cards that may be the same company as this one. Something of its own keeps a spelling apart, without a question. */
+  public similarNames(card: string): { key: string; plain: string; name: string; count: number; choice: string | false | undefined }[] {
+    const found = new Map<string, { key: string; plain: string; name: string; count: number; choice: string | false | undefined }>();
+    const offer = (key: string, plain: string, other: string) => {
+      const company = this.companiesByKey.get(other);
+      if (!company || other === card || this.ties?.held(key)) return;
+      found.set(other, { key, plain, name: company.name, count: company.noteCount, choice: this.ties?.choice(key) });
+    };
+    for (const spelling of this.spellings.get(card) ?? []) if (!this.joined.has(spelling)) offer(spelling, card, spelling);
+    for (const { key } of this.plainNames.get(card) ?? []) offer(card, key, this.cardKey(key));
+    return [...found.values()];
   }
 
   /** Local Mac calendar matching expects the index synchronously. On other
@@ -386,6 +491,16 @@ export class VaultIndexEngine extends Events {
         if (att) this.storeAttachment(att, this.attachmentsByPath.get(file.path));
       }
     }
+    for (const key of this.companyPaths.keys()) {
+      if (!macCalendar && ++i % 48 === 0 && performance.now() >= until) {
+        await new Promise(resolve => window.setTimeout(resolve, 0));
+        if (revision !== this.revision) return;
+        until = performance.now() + 5;
+      }
+      this.learnNames(key);
+    }
+    this.regroupLater = false;
+    this.settleNames(this.plainNames.keys());
     for (const _ of this.rebuildCompanies()) {
       if (!macCalendar && performance.now() >= until) {
         await new Promise(resolve => window.setTimeout(resolve, 0));
@@ -396,6 +511,7 @@ export class VaultIndexEngine extends Events {
     this.isMetadataReady = true;
     this.fullTextProgress = { done: 0, total: this.notesByPath.size };
     this.trigger("index-updated");
+    if (this.regroupLater) this.regroup();
   }
 
   /** A quick switcher can be open over a search tab. Only the last user releases the index. */
@@ -571,6 +687,20 @@ export class VaultIndexEngine extends Events {
    * `also` names projects whose files are the same, but not what is known about them. */
   public async upsertFiles(files: Iterable<TFile>, removals: Iterable<string> = [], also: Iterable<string> = []): Promise<void> {
     const token = this.hydrateAbortToken;
+    let bodies: Array<[NoteRecord, TFile]> = [];
+    this.building++;
+    try { bodies = await this.takeFiles(files, removals, also); }
+    finally { this.building--; }
+    if (this.regroupLater) this.regroup();
+    for (const [note, file] of bodies) {
+      if (token !== this.hydrateAbortToken) return;
+      await this.indexBody(note, file, token);
+    }
+    if (bodies.length && token === this.hydrateAbortToken) this.trigger("search-ready");
+  }
+
+  /** Returns the notes whose text has yet to be read for the search. */
+  private async takeFiles(files: Iterable<TFile>, removals: Iterable<string>, also: Iterable<string>): Promise<Array<[NoteRecord, TFile]>> {
     const revision = this.revision;
     const bodies: Array<[NoteRecord, TFile]> = [];
     const affected = new Set(also);
@@ -581,8 +711,10 @@ export class VaultIndexEngine extends Events {
       if (this.inbox.delete(path)) { this.sortedInbox = undefined; changed = true; }
       this.snippets.delete(path);
       if (!old) continue;
-      if (old.companyKey) affected.add(old.companyKey);
-      this.updateMembership(path, old.companyKey, undefined);
+      const key = this.keyAsWritten(old);
+      if (key) affected.add(key);
+      this.updateMembership(path, key, undefined);
+      this.written.delete(path);
       if (note) {
         this.counts.note(note, -1);
         this.notesByPath.delete(path);
@@ -595,7 +727,7 @@ export class VaultIndexEngine extends Events {
     for (const file of files) {
       if (!macCalendar && ++i % 48 === 0 && performance.now() >= until) {
         await new Promise(resolve => window.setTimeout(resolve, 0));
-        if (revision !== this.revision) return;
+        if (revision !== this.revision) return [];
         until = performance.now() + 5;
       }
       const path = file.path;
@@ -604,8 +736,9 @@ export class VaultIndexEngine extends Events {
       if (file.extension === "md") {
         const old = this.notesByPath.get(path);
         const note = parseNoteRecord(file, this.app.metadataCache.getFileCache(file), this.profile);
-        if (unchanged(old, note)) continue;
-        if (old?.companyKey) affected.add(old.companyKey);
+        const before = this.keyAsWritten(old);
+        if (before === note.companyKey && unchanged(old, { ...note, companyKey: this.cardKey(before) })) continue;
+        if (before) affected.add(before);
         if (note.companyKey) affected.add(note.companyKey);
         this.snippets.delete(path);
         this.storeNote(note, old);
@@ -617,19 +750,22 @@ export class VaultIndexEngine extends Events {
       } else {
         const att = parseAttachmentRecord(file, this.profile);
         const old = this.attachmentsByPath.get(path);
-        if (!att || unchanged(old, att)) continue;
-        if (old?.companyKey) affected.add(old.companyKey);
+        const before = this.keyAsWritten(old);
+        if (!att || (before === att.companyKey && unchanged(old, { ...att, companyKey: this.cardKey(before) }))) continue;
+        if (before) affected.add(before);
         if (att.companyKey) affected.add(att.companyKey);
         this.storeAttachment(att, old);
       }
       changed = true;
     }
-    if (!changed) return;
-    if (affected.size) {
-      for (const _ of this.rebuildCompanies(affected)) {
+    if (!changed) return [];
+    for (const key of affected) this.learnNames(key);
+    const cards = this.settleNames(affected);
+    if (cards.size) {
+      for (const _ of this.rebuildCompanies(cards)) {
         if (!macCalendar && performance.now() >= until) {
           await new Promise(resolve => window.setTimeout(resolve, 0));
-          if (revision !== this.revision) return;
+          if (revision !== this.revision) return [];
           until = performance.now() + 5;
         }
       }
@@ -637,12 +773,8 @@ export class VaultIndexEngine extends Events {
     if (!this.isHydratingFullText) this.fullTextProgress = {
       done: this.isFullTextReady ? this.notesByPath.size : 0, total: this.notesByPath.size,
     };
-    this.trigger("index-updated", affected);
-    for (const [note, file] of bodies) {
-      if (token !== this.hydrateAbortToken) return;
-      await this.indexBody(note, file, token);
-    }
-    if (bodies.length && token === this.hydrateAbortToken) this.trigger("search-ready");
+    this.trigger("index-updated", cards);
+    return bodies;
   }
 
 
@@ -665,16 +797,21 @@ export class VaultIndexEngine extends Events {
     for (const key of affected ?? this.companyPaths.keys()) {
       if (!macCalendar && ++i % 96 === 0) yield;
       const paths = this.companyPaths.get(key);
-      if (!paths) continue;
+      if (!paths || this.joined.has(key)) continue;
       const group = { notes: [] as NoteRecord[], attachments: [] as AttachmentRecord[] };
-      for (const path of paths) {
+      const parts = new Map<string, NoteRecord[]>([[key, []]]);
+      for (const spelling of this.spellings.get(key) ?? []) if (this.joined.get(spelling) === key) parts.set(spelling, []);
+      // A name with two brackets can be joined over a name between them.
+      for (const spelling of parts.keys()) for (const more of this.spellings.get(spelling) ?? []) if (this.joined.get(more) === key) parts.set(more, parts.get(more) ?? []);
+      for (const [part, own] of parts) for (const path of this.companyPaths.get(part)!) {
         if (!macCalendar && ++i % 384 === 0) yield;
         const note = this.notesByPath.get(path);
-        if (note) group.notes.push(note);
+        if (note) { group.notes.push(note); own.push(note); }
         else group.attachments.push(this.attachmentsByPath.get(path)!);
       }
       if (!group.notes.length) continue;
-      const [name, ...aliases] = ranked(group.notes, "company");
+      const [name, ...others] = ranked(parts.get(key)!, "company");
+      const aliases = parts.size > 1 ? [...new Set([...others, ...ranked(group.notes, "company")])].filter(other => other !== name) : others;
       const topSector = ranked(group.notes, "sector")[0] || "Others";
       const topSubsector = ranked(group.notes, "subsector")[0] || "";
       const spaces = ranked(group.notes, "space") as CompanyEntity["spaces"];
@@ -710,7 +847,9 @@ export class VaultIndexEngine extends Events {
       const buckets = [...bucketSet].sort(
         (a, b) => BUCKET_META[a].priority - BUCKET_META[b].priority
       );
-      const primaryBucket = buckets[0] || "pipeline";
+      // One stray note under another spelling does not move a card: the larger part says where it is.
+      const largest = parts.size > 1 ? [...parts].reduce((a, b) => b[1].length > a[1].length || (b[1].length === a[1].length && a[0] !== key && b[0] < a[0]) ? b : a)[1] : undefined;
+      const primaryBucket = (largest ? topBucket(largest) : buckets[0]) || "pipeline";
 
       const members = [...memberSet];
       const humanMembers = members.filter((m) => m !== "Team");
@@ -745,6 +884,13 @@ export class VaultIndexEngine extends Events {
         notes: group.notes,
         attachments: group.attachments,
       });
+      if (parts.size > 1) {
+        const company = result.get(key)!;
+        const [plain, ...rest] = parts;
+        rest.sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : 1));
+        company.joined = [plain, ...rest].map(([part, notes]) => ({ key: part, name: ranked(notes, "company")[0], count: notes.length,
+          stage: mode => entityToDefaultStage({ ...company, primaryBucket: topBucket(notes) }, mode) }));
+      }
     }
 
     if (!affected) {
@@ -827,7 +973,7 @@ export class VaultIndexEngine extends Events {
   }
 
   public getCompany(key: string): CompanyEntity | undefined {
-    return this.companiesByKey.get(key);
+    return this.companiesByKey.get(key) ?? this.companiesByKey.get(this.cardKey(key));
   }
 
   public getCompanyForFile(path: string): CompanyEntity | undefined {

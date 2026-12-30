@@ -6,6 +6,7 @@ import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
 import type { CompanyEntity, NoteRecord } from "./types";
 import { cleanCompanyDisplay, makeCompanyKey } from "./normalizer";
+import { plainNames } from "./sameCompany";
 import { localDay } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
 import { mobile, portableName } from "./runtime";
@@ -223,11 +224,17 @@ export class MeetingArchive extends MeetingLedger {
     return this.claimedElsewhere(event.id, path) ? "该笔记已关联另一场会议，请先解除原关联。" : "";
   }
 
+  /** The card of the minutes, or the spelling the meeting was given to when both are one card. */
+  private ownerOf(event: CalendarEventItem, path: string | null | undefined, engine: VaultIndexEngine): string | undefined {
+    const key = path ? engine.getNote(path)?.companyKey : undefined, given = this.records[event.id]?.project;
+    return key && given && engine.getCompany(given)?.key === key ? given : key;
+  }
+
   decide(event: CalendarEventItem, path: string | null | undefined, engine: VaultIndexEngine): void {
     if (!event.review) throw new Error("该日程不需要归档。");
     const reason = path && this.refusal(event, path, engine);
     if (reason) throw new Error(reason);
-    this.changeMany([{ event, edit: this.decision(event, path, path ? engine.getNote(path)?.companyKey : undefined) }]);
+    this.changeMany([{ event, edit: this.decision(event, path, this.ownerOf(event, path, engine)) }]);
   }
 
   /** One confirmation over many meetings and one write. A row that no longer fits is left alone and explained. */
@@ -239,7 +246,7 @@ export class MeetingArchive extends MeetingLedger {
         (engine.getNote(path)?.mtime !== mtime || !this.app.vault.getFileByPath(path) ? "纪要刚被移动、删除或修改过，请重新核对。" : "");
       if (reason) { failed.push({ event, reason }); return []; }
       if (path) used.add(path);
-      return [{ event, edit: this.decision(event, path, path ? engine.getNote(path)?.companyKey : undefined, path === null) }];
+      return [{ event, edit: this.decision(event, path, this.ownerOf(event, path, engine), path === null) }];
     });
     return { changes: edits.length ? this.changeMany(edits) : [], failed };
   }
@@ -286,6 +293,7 @@ export function chooseMeetingProject(host: HTMLElement, engine: VaultIndexEngine
     if (!term) return;
     const matches = (s: string) => s.normalize("NFKC").toLowerCase().includes(term), name = cleanCompanyDisplay(typed || !start ? query.value : start.full);
     const draft = start?.draft(name), same = new Set([name, portableName(name), draft?.name ?? name].map(makeCompanyKey));
+    for (const { key, sure } of plainNames(name)) if (sure) same.add(key); // its note would land on that card
     for (const company of engine.getAllCompanies()) {
       if (!same.has(company.key) && !matches(company.name) && !matches(company.key) && !company.aliases.some(matches)) continue;
       const button = list.createEl("button", { cls: "cdh-meeting-choice", text: company.name });

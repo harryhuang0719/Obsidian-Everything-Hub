@@ -372,7 +372,7 @@ export class MeetingLedger {
     for (const id of this.known) {
       if (active.has(id)) continue;
       const record = this.record(id);
-      if (!record || (!record.path && record.project !== key && record.key !== key)) continue;
+      if (!record || (!record.path && ![record.project, record.key].some(own => own && engine.getCompany(own)?.key === key))) continue;
       const event = this.historical(id, engine, now);
       if (event?.matchedCompany?.key === key) result.push(event);
     }

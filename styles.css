@@ -265,6 +265,12 @@
   background: color-mix(in srgb, var(--cdh-warn) 8%, transparent); color: var(--cdh-ink-1); overflow-wrap: anywhere;
 }
 
+.cdh-same-names { display: grid; gap: 4px; margin-top: 10px; font-size: 12px; color: var(--cdh-ink-2); }
+.cdh-same-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.cdh-same-name > span { min-width: 0; overflow-wrap: anywhere; }
+.cdh-same-names summary { cursor: pointer; color: var(--cdh-ink-3); }
+.cdh-phone .cdh-same-name .cdh-link-btn, .cdh-phone .cdh-same-names summary { min-height: 44px; align-content: center; }
+
 /* Chrome and navigation */
 .cdh-header {
   display: grid;

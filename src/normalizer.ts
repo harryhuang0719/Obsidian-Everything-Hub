@@ -363,7 +363,7 @@ export function extractCompany(
     const fmComp = cleanString(fm.company);
     if (fmComp) {
       const splitParts = fmComp
-        .split(/[、,，;；/]/)
+        .split(/[、,，;；/](?![^（(]*[）)])/) // not inside a bracket, which explains the one name before it
         .map((s) => s.trim())
         .filter(Boolean);
       if (splitParts.length > 1) {

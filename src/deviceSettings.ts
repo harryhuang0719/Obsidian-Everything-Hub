@@ -40,7 +40,7 @@ export class DevicePanel extends Modal {
     const body = index.createEl("p");
     const cache = index.createEl("p");
     const release = index.createEl("button", { text: "释放闲置缓存", attr: { type: "button" } });
-    index.createEl("p", { text: "搜索索引和预览缓存只留在本机。" });
+    index.createEl("p", { text: "读入的正文和预览缓存只留在本机内存。" });
     const settings = el.createDiv();
     const updateIndex = () => {
       const d = engine.getDiagnostics();
@@ -48,11 +48,11 @@ export class DevicePanel extends Modal {
         `本机索引 · ${d.projects} 个项目 · ${d.notes} 篇笔记 · ${d.attachments} 个附件`);
       scope.setText(d.metadataReady ? `笔记含索引页，收件箱有 ${d.inbox} 个文件。` : "整理完成后显示文件数量。");
       body.setText(d.bodyDisabledOnMobile ? "移动端只检索标题和元数据。点「预览」才读取单篇正文。" :
-        engine.isHydratingFullText ? `正在建立正文索引 · ${engine.fullTextProgress.done}/${engine.fullTextProgress.total}` :
-        engine.isFullTextReady ? "正文索引已加载。" :
-        this.plugin.settings.enableFullTextIndex ? "正文索引按需加载，当前未加载。" : "本机已关闭正文检索。");
-      cache.setText(`${d.searchIndex ? "搜索索引已加载 · " : ""}预览缓存 ${d.snippets}/${d.snippetLimit} 条。` +
-        (d.searchInUse ? "正在检索或读取预览，结束后可释放。" : d.canRelease ? "释放后可按需重建，不会删除文件。" : "暂无闲置缓存。"));
+        engine.isHydratingFullText ? `正在读入正文 · ${engine.fullTextProgress.done}/${engine.fullTextProgress.total}` :
+        engine.isFullTextReady ? "正文已读入，每个字都能搜到。" :
+        this.plugin.settings.enableFullTextIndex ? "正文在搜索时才读入，当前没有占用内存。" : "本机已关闭正文检索。");
+      cache.setText(`预览缓存 ${d.snippets}/${d.snippetLimit} 条。` +
+        (d.searchInUse ? "正在检索或读取预览，结束后可释放。" : d.canRelease ? "释放后会按需再读，不会删除文件。" : "暂无闲置缓存。"));
       release.disabled = !d.canRelease;
     };
     index.addEventListener("toggle", updateIndex);

@@ -279,7 +279,7 @@ test("the brief of a meeting without a project looks up in the whole vault whom 
 });
 
 test("what is typed on the search page can be looked up in every note in full", async t => {
-  const w = await desk(t, { ui: true }), asked = appSearch(w), root = await w.open("search"), full = () => button(root, "全文搜索");
+  const w = await desk(t, { ui: true }), asked = appSearch(w), root = await w.open("search"), full = () => button(root, "Obsidian 搜索");
   const type = async value => { const box = root.querySelector(".cdh-search-input"); box.value = value; box.dispatchEvent(new w.screen.window.Event("input", { bubbles: true })); await wait(400); };
   assert.equal(full().hidden, true, "there is nothing to look up yet");
   await type('北辰 "估值" a\\b');

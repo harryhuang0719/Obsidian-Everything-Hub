@@ -119,7 +119,8 @@ export interface SearchNoteHit {
   note: NoteRecord;
   score: number;
   snippet: string;
-  matchedTerms: string[];
+  /** A word of the query is only in the text, so the row should show where. */
+  inText: boolean;
 }
 
 export interface SearchCompanyHit {

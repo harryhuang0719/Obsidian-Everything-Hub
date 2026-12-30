@@ -1,4 +1,3 @@
-import MiniSearch from "minisearch";
 import { App, Events, TFile, getFrontMatterInfo } from "obsidian";
 import { inboxPending } from "./inboxQueue";
 import { localDay } from "./ui";
@@ -10,6 +9,7 @@ import {
   shouldIgnorePath,
 } from "./normalizer";
 import { plainNames, type NameTies, type PlainName } from "./sameCompany";
+import { divisible, holds, latin, namesOf, nearly, partsOf, placeInNote, plainText, propertiesOf, small, tight } from "./textSearch";
 import {
   AttachmentRecord,
   BUCKET_META,
@@ -23,16 +23,6 @@ import {
   entityToDefaultStage,
 } from "./types";
 
-interface IndexedDoc {
-  id: string;
-  title: string;
-  company: string;
-  sector: string;
-  participants: string;
-  tags: string;
-  body: string;
-}
-
 export interface PendingInboxItem {
   path: string;
   name: string;
@@ -42,80 +32,8 @@ export interface PendingInboxItem {
   subfolder: string;
 }
 
-const CJK_STOPWORDS = new Set(
-  "的了在是有和与为对等不也都就上下中个人年月日一二三四五六七八九十这那之以于及或被把从到将可会要能大很多更最非常".split(
-    ""
-  )
-);
-
-const zhSegmenter: Intl.Segmenter | null =
-  typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
-    : null;
-
-/**
- * Memory-efficient symmetric CJK + Latin tokenizer using native Intl.Segmenter.
- * Deduplicates repeated tokens in body text to cut MiniSearch heap by ~70% while keeping 0-4ms recall.
- */
-export function tokenizeSearchText(text: string, maxTokens = 999): string[] {
-  if (!text) return [];
-  const out: string[] = [];
-  const dedup = maxTokens < 999;
-  const seen = dedup ? new Set<string>() : null;
-
-  if (zhSegmenter) {
-    for (const { segment, isWordLike } of zhSegmenter.segment(text)) {
-      if (!isWordLike) continue;
-      const tok = segment.toLowerCase();
-      if (tok.length === 1 && CJK_STOPWORDS.has(tok)) continue;
-      if (tok.length < 2 && /^[a-z0-9]$/.test(tok)) continue;
-      if (seen) {
-        if (seen.has(tok)) continue;
-        seen.add(tok);
-      }
-      out.push(tok);
-      if (out.length >= maxTokens) break;
-    }
-    return out;
-  }
-
-  // Fallback regex bigram tokenizer if Intl.Segmenter unavailable
-  const lower = text.toLowerCase();
-  const segments = lower.match(/[\u4e00-\u9fff]+|[a-z0-9_]+/g);
-  if (!segments) return [];
-  for (const seg of segments) {
-    if (/^[\u4e00-\u9fff]+$/.test(seg)) {
-      if (seg.length === 1) {
-        if (!CJK_STOPWORDS.has(seg)) out.push(seg);
-      } else {
-        for (let i = 0; i < seg.length - 1; i++) {
-          const bg = seg.slice(i, i + 2);
-          if (seen) {
-            if (seen.has(bg)) continue;
-            seen.add(bg);
-          }
-          out.push(bg);
-          if (out.length >= maxTokens) return out;
-        }
-      }
-    } else if (seg.length >= 2) {
-      if (seen) {
-        if (seen.has(seg)) continue;
-        seen.add(seg);
-      }
-      out.push(seg);
-      if (out.length >= maxTokens) return out;
-    }
-  }
-  return out;
-}
-
-function isPureCjk(q: string): boolean {
-  return /^[\u4e00-\u9fff\s]+$/.test(q.trim());
-}
-
-const METADATA_FIELDS = ["company", "title", "tags", "participants", "sector"];
-const READ_BATCH = 8;
+const READ_BATCH = 32;
+const READ_PATIENCE = 2000;
 const SEARCH_IDLE_MS = 3 * 60 * 1000;
 const SNIPPET_LIMIT = mobile ? 8 : 30;
 const WEEK = 7 * 86400_000;
@@ -139,20 +57,6 @@ function glanceLead(raw: string, note: NoteRecord): string {
     .replace(/(!?)\[\[([^\]\n]+)\]\]/g, (_, embed: string, label: string) => embed ? " " : label.slice(label.lastIndexOf("|") + 1));
 }
 
-function stripFrontmatterAndMarkdown(raw: string): string {
-  let s = raw;
-  if (s.startsWith("---\n") || s.startsWith("---\r\n")) {
-    const end = s.indexOf("\n---", 3);
-    if (end !== -1) s = s.slice(end + 4);
-  }
-  return s
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[#>*_`~|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 // A single file can produce create, metadata-ready and sync notifications.
 // A changed cache can carry new fields even if iCloud preserved the mtime.
 function unchanged<T extends NoteRecord | AttachmentRecord>(old: T | undefined, next: T): boolean {
@@ -163,6 +67,35 @@ function unchanged<T extends NoteRecord | AttachmentRecord>(old: T | undefined, 
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.some((v, i) => v !== b[i])) return false;
   }
   return true;
+}
+
+type How = "whole" | "parts" | "nearly";
+const labels = new WeakMap<NoteRecord, { company: string; title: string; rest: string }>();
+function labelsOf(note: NoteRecord) {
+  let own = labels.get(note);
+  if (!own) labels.set(note, own = { company: tight(note.company), title: tight(note.title),
+    rest: tight(propertiesOf(note)) });
+  return own;
+}
+
+/** Every word has to be somewhere: in the name of the company, in the title, in the properties or, last, in the text. */
+function answer(note: NoteRecord, words: readonly string[], text: string, how: How): { score: number; inText: boolean } {
+  const { company, title, rest } = labelsOf(note);
+  const worth = (word: string) => holds(company, word) ? (company === word ? 12 : 7) : holds(title, word) ? (title === word ? 10 : 5) :
+    holds(rest, word) ? 2 : (word.length > 1 || !latin(word)) && holds(text, word) ? 1 : 0;
+  let score = 0, inText = false;
+  for (const word of words) {
+    let value = worth(word), found = value === 1;
+    if (!value && how === "parts") {
+      const parts = partsOf(word, part => worth(part) > 0)?.map(worth) ?? [0];
+      value = Math.min(...parts);
+      found = parts.includes(1);
+    } else if (!value && how === "nearly" && (nearly(company, word) || nearly(title, word))) value = 2;
+    if (!value) return { score: 0, inText: false };
+    score += value;
+    inText ||= found;
+  }
+  return { score, inText };
 }
 
 function ranked(notes: NoteRecord[], field: "space" | "sector" | "subsector" | "company"): string[] {
@@ -185,7 +118,7 @@ function compareCompanies(a: CompanyEntity, b: CompanyEntity): number {
 // Cheap top windows for the quick switcher and the all-types overview. A
 // preliminary low-ranked note must not displace a better note from its project.
 function offerNote(rows: SearchNoteHit[], limit: number, byScore: boolean, note: NoteRecord,
-  score: number, terms?: string[]) {
+  score: number, inText = false) {
   let at = rows.length;
   if (Number.isFinite(limit)) {
     while (at > 0) {
@@ -197,7 +130,7 @@ function offerNote(rows: SearchNoteHit[], limit: number, byScore: boolean, note:
     if (at >= limit) return;
     if (rows.length === limit) rows.pop();
   }
-  const item = { note, score, snippet: note.stageNote, matchedTerms: terms ?? [] };
+  const item = { note, score, snippet: note.stageNote, inText };
   if (at === rows.length) rows.push(item);
   else rows.splice(at, 0, item);
 }
@@ -267,12 +200,17 @@ export class VaultIndexEngine extends Events {
   private building = 0;
   private regroupLater = false;
   private counts = new IndexCounts();
-  private miniSearch: MiniSearch<IndexedDoc> | null = null;
   private sortedCompanies?: CompanyEntity[];
   private inbox = new Map<string, PendingInboxItem>();
   private sortedInbox?: PendingInboxItem[];
   private revision = 0;
-  private searchUsers = new Map<object, boolean>();
+  private searchUsers = new Map<object, boolean>(); // with or without the text
+
+  // What the notes say, ready to compare, while someone searches. A note that is not in it is still being read.
+  private texts?: Map<string, string>;
+  private readings = new Map<string, object>(); // the last one of each note counts
+  private newsTimer = 0;
+  private edits = 0;
 
   public isMetadataReady = false;
   public isFullTextReady = false;
@@ -291,37 +229,17 @@ export class VaultIndexEngine extends Events {
     this.app = app;
   }
 
-  private getSearchIndex(): MiniSearch<IndexedDoc> {
-    if (this.miniSearch) return this.miniSearch;
-    const index = new MiniSearch<IndexedDoc>({
-      fields: [...METADATA_FIELDS, "body"],
-      storeFields: [],
-      tokenize: (text: string, fieldName?: string) =>
-        tokenizeSearchText(text, fieldName === "body" ? 220 : 999),
-      searchOptions: {
-        boost: {
-          company: 7,
-          title: 4.5,
-          tags: 3,
-          participants: 2.8,
-          sector: 2.2,
-          body: 1,
-        },
-      },
-    });
-    for (const note of this.notesByPath.values()) index.add(this.toIndexedDoc(note));
-    this.miniSearch = index;
-    this.trigger("search-cache");
-    return index;
-  }
-
-  private dropSearchIndex(): void {
+  private dropTexts(): void {
     this.hydrateAbortToken++;
     if (this.idleReleaseTimer !== null) window.clearTimeout(this.idleReleaseTimer);
     this.idleReleaseTimer = null;
     this.isHydratingFullText = false;
     this.isFullTextReady = false;
-    this.miniSearch = null;
+    this.texts?.clear(); // a reading that never ends would keep all of it
+    this.texts = undefined;
+    this.readings.clear();
+    window.clearTimeout(this.newsTimer);
+    this.newsTimer = 0;
     this.snippets.clear();
     this.fullTextProgress = { done: 0, total: this.notesByPath.size };
   }
@@ -337,7 +255,7 @@ export class VaultIndexEngine extends Events {
     this.companiesByKey.clear();
     this.sortedCompanies = undefined;
     this.counts = new IndexCounts();
-    this.dropSearchIndex();
+    this.dropTexts();
   }
 
   public dispose(): void {
@@ -512,79 +430,71 @@ export class VaultIndexEngine extends Events {
     this.fullTextProgress = { done: 0, total: this.notesByPath.size };
     this.trigger("index-updated");
     if (this.regroupLater) this.regroup();
+    this.readIfWanted();
   }
 
-  /** A quick switcher can be open over a search tab. Only the last user releases the index. */
+  /** A quick switcher can be open over a search tab. What was read stays for a while after the last search. */
   public setSearchUsage(owner: object, query: string, includeBody: boolean): void {
     const wasBusy = this.searchUsers.size > 0;
-    const active = !!query.trim();
-    if (!active) {
-      if (!this.searchUsers.delete(owner)) return;
-    } else {
-      this.searchUsers.set(owner, !mobile && includeBody);
-    }
+    if (query.trim()) this.searchUsers.set(owner, includeBody);
+    else if (!this.searchUsers.delete(owner)) return;
     if (wasBusy !== (this.searchUsers.size > 0)) this.trigger("search-cache");
-    // Mobile tracks ownership solely to protect previews. It never hydrates bodies.
+    // A phone tracks who searches solely to protect previews. It never reads the notes for it.
     if (mobile) return;
-    if (!this.searchUsers.size) {
-      this.releaseFullTextMemory();
-      return;
-    }
-    if (active && includeBody && !this.isFullTextReady && !this.isHydratingFullText) {
-      void this.hydrateFullText();
-    } else if (this.isFullTextReady || this.isHydratingFullText) {
-      for (const needsBody of this.searchUsers.values()) if (needsBody) return;
-      this.releaseFullTextMemory();
-    }
+    if (this.texts) this.bumpIdleReleaseTimer();
+    else this.readIfWanted();
   }
 
-  private async indexBody(note: NoteRecord, file: TFile, token: number): Promise<void> {
-    let raw: string;
-    try {
-      raw = await this.app.vault.cachedRead(file);
-    } catch {
-      // Offline iCloud files remain searchable by metadata.
-      return;
-    }
-    const index = this.miniSearch;
-    if (!index || token !== this.hydrateAbortToken || this.notesByPath.get(note.path) !== note) return;
-    const text = stripFrontmatterAndMarkdown(raw);
-    if (!text) return;
-    const doc = this.toIndexedDoc(note);
-    // The previous document is metadata-only. Remove its exact postings instead of
-    // leaving a discarded copy of every file for a later vacuum.
-    index.remove(doc);
-    doc.body = text.slice(0, 2400);
-    index.add(doc);
+  /** While the notes are still being sorted in there is nothing to read yet. */
+  private readIfWanted(): void {
+    if (!mobile && !this.texts && this.isMetadataReady && [...this.searchUsers.values()].includes(true)) void this.readTexts();
   }
 
-  private async hydrateFullText(): Promise<void> {
-    if (this.isHydratingFullText || this.isFullTextReady) return;
-    this.getSearchIndex();
+  private async readText(note: NoteRecord, file: TFile, texts: Map<string, string>): Promise<void> {
+    const { path } = note, me = {};
+    this.readings.set(path, me);
+    const raw = await this.app.vault.cachedRead(file).catch(() => ""); // offline iCloud files can still be found by name
+    if (this.texts !== texts || this.readings.get(path) !== me) return;
+    this.readings.delete(path);
+    texts.set(path, tight(plainText(raw)));
+    this.tellSoon();
+  }
+
+  /** An open page asks again, once for everything that came in together. */
+  private tellSoon(): void {
+    if (this.isFullTextReady && !this.newsTimer) this.newsTimer = window.setTimeout(() => {
+      this.newsTimer = 0;
+      this.trigger("search-ready");
+    }, 50);
+  }
+
+  /** A file that is still in the cloud counts once it is there. Nobody waits for it longer than this. */
+  private async inTime<T>(reading: Promise<T>): Promise<T | undefined> {
+    let late = 0;
+    const patience = new Promise<undefined>(resolve => { late = window.setTimeout(() => resolve(undefined), READ_PATIENCE); });
+    try { return await Promise.race([reading, patience]); }
+    finally { window.clearTimeout(late); }
+  }
+
+  private async readTexts(): Promise<void> {
+    const texts = this.texts = new Map<string, string>(), notes = [...this.notesByPath.values()];
     this.isHydratingFullText = true;
-    const token = this.hydrateAbortToken;
-    const notes = Array.from(this.notesByPath.values());
     this.fullTextProgress = { done: 0, total: notes.length };
     this.trigger("fulltext-progress", this.fullTextProgress);
+    let until = performance.now() + 8;
     for (let i = 0; i < notes.length; i += READ_BATCH) {
-      if (token !== this.hydrateAbortToken) return;
-      const batch: Promise<void>[] = [];
-      const end = Math.min(notes.length, i + READ_BATCH);
-      for (let j = i; j < end; j++) {
-        const note = notes[j];
-        if (this.notesByPath.get(note.path) !== note) continue;
+      await this.inTime(Promise.all(notes.slice(i, i + READ_BATCH).map(note => {
         const file = this.app.vault.getAbstractFileByPath(note.path);
-        if (file instanceof TFile) batch.push(this.indexBody(note, file, token));
+        return file instanceof TFile ? this.readText(note, file, texts) : undefined;
+      })));
+      if (performance.now() >= until) {
+        await new Promise(resolve => window.setTimeout(resolve, 0));
+        until = performance.now() + 8;
       }
-      await Promise.all(batch);
-      if (token !== this.hydrateAbortToken) return;
-      if (end % 48 === 0 || end === notes.length) {
-        this.fullTextProgress = { done: end, total: notes.length };
-        this.trigger("fulltext-progress", this.fullTextProgress);
-        if (end < notes.length) await new Promise(resolve => setTimeout(resolve, 12));
-      }
+      if (this.texts !== texts) return;
+      this.fullTextProgress = { done: Math.min(notes.length, i + READ_BATCH), total: notes.length };
+      if (i % (READ_BATCH * 16) === 0) this.trigger("fulltext-progress", this.fullTextProgress);
     }
-    if (token !== this.hydrateAbortToken) return;
     this.isHydratingFullText = false;
     this.isFullTextReady = true;
     this.bumpIdleReleaseTimer();
@@ -596,17 +506,23 @@ export class VaultIndexEngine extends Events {
     if (this.idleReleaseTimer !== null) window.clearTimeout(this.idleReleaseTimer);
     this.idleReleaseTimer = window.setTimeout(() => {
       this.idleReleaseTimer = null;
-      if (!this.releaseIdleSearchMemory() && this.snippetReads) this.bumpIdleReleaseTimer();
+      if (!this.releaseIdleSearchMemory() && this.texts) this.bumpIdleReleaseTimer();
     }, SEARCH_IDLE_MS);
   }
 
+  /** The setting was switched off. A page that is still open must not have the notes read again. */
+  public forgetTexts(): void {
+    for (const owner of this.searchUsers.keys()) this.searchUsers.set(owner, false);
+    this.releaseFullTextMemory();
+  }
+
   public releaseFullTextMemory(): void {
-    this.dropSearchIndex();
+    this.dropTexts();
     this.trigger("fulltext-progress", this.fullTextProgress);
   }
 
   public getDiagnostics() {
-    const searchInUse = this.searchUsers.size > 0 || this.isHydratingFullText || this.snippetReads > 0;
+    const searchInUse = this.searchUsers.size > 0 || this.snippetReads > 0;
     return {
       metadataReady: this.isMetadataReady,
       notes: this.notesByPath.size,
@@ -615,10 +531,9 @@ export class VaultIndexEngine extends Events {
       inbox: this.inbox.size,
       snippets: this.snippets.size,
       snippetLimit: SNIPPET_LIMIT,
-      searchIndex: !!this.miniSearch,
       bodyDisabledOnMobile: mobile,
       searchInUse,
-      canRelease: !searchInUse && (!!this.miniSearch || this.snippets.size > 0),
+      canRelease: !searchInUse && (!!this.texts || this.snippets.size > 0),
     };
   }
 
@@ -641,35 +556,21 @@ export class VaultIndexEngine extends Events {
       this.snippets.set(path, cached);
       return cached.text;
     }
-    const token = this.hydrateAbortToken;
+    const token = this.hydrateAbortToken, { edits } = this;
     this.snippetReads++;
     if (this.snippetReads === 1) this.trigger("search-cache");
     try {
-      const raw = await this.app.vault.cachedRead(file);
-      if (this.hydrateAbortToken !== token || mtime !== file.stat.mtime || path !== file.path ||
+      const raw = await this.inTime(this.app.vault.cachedRead(file));
+      if (raw === undefined || this.hydrateAbortToken !== token || mtime !== file.stat.mtime || path !== file.path ||
           this.notesByPath.get(path) !== note || this.app.vault.getAbstractFileByPath(path) !== file) return "";
-      const body = stripFrontmatterAndMarkdown(!query && note ? glanceLead(raw, note) : raw);
-
-      const terms = query
-        .trim()
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((t) => t.length >= 1);
-      const lowerBody = terms.length ? body.toLowerCase() : "";
-      let bestIdx = -1;
-      for (const term of terms) {
-        const idx = lowerBody.indexOf(term);
-        if (idx !== -1) {
-          bestIdx = idx;
-          break;
-        }
-      }
-      const start = Math.max(0, bestIdx - 44);
+      const body = plainText(!query && note ? glanceLead(raw, note) : raw);
+      const bestIdx = placeInNote(body, query, note && namesOf(note))?.[0] ?? -1;
+      const start = Math.max(0, bestIdx - 16);
       const end = Math.min(body.length, bestIdx + 116);
       // V8 can keep a large source string alive through a tiny substring.
       const part = bestIdx === -1 ? body.slice(0, 140) : body.slice(start, end);
       const text = (start > 0 ? "…" : "") + Array.from(part).join("") + (bestIdx >= 0 && end < body.length ? "…" : "");
-      if (query.length <= 256) {
+      if (query.length <= 256 && edits === this.edits) {
         this.snippets.delete(path);
         if (this.snippets.size >= SNIPPET_LIMIT) this.snippets.delete(this.snippets.keys().next().value!);
         this.snippets.set(path, { query, mtime, text });
@@ -686,23 +587,25 @@ export class VaultIndexEngine extends Events {
   /** Apply deletes, renames and arrivals from one sync burst together.
    * `also` names projects whose files are the same, but not what is known about them. */
   public async upsertFiles(files: Iterable<TFile>, removals: Iterable<string> = [], also: Iterable<string> = []): Promise<void> {
-    const token = this.hydrateAbortToken;
     let bodies: Array<[NoteRecord, TFile]> = [];
     this.building++;
     try { bodies = await this.takeFiles(files, removals, also); }
     finally { this.building--; }
     if (this.regroupLater) this.regroup();
-    for (const [note, file] of bodies) {
-      if (token !== this.hydrateAbortToken) return;
-      await this.indexBody(note, file, token);
+    const { texts } = this; // a search can have begun meanwhile
+    if (!texts || !bodies.length) return;
+    for (let i = 0; i < bodies.length && this.texts === texts; i += READ_BATCH) {
+      const batch = bodies.slice(i, i + READ_BATCH);
+      await this.inTime(Promise.all(batch.map(([note, file]) => this.readText(note, file, texts))));
+      for (const [{ path }] of batch) if (this.readings.has(path) && texts.delete(path)) this.tellSoon(); // better nothing than the old text
     }
-    if (bodies.length && token === this.hydrateAbortToken) this.trigger("search-ready");
   }
 
   /** Returns the notes whose text has yet to be read for the search. */
   private async takeFiles(files: Iterable<TFile>, removals: Iterable<string>, also: Iterable<string>): Promise<Array<[NoteRecord, TFile]>> {
     const revision = this.revision;
     const bodies: Array<[NoteRecord, TFile]> = [];
+    this.edits++;
     const affected = new Set(also);
     let changed = affected.size > 0;
     for (const path of removals) {
@@ -718,7 +621,8 @@ export class VaultIndexEngine extends Events {
       if (note) {
         this.counts.note(note, -1);
         this.notesByPath.delete(path);
-        if (this.miniSearch?.has(path)) this.miniSearch.discard(path);
+        this.texts?.delete(path);
+        this.readings.delete(path);
       } else this.attachmentsByPath.delete(path);
       changed = true;
     }
@@ -737,16 +641,16 @@ export class VaultIndexEngine extends Events {
         const old = this.notesByPath.get(path);
         const note = parseNoteRecord(file, this.app.metadataCache.getFileCache(file), this.profile);
         const before = this.keyAsWritten(old);
-        if (before === note.companyKey && unchanged(old, { ...note, companyKey: this.cardKey(before) })) continue;
+        if (before === note.companyKey && unchanged(old, { ...note, companyKey: this.cardKey(before) })) {
+          this.snippets.delete(path); // the text can be new all the same
+          bodies.push([old!, file]);
+          continue;
+        }
         if (before) affected.add(before);
         if (note.companyKey) affected.add(note.companyKey);
         this.snippets.delete(path);
         this.storeNote(note, old);
-        if (this.miniSearch) {
-          if (this.miniSearch.has(path)) this.miniSearch.discard(path);
-          this.miniSearch.add(this.toIndexedDoc(note));
-          if (this.isFullTextReady || this.isHydratingFullText) bodies.push([note, file]);
-        }
+        bodies.push([note, file]);
       } else {
         const att = parseAttachmentRecord(file, this.profile);
         const old = this.attachmentsByPath.get(path);
@@ -758,7 +662,7 @@ export class VaultIndexEngine extends Events {
       }
       changed = true;
     }
-    if (!changed) return [];
+    if (!changed) return bodies;
     for (const key of affected) this.learnNames(key);
     const cards = this.settleNames(affected);
     if (cards.size) {
@@ -775,19 +679,6 @@ export class VaultIndexEngine extends Events {
     };
     this.trigger("index-updated", cards);
     return bodies;
-  }
-
-
-  private toIndexedDoc(rec: NoteRecord): IndexedDoc {
-    return {
-      id: rec.path,
-      title: rec.title,
-      company: rec.company,
-      sector: `${rec.sector} ${rec.subsector} ${rec.rawSector}`,
-      participants: rec.participants.join(" "),
-      tags: rec.tags.join(" "),
-      body: "",
-    };
   }
 
   private *rebuildCompanies(affected?: ReadonlySet<string>): Generator<void> {
@@ -1063,7 +954,7 @@ export class VaultIndexEngine extends Events {
   private visitMatches(
     filter: SearchFilter,
     includeUtility: boolean,
-    emit: (note: NoteRecord, score: number, terms?: string[]) => void
+    emit: (note: NoteRecord, score: number, inText?: boolean) => void
   ): void {
     const q = filter.query.trim();
     const matchesFilter = this.noteFilter(filter, includeUtility);
@@ -1075,67 +966,20 @@ export class VaultIndexEngine extends Events {
       return;
     }
 
-    // Mobile already owns normalized metadata. Scan it on demand instead of
-    // retaining a second copy in MiniSearch, even for the quick switcher.
-    if (mobile) {
-      const terms = q.toLowerCase().split(/\s+/);
-      for (const n of this.notesByPath.values()) {
-        if (!matchesFilter(n)) continue;
-        const company = n.company.toLowerCase();
-        const title = n.title.toLowerCase();
-        let score = 0;
-        for (const term of terms) {
-          if (company.includes(term)) score += company === term ? 12 : 7;
-          else if (title.includes(term)) score += title === term ? 10 : 5;
-          else if (n.sector.toLowerCase().includes(term) || n.subsector.toLowerCase().includes(term) ||
-              n.tags.some(tag => tag.toLowerCase().includes(term)) ||
-              n.participants.some(name => name.toLowerCase().includes(term))) score += 2;
-          else { score = 0; break; }
-        }
-        if (score) emit(n, score, terms);
+    const terms = small(q).split(/\s+/), texts = filter.includeBody === false ? undefined : this.texts;
+    const found = new Set<NoteRecord>();
+    const look = (how: How, weight: number) => {
+      for (const note of this.notesByPath.values()) {
+        if (found.has(note) || !matchesFilter(note)) continue;
+        const { score, inText } = answer(note, terms, texts?.get(note.path) ?? "", how);
+        if (!score) continue;
+        found.add(note);
+        emit(note, score * weight, inText);
       }
-      return;
-    }
-    const index = this.getSearchIndex();
-    this.bumpIdleReleaseTimer();
-    const fields = filter.includeBody === false ? METADATA_FIELDS : undefined;
-    const pureCjk = isPureCjk(q);
-    const rawResults = index.search(q, {
-      fields,
-      prefix: true,
-      fuzzy: pureCjk ? false : (term) => (term.length >= 4 ? 0.18 : false),
-      combineWith: "AND",
-      tokenize: (t) => tokenizeSearchText(t, 999),
-    });
-
-    const finalRaw =
-      rawResults.length >= 3
-        ? rawResults
-        : [
-            ...rawResults,
-            ...index
-              .search(q, {
-                fields,
-                prefix: true,
-                fuzzy: pureCjk ? false : 0.15,
-                combineWith: "OR",
-                tokenize: (t) => tokenizeSearchText(t, 999),
-              })
-              .filter((r) => !rawResults.some((x) => x.id === r.id)),
-          ];
-
-    const lowQ = q.toLowerCase();
-
-    for (const res of finalRaw) {
-      const note = this.notesByPath.get(res.id);
-      if (!note || !matchesFilter(note)) continue;
-
-      let boosted = res.score;
-      if (note.company.toLowerCase().includes(lowQ)) boosted *= 2.4;
-      else if (note.title.toLowerCase().includes(lowQ)) boosted *= 1.6;
-
-      emit(note, boosted, res.terms);
-    }
+    };
+    look("whole", 1);
+    if (found.size < 3 && terms.some(divisible)) look("parts", 0.1);
+    if (!found.size && terms.some(term => term.length > 3)) look("nearly", 0.1);
   }
 
   public searchOverview(filter: SearchFilter, includeUtility = false, limit = 4) {
@@ -1168,9 +1012,9 @@ export class VaultIndexEngine extends Events {
       projects.splice(at, 0, row);
     };
     if (terms) this.directNames(filter, offer);
-    this.visitMatches(filter, includeUtility, (note, score, matched) => {
+    this.visitMatches(filter, includeUtility, (note, score, inText) => {
       count++;
-      offerNote(notes, limit, terms, note, score, matched);
+      offerNote(notes, limit, terms, note, score, inText);
       if (!note.companyKey || note.isIndexOrUtility) return;
       const company = this.companiesByKey.get(note.companyKey);
       if (company) offer(company, score, note);
@@ -1181,7 +1025,7 @@ export class VaultIndexEngine extends Events {
   public searchNotes(filter: SearchFilter, includeUtility = false, limit = 150): SearchNoteHit[] {
     const hits: SearchNoteHit[] = [];
     const byScore = !!filter.query.trim();
-    this.visitMatches(filter, includeUtility, (note, score, terms) => offerNote(hits, limit, byScore, note, score, terms));
+    this.visitMatches(filter, includeUtility, (note, score, inText) => offerNote(hits, limit, byScore, note, score, inText));
     if (!Number.isFinite(limit)) {
       hits.sort((a, b) => b.score - a.score || (byScore ? b.note.dateMs - a.note.dateMs : b.note.mtime - a.note.mtime));
     }
@@ -1193,7 +1037,7 @@ export class VaultIndexEngine extends Events {
     // every matching note. Apply the result limit only after grouping.
     const byScore = !!filter.query.trim();
     const grouped = new Map<string, SearchCompanyHit>();
-    this.visitMatches(filter, false, (note, score, terms) => {
+    this.visitMatches(filter, false, (note, score, inText = false) => {
       if (!note.companyKey) return;
       let entry = grouped.get(note.companyKey);
       if (!entry) {
@@ -1211,7 +1055,7 @@ export class VaultIndexEngine extends Events {
       }
       if (pos === 3) return;
       if (hits.length === 3) hits.pop();
-      hits.splice(pos, 0, { note, score, snippet: note.stageNote, matchedTerms: terms ?? [] });
+      hits.splice(pos, 0, { note, score, snippet: note.stageNote, inText });
       if (!pos) entry.score = score;
     });
 

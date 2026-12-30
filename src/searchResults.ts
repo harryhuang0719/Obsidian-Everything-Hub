@@ -1,6 +1,6 @@
 import { Modal, Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
-import type { NoteRecord, SearchFilter } from "./types";
+import type { NoteRecord, SearchFilter, SearchNoteHit } from "./types";
 import type { SavedSearch, SearchScope } from "./workspaceMemory";
 import { getStageMeta } from "./types";
 import { workSearch, type WorkHit, type WorkKind } from "./workSearch";
@@ -19,7 +19,7 @@ const icons = { company: "layers", note: "file-text", meeting: "calendar-days", 
 
 interface Routes {
   scope(value: SearchScope): void;
-  note(path: string, newTab: boolean): void;
+  note(hit: SearchNoteHit, newTab: boolean): void;
   project(key: string): void;
   work(hit: WorkHit, newTab: boolean): void;
   paint(parent: HTMLElement, text: string, query: string): void;
@@ -150,7 +150,10 @@ export function renderCombined(host: HTMLElement, count: HTMLElement, plugin: Cd
     const note = hit.note;
     const { row, item } = group(section, "note", note.title,
       [note.company || note.member, note.date || localDay(new Date(note.mtime)), note.rawType].filter(Boolean).join(" · "), note.companyKey);
-    item.addEventListener("click", e => routes.note(note.path, e.metaKey || e.ctrlKey));
+    if (hit.inText) void plugin.engine.loadSnippetForPath(note.path, query).then(said => {
+      if (said && item.isConnected) routes.paint(item.createSpan({ cls: "cdh-match-detail" }), said, query);
+    });
+    item.addEventListener("click", e => routes.note(hit, e.metaKey || e.ctrlKey));
     noteActions(plugin, row, note.path, note.title);
   });
   for (const kind of ["action", "meeting", "file", "person"] as const) add(kind, extra[kind], item => item.title, work);

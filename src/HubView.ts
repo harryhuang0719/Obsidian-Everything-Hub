@@ -1,4 +1,4 @@
-import { FileView, ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { FileView, ItemView, Menu, Notice, OpenViewState, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, clearFilters, hasCriteria, quietProjects, followUpDays } from "./board";
 import { IntakeForm } from "./IntakeModal";
 import { FollowUpView } from "./FollowUpView";
@@ -9,6 +9,7 @@ import { eigenHeadline, eigenUpdates } from "./eigen";
 import { MeetingReviewModal, currentMeeting, owedMeeting, reviewLabel } from "./meetingArchive";
 import type { BoardPosition, BoardPreset, MobilePlace, SearchScope } from "./workspaceMemory";
 import { renderBoardList } from "./portfolioList";
+import { openingAt } from "./textSearch";
 import { kitToggle, renderKitStrip, syncKitButton } from "./projectKit";
 import { renderAgendaWeek } from "./weekAgenda";
 import { addSavedSearches, PersonSources, renderCombined, SEARCH_LABELS } from "./searchResults";
@@ -62,6 +63,7 @@ import {
   SPACE_META,
   SearchFilter,
   SearchCompanyHit,
+  SearchNoteHit,
   SpaceId,
   getBoardStageOrder,
   getStageMeta,
@@ -313,7 +315,7 @@ export class DealHubView extends ItemView {
   private inboxQuery = "";
   private archiveDays = 30;
   private filtersExpanded = false;
-  private searchBodyEnabled = false;
+  private searchBodyEnabled = true;
   private railObserver?: ResizeObserver;
   private railStyles?: MutationObserver;
   private snippets?: IntersectionObserver;
@@ -685,7 +687,6 @@ export class DealHubView extends ItemView {
     if (place.tab === "search" && state.search) {
       this.filter = { ...state.search.filter };
       this.searchScope = state.search.scope ?? (state.search.filter.groupByCompany ? "company" : "note");
-      this.searchBodyEnabled = state.search.filter.includeBody === true;
       this.searchPage = state.search.page;
       this.searchTop = state.search.top;
     }
@@ -1160,7 +1161,7 @@ export class DealHubView extends ItemView {
         this.boardFocus = false;
         this.pendingBoardRestore = false;
         this.filter = { ...INITIAL_SEARCH };
-        this.searchScope = "all"; this.searchPage = 1; this.searchBodyEnabled = false;
+        this.searchScope = "all"; this.searchPage = 1; this.searchBodyEnabled = true;
         this.agendaFocus = undefined; this.actions.filter = "open";
         this.rootEl.empty();
         this.buildShell();
@@ -1893,7 +1894,6 @@ export class DealHubView extends ItemView {
     if (search) add("上次检索", "search", search.filter.query || "恢复检索条件", () => {
       this.filter = { ...search.filter };
       this.searchScope = search.scope ?? (search.filter.groupByCompany ? "company" : "note");
-      this.searchBodyEnabled = search.filter.includeBody === true;
       this.searchPage = search.page;
       this.searchTop = search.top;
       this.switchTab("search");
@@ -3689,7 +3689,7 @@ export class DealHubView extends ItemView {
     const countEl = modeBar.createSpan({ cls: "cdh-results-count", attr: { role: "status" } });
 
     const rightToggles = modeBar.createDiv({ cls: "cdh-toggle-group" });
-    const fullSearch = rightToggles.createEl("button", { cls: "cdh-link-btn", text: "全文搜索", attr: { title: "用 Obsidian 自带的搜索逐字查每篇笔记。「含正文」只看每篇的前一部分" } });
+    const fullSearch = rightToggles.createEl("button", { cls: "cdh-link-btn", text: mobile ? "全文搜索" : "Obsidian 搜索", attr: { title: "带着关键词打开 Obsidian 自带的搜索" } });
     fullSearch.hidden = true;
     fullSearch.addEventListener("click", () => searchVault(this.app, this.filter.query.trim().split(/\s+/)));
     const bodyLabel = rightToggles.createEl("label", { cls: "cdh-checkbox-label" });
@@ -3739,7 +3739,7 @@ export class DealHubView extends ItemView {
       fullSearch.hidden = !documents || !q;
       bodyCheck.disabled = mobile || !documents || !this.plugin.settings.enableFullTextIndex;
       this.filter.includeBody = bodyCheck.checked = !bodyCheck.disabled && this.searchBodyEnabled;
-      bodyLabel.title = bodyCheck.disabled ? "在插件设置中启用按需正文检索" : "加载每篇笔记的前一部分正文，取消勾选可释放索引";
+      bodyLabel.title = bodyCheck.disabled ? "在插件设置中启用按需正文检索" : "取消勾选后只搜名称、标题和属性";
       this.engine.setSearchUsage(this, documents ? q : "", this.filter.includeBody);
       if (q && this.filter.includeBody && this.searchScope !== "all") {
         this.snippets = new IntersectionObserver((entries, observer) => {
@@ -3756,11 +3756,11 @@ export class DealHubView extends ItemView {
         }, { root: this.bodyEl, rootMargin: "150px 0px" });
       }
       const ftTag = !q ? "" : !this.filter.includeBody ? " · 标题与元数据" : this.engine.isFullTextReady
-        ? " · 含正文" : " · 正在加载正文，结果将自动更新";
+        ? " · 含正文" : " · 正在读入正文，结果将自动更新";
       if (this.searchScope !== "company" && this.searchScope !== "note") {
         renderCombined(resultsEl, countEl, this.plugin, this.filter, this.searchScope, {
           scope: selectScope,
-          project: key => this.openCompanyDrawer(key), note: (path, tab) => void this.openNoteFile(path, tab),
+          project: key => this.openCompanyDrawer(key), note: (hit, tab) => void this.openHit(hit, q, tab),
           work: (hit, tab) => this.openWorkHit(hit, tab), paint: highlightText,
           page: this.searchPage, changePage: page => { this.searchPage = page; },
         }, ftTag);
@@ -3858,7 +3858,7 @@ export class DealHubView extends ItemView {
             nRow.title = nh.note.title;
             nRow.addEventListener("click", (e) => {
               e.stopPropagation();
-              this.openNoteFile(nh.note.path, e.metaKey || e.ctrlKey);
+              void this.openHit(nh, q, e.metaKey || e.ctrlKey);
             });
             nRow.createSpan({ text: nh.note.date.slice(2) || "—", cls: "cdh-note-date" });
             nRow.createSpan({
@@ -3894,7 +3894,7 @@ export class DealHubView extends ItemView {
           const n = nh.note;
           const card = resultsEl.createDiv({ cls: "cdh-note-result-card" });
           actionable(card, `打开 ${n.title}`);
-          card.addEventListener("click", (e) => this.openNoteFile(n.path, e.metaKey || e.ctrlKey));
+          card.addEventListener("click", (e) => void this.openHit(nh, q, e.metaKey || e.ctrlKey));
 
           const top = card.createDiv({ cls: "cdh-nr-top" });
           const titleEl = top.createSpan({ cls: "cdh-nr-title" });
@@ -5214,7 +5214,12 @@ export class DealHubView extends ItemView {
     this.switchTab("search");
   }
 
-  private async openNoteFile(path: string, newTab: boolean): Promise<boolean> {
+  /** A note that answers only in its text opens at that place. */
+  private async openHit({ note, inText }: SearchNoteHit, query: string, newTab: boolean): Promise<void> {
+    await this.openNoteFile(note.path, newTab, inText ? await openingAt(this.app, note, query) : undefined);
+  }
+
+  private async openNoteFile(path: string, newTab: boolean, place?: OpenViewState): Promise<boolean> {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) {
       new Notice(`找不到文件：${path}`);
@@ -5223,17 +5228,17 @@ export class DealHubView extends ItemView {
     if (!newTab && this.opening?.file === file) return this.opening.done; // the second half of a double click
     if (mobile) this.rememberMobilePlace();
     else this.captureWorkspace();
-    const opening = this.opening = { file, done: this.openIn(file, newTab) };
+    const opening = this.opening = { file, done: this.openIn(file, newTab, place) };
     const done = await opening.done;
     if (this.opening === opening) this.opening = undefined;
     return done;
   }
 
-  private async openIn(file: TFile, newTab: boolean): Promise<boolean> {
+  private async openIn(file: TFile, newTab: boolean, place?: OpenViewState): Promise<boolean> {
     try {
       if (mobile) await this.plugin.openMobileNote(file, newTab);
-      else if (newTab) await this.app.workspace.getLeaf("tab").openFile(file);
-      else await this.openBeside(file);
+      else if (newTab) await this.app.workspace.getLeaf("tab").openFile(file, place);
+      else await this.openBeside(file, place);
       return true;
     } catch {
       new Notice(`未能打开 ${file.name}，请确认文件已下载。`);
@@ -5249,10 +5254,10 @@ export class DealHubView extends ItemView {
     return leaf.parent !== hub.parent && leaf.getContainer() === this.app.workspace.getMostRecentLeaf()?.getContainer() ? leaf : undefined;
   }
 
-  private async openBeside(file: TFile): Promise<void> {
+  private async openBeside(file: TFile, place?: OpenViewState): Promise<void> {
     const { pane } = this, own = this.ownPane, leaf = own ?? this.app.workspace.getLeaf("split");
     this.pane = undefined; // the host does not hear a second call while a pane is loading
-    await leaf.openFile(file, own && { active: true });
+    await leaf.openFile(file, own ? { active: true, ...place } : place);
     if ((leaf.view as FileView).file === file) this.pane = { leaf: new WeakRef(leaf), parent: leaf.parent, file };
     else if (own) this.pane ??= pane;
     else if (leaf.getViewState().type === "empty") leaf.detach(); // it has opened in another app

@@ -1,13 +1,11 @@
 import esbuild from "esbuild";
 import process from "process";
-import { readFileSync } from "node:fs";
 
 const prod = process.argv[2] === "production";
 
 const context = await esbuild.context({
   entryPoints: ["src/main.ts"],
   bundle: true,
-  banner: { js: `/*! MiniSearch\n${readFileSync(new URL("./node_modules/minisearch/LICENSE.txt", import.meta.url), "utf8")}\n*/` },
   platform: "browser",
   external: [
     "obsidian",

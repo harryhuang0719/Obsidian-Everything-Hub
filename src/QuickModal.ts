@@ -5,13 +5,14 @@ import { BUCKET_META, CompanyEntity, DOC_TYPE_LABELS, NoteRecord, getStageMeta }
 import type { DealHubView } from "./HubView";
 import { watchMobileEditing } from "./mobileEditing";
 import { matchRank, navigateChoices } from "./ui";
+import { openingAt } from "./textSearch";
 import { workSearch, type WorkHit, type WorkKind } from "./workSearch";
 
 const workLabels: Record<WorkKind, string> = { meeting: "会议", action: "行动", file: "附件", person: "人物" };
 
 type QuickItem =
   | { kind: "company"; company: CompanyEntity; score: number }
-  | { kind: "note"; note: NoteRecord; snippet: string; score: number }
+  | { kind: "note"; note: NoteRecord; snippet: string; query: string; score: number }
   | WorkHit;
 
 export class QuickEntityModal extends SuggestModal<QuickItem> {
@@ -82,13 +83,13 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
     const { projects, notes } = engine.searchOverview(baseFilter, false, 12);
     const work = workSearch(this.plugin, baseFilter, 3);
     const groups = [work.action, work.meeting, work.file, work.person];
-    // MiniSearch and metadata scores have different scales. Give each kind
+    // Notes and work have different scales. Give each kind
     // one slot per round without disturbing its own relevance order.
     const items: QuickItem[] = [];
     for (let i = 0; i < 12; i++) {
       const project = projects.items[i], note = notes.items[i];
       if (project) items.push({ kind: "company", company: project.company, score: project.score });
-      if (note && i < 10) items.push({ kind: "note", note: note.note, snippet: note.snippet, score: note.score });
+      if (note && i < 10) items.push({ kind: "note", note: note.note, snippet: note.snippet, query: note.inText ? q : "", score: note.score });
       for (const group of groups) {
         if (group.items[i]) items.push(group.items[i]);
       }
@@ -124,6 +125,9 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
       sub.setText(
         `${n.member} · ${BUCKET_META[n.bucket].shortLabel} · ${n.date || "无日期"}${item.snippet ? ` · ${item.snippet.slice(0, 70)}` : ""}`
       );
+      if (item.query) void this.plugin.engine.loadSnippetForPath(n.path, item.query).then(said => {
+        if (said) sub.setText(`${n.date || "无日期"} · ${said}`);
+      });
     } else {
       const top = el.createDiv({ cls: "cdh-qi-top" });
       top.createSpan({ text: workLabels[item.kind], cls: `cdh-qi-kind is-${item.kind}` });
@@ -147,8 +151,9 @@ export class QuickEntityModal extends SuggestModal<QuickItem> {
     } else if (item.kind === "note") {
       const f = this.app.vault.getAbstractFileByPath(item.note.path);
       if (f instanceof TFile) {
-        if (mobile) await this.plugin.openMobileNote(f, newTab);
-        else await this.app.workspace.getLeaf(newTab ? "tab" : false).openFile(f);
+        if (mobile) { await this.plugin.openMobileNote(f, newTab); return; }
+        const place = item.query ? await openingAt(this.app, item.note, item.query) : undefined;
+        await this.app.workspace.getLeaf(newTab ? "tab" : false).openFile(f, place);
       }
     } else {
       const view = await this.plugin.activateHubView();

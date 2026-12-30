@@ -1477,13 +1477,14 @@ class CdhDealHubSettingTab extends PluginSettingTab {
       );
 
     if (!mobile) new Setting(containerEl)
-      .setName("启用按需正文检索")
-      .setDesc("输入关键词后才分批读取笔记开头。清空关键词、退出最后一个检索窗口或闲置 3 分钟会释放索引。")
+      .setName("搜索正文")
+      .setDesc("输入关键词后把所有笔记读入内存，每个字都能搜到。3 分钟没人搜索就释放。关闭后只搜名称、标题和属性。")
       .addToggle((t) =>
         t.setValue(this.plugin.settings.enableFullTextIndex).onChange(async (v) => {
           this.plugin.settings.enableFullTextIndex = v;
           await this.plugin.saveSettings();
-          await this.plugin.reindexAll();
+          if (!v) this.plugin.engine.forgetTexts();
+          this.plugin.engine.trigger("search-ready"); // an open search asks again
         })
       );
 

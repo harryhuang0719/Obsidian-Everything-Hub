@@ -2199,7 +2199,7 @@ test("overview matches aliases without inventing evidence, limits hits but not c
   const first = project("松林", ["研究/交付.md", "研究/验证.md"]), second = project("小溪", ["研究/验证记录.md"]);
   first.aliases = ["Pine Labs"]; second.aliases = [];
   const engine = new api.VaultIndexEngine(app);
-  engine.getSearchIndex = () => assert.fail("mobile queries must not allocate a full-text index");
+  engine.readTexts = () => assert.fail("a phone must not read the notes for a search");
   for (const p of [first, second]) {
     engine.companiesByKey.set(p.key, p);
     for (const note of p.notes) engine.notesByPath.set(note.path, note);

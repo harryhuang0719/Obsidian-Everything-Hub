@@ -10,7 +10,7 @@
 
 Hub 把现有 Markdown 笔记、附件、会议和行动按项目串起来。继续使用 Obsidian 原生编辑器，无需先整理目录，也不需要 AI 账户。下方均为虚构项目的界面演示。
 
-**v3.7.1** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.7.1) · [English quick start](#english-quick-start)
+**v3.8.0** · macOS、Windows、iPhone、iPad · [可编辑演示文稿 PPTX](https://harryhuang0719.github.io/Obsidian-Everything-Hub/Everything-Hub.pptx) · [发行说明与 SHA256SUMS](https://github.com/harryhuang0719/Obsidian-Everything-Hub/releases/tag/3.7.1) · [English quick start](#english-quick-start)
 
 ## 快速安装
 
@@ -105,7 +105,7 @@ suppliers: [远岸材料]
 
 ### 核对原文，不用把笔记搬进另一套系统
 
-从档案选出最多 8 份常用资料，带到会议简报。在关系图里点「找路径」，沿当前图中真实的笔记内链查来源；属性或同属一个项目不算引用。两篇笔记可并排对照、按标题定位和查找正文。桌面支持按需正文索引，移动端检索只扫元数据。
+从档案选出最多 8 份常用资料，带到会议简报。在关系图里点「找路径」，沿当前图中真实的笔记内链查来源；属性或同属一个项目不算引用。两篇笔记可并排对照、按标题定位和查找正文。电脑上的搜索会查每篇笔记的全文，直接显示命中的那句话；手机和平板只查名称、标题和属性。
 
 [![两篇笔记中的交付日期：一边是工厂发货，一边是客户验收](docs/showcase/compare.webp)](docs/USAGE.md#摘录和双篇对照)
 
@@ -157,4 +157,4 @@ npm run build
 npm test
 ```
 
-插件运行只需 `main.js`、`manifest.json` 和 `styles.css`。[MIT](LICENSE) · MiniSearch 许可保留在构建产物中 · [演示截图图标许可](docs/showcase/LUCIDE-LICENSE.txt)
+插件运行只需 `main.js`、`manifest.json` 和 `styles.css`。[MIT](LICENSE) · [演示截图图标许可](docs/showcase/LUCIDE-LICENSE.txt)

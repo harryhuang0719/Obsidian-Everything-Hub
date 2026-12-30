@@ -1839,12 +1839,20 @@ export class DealHubView extends ItemView {
     if (!state.favorites.length && !state.edited.length && !state.views.length && !state.recent.length && !state.search && !state.searches.length && !state.board && !work.scenes.last && !work.scenes.items.length) return;
     bar.createSpan({ cls: "cdh-resume-label", text: "继续工作" });
     const list = bar.createDiv({ cls: "cdh-resume-list" });
-    const add = (label: string, icon: string, title: string, run: () => void) => {
+    const add = (label: string, icon: string, title: string, run: () => void, stage?: string) => {
       const button = list.createEl("button", { cls: "cdh-resume-btn", attr: { title } });
       addSvgIcon(button, icon, "cdh-xs-svg");
-      button.createSpan({ text: label });
+      button.createSpan({ cls: "cdh-resume-name", text: label });
+      if (stage) button.createSpan({ cls: "cdh-resume-stage", text: stage });
       button.addEventListener("click", run);
     };
+    const mode = this.plugin.getVaultMode(), projects = state.recent.filter(entry => entry.kind === "project" && this.engine.getCompany(entry.id));
+    const project = (id: string) => {
+      const company = this.engine.getCompany(id)!;
+      add(company.name, "folder-open", `打开档案：${company.name}`, () => this.openCompanyDrawer(id), getStageMeta(mode, this.plugin.getEffectiveStage(company)).shortLabel);
+    };
+    const first = projects.slice(0, 4);
+    for (const { id } of first) project(id);
     const scenes = work.scenes;
     if (scenes.items.length || scenes.last) {
       add("工作现场", "compass", "管理本机工作现场", () => this.navigate());
@@ -1885,10 +1893,8 @@ export class DealHubView extends ItemView {
       this.switchTab("search");
     });
     for (const entry of work.state.recent) {
-      if (entry.kind === "project") {
-        const comp = this.engine.getCompany(entry.id);
-        if (comp) add(comp.name, "folder-open", `打开档案：${comp.name}`, () => this.openCompanyDrawer(entry.id));
-      } else noteButton(entry.id, "file-text");
+      if (entry.kind !== "project") noteButton(entry.id, "file-text");
+      else if (projects.includes(entry) && !first.includes(entry)) project(entry.id);
     }
     if (search || work.state.recent.length || work.state.edited.length || scenes.last) {
       const clear = list.createEl("button", { cls: "cdh-link-btn cdh-clear-recents", text: "清除记录", attr: { title: "清除最近项目、检索、编辑记录和上次现场，保留具名现场与常用" } });

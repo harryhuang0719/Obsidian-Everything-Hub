@@ -289,6 +289,81 @@ test("a row that could only be looked at is not ticked by itself when its note g
   assert.deepEqual([w.box("王总交流").checked, w.box("内部例会").checked, text(w.go())], [false, true, before]);
 });
 
+test("the tick of a project is for the files that were listed, and does not go over to later ones", async t => {
+  const w = await sheet(t), name = "海若机器人", add = (path, days = 0) => w.emit("create", w.put(`Active Deals/${name}/${path}`, { mtime: Date.now() - days * DAY, fields: { project: name } }));
+  add("报价.md", 1);
+  await settle();
+  await w.start();
+  const look = async () => { button(w.row("北辰光电交流"), "核对").click(); await settle(); w.screen.modals.at(-1).close(); await wait(20); };
+  assert.equal(w.box(name).checked, true);
+  await look();
+  assert.equal(w.box(name).checked, true, "nothing new");
+  add("新合同.md");
+  await settle();
+  await look();
+  assert.equal(w.box(name).checked, false);
+  assert.match(text(w.row(name)), /有新变化/);
+  w.go().click();
+  await settle();
+  assert.equal(w.hub.activity.changes.get(w.key(name)).length, 3, "nothing of it was marked as read");
+  button(w.top(), "看余下").click();
+  w.box(name).click();
+  assert.equal(w.box(name).checked, true, "a new look, a new tick");
+  w.go().click();
+  await settle();
+  assert.equal(w.hub.activity.changes.has(w.key(name)), false);
+});
+
+test("a file that turns out to belong to another project is new there", async t => {
+  const w = await sheet(t), path = "Active Deals/海若机器人/报价.md", put = fields => w.put(path, { mtime: Date.now() - Date.now() % DAY - DAY, fields });
+  w.emit("create", put({ project: "海若机器人" }));
+  await settle();
+  await w.start();
+  w.box("海若机器人").click();
+  w.emit("create", put({ project: "海若机器人", hub_project: "北辰光电" }));
+  await settle();
+  assert.ok(w.hub.activity.changes.get(w.key("北辰光电")).some(item => item.path === path), "it is there now");
+  button(w.row("北辰光电交流"), "核对").click();
+  w.screen.modals.at(-1).close();
+  await wait(20);
+  const row = [...w.top().querySelectorAll(".cdh-clear-row")].find(el => /^北辰光电.*新增/.test(text(el)));
+  assert.equal(row.querySelector("input[type=checkbox]").checked, false);
+  assert.match(text(row), /有新变化.*报价/);
+});
+
+test("a tick stays when a file of the project was read in the meantime", async t => {
+  const w = await sheet(t), name = "海若机器人", file = w.put(`Active Deals/${name}/报价.md`, { mtime: Date.now() - DAY, fields: { project: name } });
+  w.emit("create", file);
+  await settle();
+  await w.start();
+  w.hub.activity.readAll([{ key: w.key(name), path: file.path, mtime: file.stat.mtime }], k => w.hub.engine.getCompany(k));
+  button(w.row("北辰光电交流"), "核对").click();
+  w.screen.modals.at(-1).close();
+  await wait(20);
+  assert.equal(w.box(name).checked, true);
+  assert.doesNotMatch(text(w.row(name)), /有新变化/);
+});
+
+test("all files of a project can be read in the list before they are marked as read", async t => {
+  const names = ["报价", "合同", "样机", "周报"], name = "海若机器人";
+  const w = await sheet(t, { notes: Object.fromEntries(names.map((title, i) => [`Active Deals/${name}/${title}.md`, { fields: { project: name }, mtime: Date.now() - (i + 3) * DAY / 2, unseen: true }])) });
+  await w.start();
+  const all = () => w.row(name).querySelector(".cdh-clear-more"), items = () => [...w.top().querySelectorAll(".cdh-clear-items > *")].map(text);
+  assert.equal(text(all()), "全部 5 条");
+  assert.deepEqual([all().getAttribute("aria-expanded"), items()], ["false", []]);
+  assert.equal(w.row("北辰光电").querySelector(".cdh-clear-more"), null, "one file is on the row already");
+  all().click();
+  assert.equal(items().length, 5);
+  for (const title of [...names, "参数"]) assert.ok(items().some(item => item.includes(title)), title);
+  assert.equal(w.box(name).checked, true, "looking does not change the tick");
+  button(w.row("北辰光电交流"), "核对").click();
+  w.screen.modals.at(-1).close();
+  await wait(20);
+  assert.deepEqual([all().getAttribute("aria-expanded"), items().length], ["true", 5], "it is still open after another window");
+  all().click();
+  assert.deepEqual(items(), []);
+});
+
 test("notes that arrive in the meantime do not move the list under the pointer, with or without a calendar", async t => {
   const followUps = { 北辰光电: [task("late", dayFrom(-2)), task("today", dayFrom(0))] };
   for (const options of [{}, { stored: { "cdh-deal-hub:calendar-permissions": null } },

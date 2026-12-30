@@ -5,8 +5,10 @@ import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import { availableMeetingNote, chooseMeetingProject, currentMeeting, meetingProject, MeetingReviewModal, pendingMeeting, renderDecidedIn, reviewLabel, vaultName } from "./meetingArchive";
 import { watchMobileEditing } from "./mobileEditing";
+import { draftProject } from "./projectNotes";
 import type { AttachmentRecord, CompanyEntity, NoteRecord } from "./types";
 import { localDay, renderBatch } from "./ui";
+import { nameInFull } from "./minutesRules";
 import { compareActions, dueLabel, type FollowUp } from "./workflow";
 import { actionStateLabels } from "./dayPlan";
 import { noteActions, searchVault } from "./navigation";
@@ -200,7 +202,16 @@ class MeetingBriefModal extends Modal {
       project.createDiv({ cls: "cdh-fb-title", text: this.choice === "" ? "选择项目" : binding ? "已关联的项目暂不可用" : "待关联项目" });
       if (assignable) {
         project.createDiv({ cls: "cdh-muted-text", text: "按名称或别名搜索。选中后可查看资料，确认后才记住归属。" });
-        chooseMeetingProject(project, plugin.engine, choose);
+        // Only a name to look for. The project is whatever the reader chooses or makes.
+        const open = event.isWorkMeeting && review?.state !== "linked" && review?.state !== "skipped" && !elsewhere && !binding;
+        const [name = ""] = this.choice === "" ? [] : plugin.meetings.strangers(event, plugin.engine, plugin.profile.members);
+        chooseMeetingProject(project, plugin.engine, choose, open ? { name, full: nameInFull(event.summary, name),
+          draft: name => draftProject(plugin.profile, name), run: name => {
+            const current = latest();
+            if (!current) return;
+            this.close();
+            plugin.startProject(name, { kind: "meeting", date: current.dateStr, meeting: current });
+          } } : undefined);
         if (this.choice === "") project.createEl("button", { cls: "cdh-ghost-btn", text: "取消更换" }).addEventListener("click", () => choose());
         else if (binding) project.createEl("button", { cls: "cdh-ghost-btn", text: "移除失效关联" }).addEventListener("click", () => save(undefined, binding.scope));
       }

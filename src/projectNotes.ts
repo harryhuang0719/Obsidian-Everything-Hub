@@ -1,6 +1,6 @@
 import { TFolder, type App, type TFile } from "obsidian";
 import type { CalendarEventItem } from "./calendarService";
-import { detectBucket, detectSpace, extractCompany, shouldIgnorePath } from "./normalizer";
+import { cleanCompanyDisplay, detectBucket, detectSpace, extractCompany, makeCompanyKey, shouldIgnorePath } from "./normalizer";
 import { assertTemplateCurrent, fillTemplate, isNoteTemplate, readNoteTemplate, type NoteTemplate } from "./noteTemplates";
 import { portableName } from "./runtime";
 import type { BucketId, CompanyEntity } from "./types";
@@ -55,6 +55,25 @@ function writableFolder(app: App, folder: string, profile: VaultProfile): boolea
 function belongsTo(project: CompanyEntity, path: string, profile: VaultProfile): boolean {
   const attribution = extractCompany(path, detectBucket(path), detectSpace(path), { project: project.name }, [], profile);
   return attribution.companyKey === project.key;
+}
+
+/** A project without a note exists only in the form that writes its first one. Its name is what its folder can be called. Nothing if the index would not
+ * take that for a project, or if a team vault, of which this device knows whose folder to use, has not arrived completely. */
+export function draftProject(profile: VaultProfile, raw: string, sector = "Others", subsector = ""): CompanyEntity | undefined {
+  const typed = raw.length > 80 || /[\x00-\x1f]/.test(raw) || (!profile.team && !profile.personal && profile.preferredOwner) ? "" : cleanCompanyDisplay(raw);
+  const name = typed && profile.canonicalCompany(portableName(typed)), key = makeCompanyKey(name);
+  if (key.length < 2) return;
+  return { key, name, aliases: [], primaryBucket: "pipeline", buckets: ["pipeline"], primarySpace: "Deals", spaces: ["Deals"], members: [], sector, subsector,
+    noteCount: 0, attachmentCount: 0, latestDate: "", latestDateMs: 0, earliestDate: "", stageNote: "", hasConflict: false, isCrossMember: false, needsReviewCount: 0, notes: [], attachments: [] };
+}
+
+const pipelineRoot = (profile: VaultProfile) => profile.team ? `${profile.ownerRoot}/${BUCKETS.pipeline[0]}` : BUCKETS.pipeline[1];
+
+/** The finer sectors this vault has folders for. */
+export function subsectors(app: App, profile: VaultProfile, sector: string): string[] {
+  const path = `${pipelineRoot(profile)}/${portableName(sector)}`, folder = app.vault.getAbstractFileByPath(path);
+  return folder instanceof TFolder ? folder.children.filter(item => item instanceof TFolder && !/^(?:[【_]|访谈|file|image)/i.test(item.name) && writableFolder(app, `${path}/${item.name}`, profile))
+    .map(item => item.name).sort() : [];
 }
 
 /** Only already indexed directories of this project, or a single proposed

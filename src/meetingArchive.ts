@@ -5,9 +5,10 @@ import type { CalendarEventItem } from "./calendarService";
 import type CdhDealHubPlugin from "./main";
 import type { VaultIndexEngine } from "./indexEngine";
 import type { CompanyEntity, NoteRecord } from "./types";
+import { cleanCompanyDisplay, makeCompanyKey } from "./normalizer";
 import { localDay } from "./ui";
 import { watchMobileEditing } from "./mobileEditing";
-import { mobile } from "./runtime";
+import { mobile, portableName } from "./runtime";
 import { nextDay } from "./workflow";
 
 export { availableMeetingNote, suggestMinutes } from "./minutesRules";
@@ -275,17 +276,18 @@ export function meetingProject(engine: VaultIndexEngine, event: CalendarEventIte
 }
 
 /** Keep the selection local to the dialog. Never edit the occurrence or the project index. */
-export function chooseMeetingProject(host: HTMLElement, engine: VaultIndexEngine, choose: (key: string) => void) {
+export function chooseMeetingProject(host: HTMLElement, engine: VaultIndexEngine, choose: (key: string) => void, start?: { name: string; full: string; draft(name: string): CompanyEntity | undefined; run(name: string): void }) {
   const query = host.createEl("input", { cls: "cdh-text-input", type: "search", placeholder: "按项目名或别名查找",
     attr: { "aria-label": "查找项目" } });
   const list = host.createDiv({ cls: "cdh-meeting-results" });
-  const render = () => {
+  const render = (typed = true) => {
     list.empty();
     const term = query.value.normalize("NFKC").trim().toLowerCase();
     if (!term) return;
-    const matches = (s: string) => s.normalize("NFKC").toLowerCase().includes(term);
+    const matches = (s: string) => s.normalize("NFKC").toLowerCase().includes(term), name = cleanCompanyDisplay(typed || !start ? query.value : start.full);
+    const draft = start?.draft(name), same = new Set([name, portableName(name), draft?.name ?? name].map(makeCompanyKey));
     for (const company of engine.getAllCompanies()) {
-      if (!matches(company.name) && !matches(company.key) && !company.aliases.some(matches)) continue;
+      if (!same.has(company.key) && !matches(company.name) && !matches(company.key) && !company.aliases.some(matches)) continue;
       const button = list.createEl("button", { cls: "cdh-meeting-choice", text: company.name });
       button.addEventListener("click", () => {
         if (engine.getCompany(company.key)?.name !== company.name) { render(); return; }
@@ -294,8 +296,11 @@ export function chooseMeetingProject(host: HTMLElement, engine: VaultIndexEngine
       if (list.childElementCount === 8) break;
     }
     if (!list.childElementCount) list.createDiv({ cls: "cdh-muted-text", text: "未找到项目，请尝试其他名称。" });
+    if (draft && ![...same].some(key => engine.getCompany(key))) list.createEl("button", { cls: "cdh-cc-btn cdh-new-project", text: `新建项目「${draft.name}」，写第一篇纪要`, attr: { "aria-haspopup": "dialog" } })
+      .addEventListener("click", () => start!.run(draft.name));
   };
-  query.addEventListener("input", render);
+  query.addEventListener("input", () => render());
+  if (start?.name) { query.value = start.name; render(false); }
   return query;
 }
 

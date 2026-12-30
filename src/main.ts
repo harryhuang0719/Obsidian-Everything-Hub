@@ -15,7 +15,7 @@ import { AssignNoteModal } from "./AssignNoteModal";
 import { canAssignNote } from "./noteAssignment";
 import { RelationshipModal, type GraphPlace } from "./RelationshipModal";
 import { focusProjectEditor } from "./projectDesk";
-import type { ProjectNoteSeed } from "./projectNotes";
+import { draftProject, type ProjectNoteSeed } from "./projectNotes";
 import { macCalendar, mobile, NOTIFICATION_PRIVACY, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut, uniqueId } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
 import { notePlace } from "./otherVaults";
@@ -820,6 +820,13 @@ export default class CdhDealHubPlugin extends Plugin {
     }).open();
   }
 
+  /** Something has arrived that is not in the index yet. */
+  public get behind(): boolean { return !!(this.rebuilding || this.flushing || this.flushTimer !== null); }
+  /** Give the index a moment to take in what has arrived. */
+  public async caughtUp(limit = 5000): Promise<void> {
+    for (const end = Date.now() + limit; !this.closed && this.behind && Date.now() < end;) await new Promise(done => window.setTimeout(done, 50));
+  }
+
   public reindexAll(): Promise<void> {
     if (this.rebuilding) return this.rebuilding;
     const start = async () => {
@@ -926,6 +933,14 @@ export default class CdhDealHubPlugin extends Plugin {
       return;
     }
     new ProjectNoteModal(this, project, seed).open();
+  }
+
+  /** The first note of a company makes it a project. Until it is written there is none. */
+  public startProject(name: string, seed: ProjectNoteSeed): void {
+    const draft = draftProject(this.profile, name);
+    if (this.closed || !this.engine.isMetadataReady || !draft) { new Notice("暂时不能新建项目，请等待索引更新后再试。"); return; }
+    if (this.engine.getCompany(draft.key)) this.newProjectNote(draft.key, seed);
+    else new ProjectNoteModal(this, draft, seed, true).open();
   }
 
   public async openProjectEditor(file: TFile, key: string, cursor: number): Promise<void> {

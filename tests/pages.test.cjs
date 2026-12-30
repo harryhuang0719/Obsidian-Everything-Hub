@@ -274,7 +274,7 @@ test("the brief of a meeting without a project looks up in the whole vault whom 
   other.close();
   const modal = brief("极昼科技老股沟通");
   assert.match(text(modal.modalEl.querySelector(".cdh-meeting-lookup")), /全库/);
-  button(modal.modalEl, "极昼").click();
+  button(modal.modalEl.querySelector(".cdh-meeting-lookup"), "极昼").click();
   assert.deepEqual([asked, w.screen.modals.length], [['"极昼"'], 0]);
 });
 
@@ -296,4 +296,31 @@ test("what is typed on the search page can be looked up in every note in full", 
     assert.match(w.api.notices.pop(), /「搜索」.*核心插件/);
   }
   assert.equal(asked.length, 1);
+});
+
+test("with nothing to do today the action block is one line", async t => {
+  const block = w => w.root.querySelector(".cdh-today-due");
+  const idle = await desk(t, { ui: true, followUps: { 北辰光电: [task("next", dayFrom(3))] } });
+  idle.root = await idle.open("today");
+  assert.equal(block(idle).childElementCount, 1);
+  assert.match(text(block(idle)), /今日重点.*全部行动 1.*选重点.*行动/);
+  button(block(idle), "全部行动").click();
+  assert.equal(idle.view.activeTab, "agenda");
+  const busy = await desk(t, { ui: true });
+  busy.root = await busy.open("today");
+  assert.ok(block(busy).childElementCount > 1);
+  assert.match(text(block(busy)), /事项 late/);
+});
+
+test("the last projects come first in the row of recent work, with their stage", async t => {
+  const w = await desk(t, { ui: true }), key = w.key("海若机器人"), other = w.key("北辰光电");
+  w.root = await w.open("today");
+  for (const id of [other, key]) { w.view.openCompanyDrawer(id); w.view.closeCompanyDrawer?.(); }
+  w.view.switchTab("board");
+  w.view.switchTab("today");
+  const row = [...w.root.querySelectorAll(".cdh-resume-btn")], stage = w.hub.getEffectiveStage(w.hub.engine.getCompany(key));
+  assert.match(text(row[0]), /^海若机器人/);
+  assert.match(text(row[1]), /^北辰光电/);
+  assert.deepEqual([stage, text(row[0].querySelector(".cdh-resume-stage"))], ["active", "CDH重点"]);
+  assert.equal(row.filter(el => text(el).startsWith("海若机器人")).length, 1, "each project once");
 });

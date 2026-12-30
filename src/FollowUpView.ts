@@ -567,13 +567,17 @@ export class FollowUpView {
       attr: { "aria-haspopup": "dialog", "aria-label": "选择或调整今日重点" } });
     adjust.addEventListener("click", () => new DailyFocus(this.plugin).open());
     this.addAction(head);
-    if (!today.focus.length) {
-      const carry = this.plugin.work.plan.yesterday(localDay());
+    const carry = today.focus.length ? [] : this.plugin.work.plan.yesterday(localDay());
+    // With nothing to do the block is one line, and what comes after it moves up.
+    const idle = !today.focus.length && !carry.length && !today.waiting && !today.decision && !today.remaining;
+    parent.toggleClass("is-idle", idle);
+    if (!today.focus.length && !idle) {
       const msg = carry.length ? "昨天的重点可在「选重点」中续选。" : `最多选 ${FOCUS_LIMIT} 件项目或行动，不改到期日。`;
       parent.createDiv({ cls: "cdh-focus-guide", text: msg });
     }
     today.focus.forEach((group, index) => this.renderGroup(parent, group, meeting, index + 1));
-    const shortcuts = parent.createDiv({ cls: "cdh-day-shortcuts" });
+    const shortcuts = (idle ? head : parent).createDiv({ cls: "cdh-day-shortcuts" });
+    if (idle) adjust.before(shortcuts);
     const shortcut = (label: string, filter: ActionFilter) => {
       shortcuts.createEl("button", { text: label, cls: "cdh-link-btn", attr: { "data-filter": filter } })
         .addEventListener("click", () => this.openAgenda(filter));

@@ -11,7 +11,7 @@ import type { MeetingPlan } from "./minutesRules";
 import { mobile } from "./runtime";
 import type { NoteRecord } from "./types";
 import { localDay } from "./ui";
-import { changeSummary, dueLabel } from "./workflow";
+import { changeSummary, dueLabel, type ProjectChange } from "./workflow";
 
 const SHORT = 6;
 const MISSING = "会议 · 没有纪要", FRESH = "会议 · 刚结束";
@@ -20,13 +20,16 @@ const READ_LIMIT = 1500;
 
 /** Without `on` the row can only be looked at: it needs a decision of its own.
  * `tick` is what a tick here is about. A meeting with another note, or a file that is no longer empty, is another question. */
-interface Row { id: string; tick?: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem; twin?: NoteRecord }
+interface Row { id: string; tick?: string; title: string; meta: string; on?: boolean; review?: CalendarEventItem; twin?: NoteRecord; items?: readonly ProjectChange[] }
 const tickOf = ({ id, tick = id }: Row) => tick;
 /** What the ticks of a group mean, where there are two ways. */
 interface Mode { label: string; options: readonly (readonly [value: boolean, text: string])[]; value: boolean; set(value: boolean): void }
 interface Group { name: string; unit: string; rows: Row[]; hint?: string; mode?: Mode; copies?: boolean }
 interface Choice extends ClearChoice { handover: readonly PendingInboxItem[] }
 
+/** The files of a project that fit on its row. */
+const SHOWN = 2;
+const versionOf = (key: string, { path, mtime }: ProjectChange) => `${key}:${path}@${mtime}`;
 const line = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
 
 /** What can take the keyboard without risk: the next press of Enter must not send, write or undo anything. */
@@ -65,6 +68,8 @@ export class ClearSheet extends Modal {
   private empty: NoBody = () => undefined;
   private filed: ReadonlyMap<string, string> = new Map();
   private twins: ReadonlyMap<string, Twin> = new Map();
+  /** The files of the projects in the first complete list. Its ticks are for these. */
+  private listed?: ReadonlySet<string>;
   private readonly picks = new Map<string, boolean>();
   private readonly opened = new Set<string>();
   private later = false;
@@ -155,8 +160,11 @@ export class ClearSheet extends Modal {
       return { ...row, on: true, meta: line(when, action === "link" ? `关联《${engine.getNote(path!)?.title ?? path}》` : "设为无需归档", reason) };
     });
     const without = { unit: "场", hint: "勾选后设为无需归档，来了纪要会再提示" };
-    const projects = list.projects.map(({ company, items }): Row => ({ id: `p:${company.key}`, title: company.name, on: true,
-      meta: line(changeSummary(items, profile.owner), items.slice(0, 2).map(item => item.label).join("、")) }));
+    const projects = list.projects.map(({ company, items }): Row => {
+      const id = `p:${company.key}`, late = this.listed ? items.map(item => versionOf(company.key, item)).filter(version => !this.listed!.has(version)) : [];
+      return { id, tick: late.length ? `${id}:${late.sort().join("|")}` : id, title: company.name, on: true, items,
+        meta: line(late.length > 0 && "有新变化，请再看一眼", changeSummary(items, profile.owner), items.slice(0, SHOWN).map(item => item.label).join("、")) };
+    });
     const files = list.inbox.map((item): Row => {
       const { path, name, mtime } = item, reason = empty(item) ?? filed.get(path), same = reason ? undefined : twins.get(path);
       return { id: `i:${path}`, tick: reason ? `done:${path}` : same && `twin:${path}:${same.notes[0].path}`, title: name, on: !!reason, twin: same?.notes[0],
@@ -192,7 +200,10 @@ export class ClearSheet extends Modal {
     if (note.length) root.createDiv({ cls: "cdh-clear-note", text: note.join(" · "), attr: { role: "status" } });
     if (!this.plugin.engine.isMetadataReady) { root.createDiv({ cls: "cdh-empty-small", text: "正在读取库内索引，完成后自动显示。" }); return; }
     const groups = this.groups().filter(group => group.rows.length);
-    if (!this.busy && this.list.unread !== READING) this.first ??= new Set(groups.flatMap(group => group.rows.filter(row => row.on).map(tickOf)));
+    if (!this.busy && this.list.unread !== READING) {
+      this.first ??= new Set(groups.flatMap(group => group.rows.filter(row => row.on).map(tickOf)));
+      this.listed ??= new Set(this.list.projects.flatMap(({ company, items }) => items.map(item => versionOf(company.key, item))));
+    }
     if (groups.length) {
       const list = root.createDiv({ cls: "cdh-clear-list" });
       const footer = root.createDiv({ cls: "cdh-clear-footer" });
@@ -276,7 +287,8 @@ export class ClearSheet extends Modal {
       const info = body.createSpan({ cls: "cdh-clear-info" });
       info.createSpan({ cls: "cdh-clear-title", text: row.title });
       info.createSpan({ cls: "cdh-muted-text", text: row.meta });
-      const { review, twin } = row;
+      const { review, twin, items } = row;
+      if (items && items.length > SHOWN) this.drawItems(item, row.id, row.title, items);
       if (twin) item.createEl("button", { cls: "cdh-cc-btn", text: "对照", attr: { "aria-haspopup": "dialog", "aria-label": `对照纪要：${row.title}`, "data-at": `look:${row.id}` } })
         .addEventListener("click", () => this.compare(row.id.slice(2), twin));
       if (!review) return;
@@ -292,10 +304,25 @@ export class ClearSheet extends Modal {
         more.remove();
         rows.slice(short).forEach(show);
         update();
-        list.children[short].querySelector<HTMLElement>("input,button")?.focus({ preventScroll: true });
+        list.querySelectorAll(".cdh-clear-row")[short].querySelector<HTMLElement>("input,button")?.focus({ preventScroll: true });
       });
     }
     update();
+  }
+
+  /** What a tick on a project is about, one line for each file. */
+  private drawItems(row: HTMLElement, id: string, title: string, items: readonly ProjectChange[]): void {
+    const key = `items:${id}`, button = row.createEl("button", { cls: "cdh-link-btn cdh-clear-more", text: `全部 ${items.length} 条`, attr: { "aria-label": `查看「${title}」的全部 ${items.length} 条动态`, "data-at": key } });
+    const list = row.parentElement!.createDiv({ cls: "cdh-clear-items" });
+    const show = () => {
+      const open = this.opened.has(key);
+      button.setAttribute("aria-expanded", String(open));
+      list.hidden = !open;
+      list.empty();
+      if (open) for (const { path, label, mtime } of items) list.createDiv({ text: `${localDay(new Date(mtime)).slice(5)} · ${label}`, attr: { title: path } });
+    };
+    button.addEventListener("click", () => { if (!this.opened.delete(key)) this.opened.add(key); show(); });
+    show();
   }
 
   /** The waiting file next to the note of that day, or the note alone if the file cannot be read here. */

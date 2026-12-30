@@ -19,7 +19,7 @@ const MONEY = "投资|基金|资本";
 /** What one does with a company. Where such a word stands, the company is named in front of it or behind it. */
 const VISIT = "[来到回]访(?!谈)|拜会|走访|参观|考察|调研|会面|见面|约[见谈]|会谈|座谈|面谈|洽谈|对接|尽调|访厂|开会|汇报|一行|吃饭|饭局|聚餐|[早午晚][餐饭]|投决(?:会议?)?|立项(?:会议?)?|过会|董事会议?|股东会议?|股东大会|第?[一二三四五两首初再多]次(?![元方性])";
 /** Words that say what kind of meeting it is, not with whom. */
-const KIND = `${VISIT}|来公司|讨论|介绍|工厂|现场|内部|团队|合作|出差|例会|周会|月会|晨会|早会|年会|晚宴|咖啡|评审(?:会议?)?|预审(?:会议?)?|论坛|峰会|展会|发布会|启动会议?|说明会|研讨(?:会议?)?|视频(?:会议?)?|腾讯会议|飞书|钉钉|培训|面试|三方|供应商|后续|跟进|进展|更新|计划|方案|情况|安排|关于|召开|通知|邀请函?|新一轮|天使轮|(?:\\bpre-?)?[a-z]\\+*轮|\\b(?:weekly|monthly|daily|sync|catch|up|catchup|review|update|intro|introduction|discussion|lunch|dinner|breakfast|coffee|follow|kickoff|demo|team|project|internal|online|offline|with|and|the|spa|ts|nda|dd|fa|ipo)\\b`;
+const KIND = `${VISIT}|来公司|讨论|介绍|工厂|现场|内部|团队|合作|出差|例会|周会|月会|[周月季年]报|晨会|早会|年会|晚宴|咖啡|评审(?:会议?)?|预审(?:会议?)?|论坛|峰会|展会|发布会|启动会议?|说明会|研讨(?:会议?)?|视频(?:会议?)?|腾讯会议|飞书|钉钉|培训|面试|三方|供应商|后续|跟进|进展|更新|计划|方案|情况|安排|关于|召开|通知|邀请函?|新一轮|天使轮|(?:\\bpre-?)?[a-z]\\+*轮|\\b(?:weekly|monthly|daily|sync|catch|up|catchup|review|update|intro|introduction|discussion|lunch|dinner|breakfast|coffee|follow|kickoff|demo|team|project|internal|online|offline|with|and|the|spa|ts|nda|dd|fa|ipo)\\b`;
 const GENERIC = new RegExp(`${TALK}|${MONEY}`, "g"), TALKS = new RegExp(TALK, "g"), APART = new RegExp(`${VISIT}|${TALK}`, "g"), MET = new RegExp(`${VISIT}|${TALK}|${MONEY}`, "g"), LOOSE = new RegExp(`${KIND}|${TALK}`, "giu");
 /** The words come first: only then does it show where a time or a form of address ends. One can stand before the other, so the last goes first. */
 function without(title: string, words: RegExp, gap = " "): string {
@@ -145,6 +145,13 @@ export function titleNames(title: string, common: Common = () => false): string[
     }
   }
   return [...new Set([...found, ...short])].slice(0, 3);
+}
+
+/** The same name with the trade that stands behind it in the title: 青黛 finds more, 青黛材料 is what the company is called. */
+export function nameInFull(title: string, name: string): string {
+  const start = fold(name);
+  for (const word of without(fold(title), LOOSE, " | ").match(/\p{Script=Han}{2,}/gu) ?? []) for (const part of parted(word)) if (part.startsWith(start)) return part;
+  return name;
 }
 
 /** Only offer evidence. Neither an inferred project nor a matching date constitutes confirmation.

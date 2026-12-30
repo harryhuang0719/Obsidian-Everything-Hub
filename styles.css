@@ -405,8 +405,9 @@
 .cdh-resume-list { flex: 1; overflow-x: auto; scrollbar-width: thin; }
 .cdh-resume-label { flex: none; color: var(--cdh-ink-2); font-size: 12.5px; font-weight: 600; margin-right: 6px; }
 .cdh-hub-container button.cdh-resume-btn { --btn-ink: var(--cdh-ink-1); padding: 4px 8px; max-width: 230px; }
+.cdh-resume-stage { flex: none; color: var(--cdh-ink-3); font-size: 12px; }
 .cdh-resume-btn .cdh-xs-svg { color: var(--cdh-accent); }
-.cdh-resume-btn span:last-child, .cdh-recent-file .cdh-fr-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cdh-resume-name, .cdh-recent-file .cdh-fr-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .cdh-today-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 18px; align-items: start; }
 .cdh-day-column { min-width: 0; border-radius: var(--r-tray); padding: 0 20px; background: var(--cdh-card-bg); }
 .cdh-day-section { padding: 17px 0; min-width: 0; }
@@ -877,6 +878,7 @@
 .cdh-intake-file-chip .cdh-muted-text { flex-shrink: 0; }
 .cdh-intake-meta-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(130px,.75fr) minmax(145px,1fr); gap: 10px; }
 .cdh-field { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.cdh-field[hidden] { display: none; }
 .cdh-field-label, .cdh-extra summary { color: var(--cdh-ink-2); font-size: 12px; font-weight: 550; }
 .cdh-field :is(input,select), .cdh-extra input { width: 100%; }
 .cdh-extra summary { cursor: pointer; }
@@ -2500,6 +2502,7 @@ body.is-mobile:not(.is-native-sheet) .modal.cdh-edit-dialog.is-reading-find.is-t
 .cdh-meeting-project input.cdh-text-input { width: 100%; box-sizing: border-box; }
 .cdh-meeting-results { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .cdh-meeting-results:empty { display: none; }
+.cdh-meeting-results .cdh-new-project { justify-self: start; max-width: 100%; margin-top: 4px; white-space: normal; text-align: start; }
 .cdh-meeting-file {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px;
   align-items: center; padding: 2px 0; min-width: 0;
@@ -3279,6 +3282,7 @@ body.is-mobile .modal.cdh-tight-edit:has(.cdh-net-search) .modal-header { displa
 .cdh-day-project.is-focus .cdh-day-updates, .cdh-day-shortcuts > :last-child { margin-inline-start: auto; }
 .cdh-day-shortcuts { gap: 1px 8px; padding-block: 6px; }
 .cdh-day-shortcuts:has(> :only-child) { padding-block: 1px; }
+.cdh-today-due.is-idle .cdh-day-shortcuts { flex: none; margin-inline-start: auto; padding-block: 0; }
 .cdh-day-shortcuts button.cdh-link-btn, .cdh-day-project-head button.cdh-link-btn { padding-inline: 3px; }
 .cdh-due-title { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--cdh-hairline-strong); font-size: 14px; font-weight: 650; gap: 6px; }
 .cdh-focus-rank {
@@ -3948,6 +3952,10 @@ body:not(.is-mobile) .modal.cdh-clear-dialog { width: min(640px, calc(100vw - 32
 .cdh-clear-row { display: flex; align-items: center; gap: 8px; border-radius: 8px; }
 .cdh-clear-row > :first-child { flex: 1; min-width: 0; padding: 6px 4px 6px 0; }
 .cdh-clear-row > div:first-child { padding-inline-start: 25px; }
+.cdh-clear-row button.cdh-clear-more { flex: none; }
+.cdh-clear-items { padding: 0 8px 8px 25px; color: var(--cdh-ink-2); font-size: 12.5px; line-height: 1.7; }
+.cdh-clear-items > div { overflow-wrap: anywhere; }
+.cdh-clear-items[hidden] { display: none; }
 .cdh-clear-row:hover { background: var(--cdh-subtle-bg); }
 .cdh-clear-row button.cdh-cc-btn { flex: none; min-height: 28px; }
 .cdh-clear-sheet input[type="checkbox"] { flex: none; margin: 2px 0 0; }
@@ -3984,6 +3992,7 @@ body:not(.is-mobile) .modal.cdh-clear-dialog { width: min(640px, calc(100vw - 32
 .is-mobile .cdh-clear-sheet input[type="checkbox"] { margin: 0; }
 .is-mobile .cdh-clear-title { font-size: 15px; }
 .is-mobile .cdh-clear-row > div:first-child { padding-inline-start: 29px; }
+.is-mobile .cdh-clear-items { padding-inline-start: 29px; font-size: 14px; }
 .is-phone .cdh-clear-list { max-height: none; flex: 1 1 auto; }
 .is-phone .cdh-clear-footer { flex-wrap: wrap; padding-bottom: 4px; }
 .is-phone .cdh-clear-footer .cdh-clear-summary { flex-basis: 100%; }

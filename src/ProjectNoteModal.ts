@@ -7,9 +7,9 @@ import { watchMobileEditing } from "./mobileEditing";
 import { mobile } from "./runtime";
 import { assignmentCandidate } from "./noteAssignment";
 import { readNoteTemplate, templateFiles, templateFolders, type NoteTemplate } from "./noteTemplates";
-import { assertNoteProject, createProjectNote, NOTE_TYPES, projectDestinations, projectNoteName, renderProjectNote } from "./projectNotes";
+import { assertNoteProject, createProjectNote, draftProject, NOTE_TYPES, projectDestinations, projectNoteName, renderProjectNote, subsectors } from "./projectNotes";
 import type { CreatedProjectNote, NoteRequest, ProjectNoteKind, ProjectNoteSeed } from "./projectNotes";
-import type { CompanyEntity } from "./types";
+import { CANONICAL_SECTORS, type CompanyEntity } from "./types";
 import { localDay } from "./ui";
 import type { VaultProfile } from "./vaultProfile";
 import type { FollowUp } from "./workflow";
@@ -63,7 +63,8 @@ function meetingOptions(form: HTMLElement, plugin: CdhDealHubPlugin, company: Co
   const key = company.key, matched = expected.matchedCompany?.key;
   const { key: assigned, scope } = plugin.meetings.binding(expected) ?? {};
   const latest = (path?: string) => {
-    const item = currentMeeting(plugin, expected);
+    // The first note of a project makes its name known, so the title of the meeting may match only now.
+    const item = currentMeeting(plugin, expected) ?? (matched ? undefined : currentMeeting(plugin, { ...expected, matchedCompany: company }));
     if (!item || !item.isWorkMeeting || item.isHoliday || item.allDay || item.seriesId !== expected.seriesId) {
       throw new Error("日程已变化，请重新打开会议简报。");
     }
@@ -75,8 +76,8 @@ function meetingOptions(form: HTMLElement, plugin: CdhDealHubPlugin, company: Co
       "本次会议已在另一个库处理。如仍要新建，请改选其他笔记类型。" : "本次会议已跳过，请先在简报中恢复归档。");
     const elsewhere = plugin.meetings.writtenElsewhere(item);
     if (elsewhere) throw new Error(`本次会议已有纪要，在${vaultName(elsewhere.vault)}里。如仍要新建，请改选其他笔记类型。`);
-    const binding = plugin.meetings.binding(item);
-    if (assigned !== binding?.key || scope !== binding?.scope || matched !== item.matchedCompany?.key ||
+    const binding = plugin.meetings.binding(item), now = item.matchedCompany?.key;
+    if (assigned !== binding?.key || scope !== binding?.scope || (matched !== now && now !== key) ||
         (assigned && assigned !== key) || (matched && matched !== key)) {
       throw new Error("会议所属项目不一致，请先在简报中确认项目。");
     }
@@ -292,15 +293,17 @@ export class ProjectNoteModal extends Modal {
   private stopEditing?: () => void;
   private dismissed = false;
 
-  constructor(private plugin: CdhDealHubPlugin, private project: CompanyEntity, private seed: ProjectNoteSeed) {
+  /** `fresh`: a project that this note is going to make. */
+  constructor(private plugin: CdhDealHubPlugin, private project: CompanyEntity, private seed: ProjectNoteSeed, private fresh = false) {
     super(plugin.app);
   }
 
   onOpen(): void {
-    const { plugin, project, seed, contentEl: root } = this;
+    const { plugin, seed, fresh, contentEl: root } = this;
     const profile = plugin.profile;
-    const choices = projectDestinations(this.app, profile, project, seed.source);
-    this.setTitle("新建笔记");
+    let { project } = this;
+    let choices = projectDestinations(this.app, profile, project, seed.source);
+    this.setTitle(fresh ? "新项目 · 第一篇笔记" : "新建笔记");
     this.modalEl.addClass("cdh-note-sheet");
     root.addClass("cdh-intake-modal", "cdh-note-composer");
     this.stopEditing = watchMobileEditing(this.modalEl, "dialog");
@@ -325,6 +328,27 @@ export class ProjectNoteModal extends Modal {
     const date = field(fields, seed.meeting ? "笔记日期" : "日期").createEl("input", { cls: "cdh-text-input cdh-new-date", type: "date",
       attr: { min: "2018-01-01", max: "2035-12-31" } });
     date.value = seed.date ?? seed.meeting?.dateStr ?? localDay();
+    if (fresh) {
+      const place = form.createDiv({ cls: "cdh-note-fields" });
+      const sector = field(place, "行业").createEl("select", { cls: "cdh-select cdh-note-sector" });
+      for (const name of ["Others", ...CANONICAL_SECTORS.filter(name => name !== "Others")]) sector.createEl("option", { value: name, text: name === "Others" ? "暂不分类" : name });
+      const row = field(place, "细分"), finer = row.createEl("select", { cls: "cdh-select cdh-note-subsector" });
+      const move = () => {
+        project = draftProject(profile, project.name, sector.value, finer.value)!;
+        choices = projectDestinations(this.app, profile, project);
+      };
+      const list = () => {
+        finer.empty();
+        const names = sector.value === "Others" ? [] : subsectors(this.app, profile, sector.value);
+        for (const name of ["", ...names]) finer.createEl("option", { value: name, text: name || "不细分" });
+        row.hidden = !names.length;
+        move();
+      };
+      list();
+      // These come before the form's own listener, which draws the preview.
+      sector.addEventListener("input", list);
+      finer.addEventListener("input", move);
+    }
     const meeting = seed.meeting && meetingOptions(form, plugin, project, seed.meeting);
     const picker = templatePicker(form, plugin, () => !this.dismissed && plugin.profile === profile, () => preview());
     let link: HTMLInputElement | undefined;
@@ -363,7 +387,7 @@ export class ProjectNoteModal extends Modal {
     const cancel = footer.createEl("button", { cls: "cdh-btn-secondary cdh-note-cancel", text: "取消" });
     const create = footer.createEl("button", { cls: "cdh-btn-primary cdh-note-create", text: "创建并编辑" });
     const request = (): NoteRequest => ({ kind: kind.value as ProjectNoteKind, title: title.value, date: date.value,
-      source: link?.checked ? seed.source : undefined, folder: folders?.value ?? choices[0].folder, template: picker.selected });
+      source: link?.checked ? seed.source : undefined, folder: folders?.value ?? choices[0]?.folder ?? "", template: picker.selected });
     let submitLabel = "创建并编辑";
     let saved: CreatedProjectNote | undefined;
     let savedPath = "";
@@ -374,6 +398,7 @@ export class ProjectNoteModal extends Modal {
       const values = request(), type = NOTE_TYPES[values.kind];
       title.placeholder = `${project.name} · ${type.label}`;
       feedback.empty();
+      if (!choices.length) { create.disabled = true; where.setText("这个目录不能保存，请换一个行业。"); return; }
       const isNew = !choices[folders?.selectedIndex ?? 0].existing;
       where.setText(`${isNew ? "新建目录" : "保存到"} · ${values.folder}/`);
       const name = `${projectNoteName(project, values)}.md`;
@@ -396,11 +421,12 @@ export class ProjectNoteModal extends Modal {
     title.addEventListener("keydown", e => {
       if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
+      if (e.repeat) return;
       if (mobile || create.disabled) title.blur();
       else create.click();
     });
     const current = () => !this.dismissed && plugin.engine.isMetadataReady && plugin.profile === profile ?
-      plugin.engine.getCompany(project.key) : undefined;
+      plugin.engine.getCompany(project.key) ?? (fresh && (!project.subsector || subsectors(this.app, profile, project.sector).includes(project.subsector)) ? project : undefined) : undefined;
     const inputs = form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input,select,.cdh-use-template,.cdh-template-list");
     const submit = async () => {
       if (busy || create.disabled || this.dismissed) return;
@@ -414,7 +440,9 @@ export class ProjectNoteModal extends Modal {
       create.setText(stage === "create" ? "正在创建…" : stage === "open" ? "正在打开…" : "正在关联…");
       try {
         if (!saved) {
+          if (fresh) await plugin.caughtUp();
           saved = await createProjectNote(this.app, profile, project, values, () => {
+            if (fresh && plugin.behind) throw new Error("库内文件正在更新，请稍后再试。");
             const live = current();
             if (live) capture?.validate(live);
             return live;

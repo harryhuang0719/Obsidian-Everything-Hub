@@ -16,7 +16,7 @@ const component = buildSync({
       .map(name => `export * from './src/${name}'`).join(";"),
     loader: "ts", resolveDir: process.cwd(),
   },
-  write: false, platform: "browser", format: "cjs", bundle: true, external: ["obsidian", "child_process", "os", "path"],
+  write: false, platform: "browser", format: "cjs", bundle: true, external: ["obsidian", "child_process", "os", "path", "fs"],
 }).outputFiles[0].text;
 
 class FileEntry {

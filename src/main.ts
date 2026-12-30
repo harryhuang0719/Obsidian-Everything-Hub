@@ -18,6 +18,7 @@ import { focusProjectEditor } from "./projectDesk";
 import type { ProjectNoteSeed } from "./projectNotes";
 import { macCalendar, mobile, NOTIFICATION_PRIVACY, PERSONAL_DIR, TEAM_SYNC_PATH, shortcut, uniqueId } from "./runtime";
 import { VaultProfile } from "./vaultProfile";
+import { notePlace } from "./otherVaults";
 import { disputed, same, type Conflict, type SharedState } from "./sharedState";
 import { MeetingArchive } from "./meetingArchive";
 import { WorkspaceMemory } from "./workspaceMemory";
@@ -287,6 +288,7 @@ export default class CdhDealHubPlugin extends Plugin {
         await this.devices.load(this.settings);
         if (this.closed) return;
       }
+      notePlace(this.app, this.profile);
       this.invitation = setupInvite(this, hasSettings);
       this.setupReady = true;
       if (this.requestedSetup === this.profile.name) this.openQuickSetup();

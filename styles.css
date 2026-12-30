@@ -848,6 +848,11 @@
 .cdh-inbox-query { width: 160px; }
 .cdh-inbox-dismissed { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-muted); font-size: 12px; }
 .cdh-inbox-hide svg { width: 14px; height: 14px; }
+.cdh-also { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--cdh-ink-2); }
+.cdh-also:is([hidden],:empty) { display: none; }
+.cdh-also label { display: flex; align-items: center; gap: 7px; min-height: 28px; cursor: pointer; }
+.cdh-also input[type="checkbox"] { flex: none; margin: 0; }
+.cdh-clear-group .cdh-also { justify-content: flex-end; margin-bottom: 4px; }
 .cdh-intake-form { container: intake / inline-size; gap: 12px; }
 .cdh-inline-intake-card { padding: 17px; background: var(--cdh-card-bg); border-radius: var(--r-tray); }
 :is(.cdh-intake-modal,.cdh-inline-intake-card,.cdh-move-modal) .cdh-modal-title { color: var(--cdh-ink-1) !important; margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.015em; }

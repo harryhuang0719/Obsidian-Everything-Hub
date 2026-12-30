@@ -1,5 +1,6 @@
 import { TFolder } from "obsidian";
 import type { App } from "obsidian";
+import { notePlace } from "./otherVaults";
 
 // None of these preferences travels in data.json. In particular, a copied
 // calendar or a board-mode change is not permission to publish a Mac calendar.
@@ -76,6 +77,7 @@ export class VaultProfile {
     if (!this.team || !this.matchesSetup(member) || !member) throw new Error("成员目录已变化，请重新加载插件。");
     this.app.saveLocalStorage(MEMBER_KEY, member);
     if (this.app.loadLocalStorage(MEMBER_KEY) !== member) throw new Error("成员目录未保存，请检查本机存储空间。");
+    notePlace(this.app, new VaultProfile(this.app));
   }
 
   member(path: string, value?: unknown): string {

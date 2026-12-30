@@ -140,7 +140,7 @@ test("other mentions, unfiled notes and files of a similar or the same name are 
 test("another file, a name alone, the team's vault and an older note are no evidence", () => {
   const files = ["1. Inbox/BP.pdf", "1. Inbox/访谈.md", "1. Inbox/合同.doc", "1. Inbox/12月/新录音.m4a"];
   const sources = ["1. Inbox/海若机器人BP.pdf", "1. Inbox/2026-12-20 访谈.md", "1. Inbox/北辰光电-访谈.md", "1. Inbox/合同.docx", "1. Inbox/访谈.md.pdf", "1. Inbox/访谈.md_旧",
-    "1. Inbox/11月/新录音.m4a", "新录音.m4a", "会议录音 BP.pdf", "11. Inbox/BP.pdf", "CDH Team/1. Inbox/BP.pdf"];
+    "1. Inbox/11月/新录音.m4a", "新录音.m4a", "会议录音 BP.pdf", "11. Inbox/BP.pdf", "CDH Team/1. Inbox/BP.pdf", "极昼资料/1. Inbox/BP.pdf"];
   const notes = Object.fromEntries(sources.map((source, i) => [`Active Deals/北辰/${i}.md`, { fields: { source } }]));
   notes["CDH Team/01-在手项目/青禾/纪要.md"] = { fields: { source: "1. Inbox/BP.pdf" } }; // a mirrored note means the file in the team's own inbox
   notes["Active Deals/北辰/去年.md"] = { fields: { source: "1. Inbox/BP.pdf", sources: "[[BP.pdf]]" }, links: [{ key: "sources", link: "BP.pdf" }], mtime: 999 }; // the path is in use again

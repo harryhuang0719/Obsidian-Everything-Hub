@@ -1,6 +1,7 @@
 import { Modal, Notice, setIcon } from "obsidian";
 import type CdhDealHubPlugin from "./main";
 import type { CalendarEventItem } from "./calendarService";
+import { CopyChoice } from "./otherVaults";
 import { calendarGap, clearingCount, collectClearing, handOver, READING, runClearing, undoClearing, type ClearChoice, type Clearing, type ClearResult } from "./clearing";
 import { actionStateLabels } from "./dayPlan";
 import { placeOf, twinLabel, type NoBody, type Twin } from "./inboxQueue";
@@ -23,7 +24,7 @@ interface Row { id: string; tick?: string; title: string; meta: string; on?: boo
 const tickOf = ({ id, tick = id }: Row) => tick;
 /** What the ticks of a group mean, where there are two ways. */
 interface Mode { label: string; options: readonly (readonly [value: boolean, text: string])[]; value: boolean; set(value: boolean): void }
-interface Group { name: string; unit: string; rows: Row[]; hint?: string; mode?: Mode }
+interface Group { name: string; unit: string; rows: Row[]; hint?: string; mode?: Mode; copies?: boolean }
 interface Choice extends ClearChoice { handover: readonly PendingInboxItem[] }
 
 const line = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
@@ -69,6 +70,7 @@ export class ClearSheet extends Modal {
   private later = false;
   /** Open files go to the assistant. A phone has none. */
   private assist = !mobile;
+  private readonly copies: CopyChoice;
   private busy = true;
   private shown = false;
   private prepared = false;
@@ -77,7 +79,10 @@ export class ClearSheet extends Modal {
   /** What the first complete list ticked. Nothing else is ticked by itself: what turns up later has not been seen yet, and a row that had to be looked at still has to. */
   private first?: ReadonlySet<string>;
 
-  constructor(private plugin: CdhDealHubPlugin, private closed: () => void) { super(plugin.app); }
+  constructor(private plugin: CdhDealHubPlugin, private closed: () => void) {
+    super(plugin.app);
+    this.copies = new CopyChoice(plugin);
+  }
 
   onOpen(): void {
     this.shown = true;
@@ -162,7 +167,7 @@ export class ClearSheet extends Modal {
       { name: "会议", unit: "场", rows: meetings(list.meetings.filter(plan => plan.action !== "none")) },
       { name: MISSING, ...without, rows: meetings(list.meetings.filter(plan => plan.action === "none")) }, { name: "动态", unit: "个", rows: projects },
       ...mobile ? [{ name: "收件箱", unit: "件", rows: [...settled, ...double, ...open], hint }] : [{ name: "收件箱 · 不用归档", unit: "件", rows: settled, hint }, { name: "收件箱 · 可能已有纪要", unit: "件", rows: double, hint },
-        { name: "收件箱 · 待归档", unit: "件", rows: open, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group],
+        { name: "收件箱 · 待归档", unit: "件", rows: open, copies: true, mode: { label: "对勾选的文件", options: [[true, "交给助手"], [false, "不再提示"]], value: this.assist, set: value => { this.assist = value; } } } satisfies Group],
       { name: FRESH, ...without, rows: this.opened.has(FRESH) ? meetings(list.waiting) : [] }];
   }
 
@@ -178,7 +183,7 @@ export class ClearSheet extends Modal {
   private describe({ actions, meetings, projects, inbox, handover, later }: Choice): string[] {
     const links = meetings.filter(plan => plan.action === "link").length, skips = meetings.length - links;
     return ([[actions, later ? `${actions.length} 项行动顺延到明天` : `完成 ${actions.length} 项行动`], [links, `关联 ${links} 场会议`], [skips, `${skips} 场会议无需归档`],
-      [projects, `${projects.length} 个项目动态标为已读`], [inbox, `${inbox.length} 件文件不再提示`], [handover, `${handover.length} 件交给助手归档`]] as const).filter(([some]) => typeof some === "number" ? some : some.length).map(([, text]) => text);
+      [projects, `${projects.length} 个项目动态标为已读`], [inbox, `${inbox.length} 件文件不再提示`], [handover, `${handover.length} 件交给助手归档${this.copies.names.map(name => `，「${name}」也放一份`).join("")}`]] as const).filter(([some]) => typeof some === "number" ? some : some.length).map(([, text]) => text);
   }
 
   private draw(note: readonly string[]): void {
@@ -237,7 +242,7 @@ export class ClearSheet extends Modal {
   }
 
   private drawGroup(host: HTMLElement, group: Group, changed: () => void): void {
-    const { name, rows, unit, hint, mode } = group, choices = rows.filter(row => row.on !== undefined);
+    const { name, rows, unit, hint, mode, copies } = group, choices = rows.filter(row => row.on !== undefined);
     const section = host.createDiv({ cls: "cdh-clear-group" });
     const head = section.createDiv({ cls: "cdh-clear-head" }), label = head.createEl(choices.length ? "label" : "div");
     const all = choices.length ? label.createEl("input", { type: "checkbox", attr: { "aria-label": `全选${name}`, "data-at": `all:${name}` } }) : undefined;
@@ -249,6 +254,7 @@ export class ClearSheet extends Modal {
       total.setText(`${count}/${rows.length}`);
       if (all) { all.checked = count > 0 && count === choices.length; all.indeterminate = count > 0 && count < choices.length; }
       for (const [row, box] of boxes) box.checked = this.ticked(row);
+      if (also) also.hidden = !this.assist;
       changed();
     };
     all?.addEventListener("click", () => {
@@ -256,8 +262,9 @@ export class ClearSheet extends Modal {
       for (const row of choices) this.picks.set(tickOf(row), on);
       update();
     });
-    if (mode) this.drawMode(head, mode, changed);
+    if (mode) this.drawMode(head, mode, () => update());
     if (hint) head.createSpan({ cls: "cdh-clear-hint", text: hint });
+    const also = copies ? this.copies.draw(section, changed) : undefined;
     const list = section.createDiv();
     const show = (row: Row) => {
       const item = list.createDiv({ cls: "cdh-clear-row" }), body = item.createEl(row.on === undefined ? "div" : "label");
@@ -316,6 +323,8 @@ export class ClearSheet extends Modal {
       this.refresh();
       return;
     }
+    const copies = choice.handover.length ? this.copies.check() : [];
+    if (!copies) return;
     this.busy = true;
     for (const el of Array.from(this.contentEl.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button"))) el.disabled = true;
     button.setText("正在处理…");
@@ -324,7 +333,7 @@ export class ClearSheet extends Modal {
     if (choice.handover.length) this.close(); // the assistant's box needs the keyboard, and closing gives it back to the page
     if (this.shown) this.drawResult(result);
     else if (told) new Notice(`${told}${result.done.length ? "。可在「一键收尾」里撤销" : ""}`);
-    if (choice.handover.length) await handOver(this.plugin, choice.handover);
+    if (choice.handover.length) await handOver(this.plugin, choice.handover, copies);
   }
 
   private drawResult({ done, left }: ClearResult): void {

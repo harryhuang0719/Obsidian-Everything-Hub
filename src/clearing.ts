@@ -1,5 +1,6 @@
 import { Notice } from "obsidian";
 import { buildInboxPrompt, installedAssistant, sendPromptToAssistant, type AiAssistantTarget } from "./claudianBridge";
+import type { OtherVault } from "./otherVaults";
 import type CdhDealHubPlugin from "./main";
 import type { ActionBatch } from "./main";
 import type { DismissBatch, InboxQueue } from "./inboxQueue";
@@ -146,12 +147,12 @@ export async function giveTask(plugin: CdhDealHubPlugin, prompt: string, files: 
 }
 
 /** One task for all of these files, as far as they are still what the list showed. */
-export async function handOver(plugin: CdhDealHubPlugin, items: readonly PendingInboxItem[], target = installedAssistant(plugin.app)): Promise<void> {
+export async function handOver(plugin: CdhDealHubPlugin, items: readonly PendingInboxItem[], copies: readonly OtherVault[], target = installedAssistant(plugin.app)): Promise<void> {
   const live = plugin.inbox.current(items);
   if (live.length < items.length) new Notice(`${items.length - live.length} 件文件刚有变化，没有交出。`);
   if (!live.length) return;
   const twins = plugin.inbox.twins(), files = live.map(({ path, mtime }) => ({ path, date: twins.get(path)?.day ?? localDay(new Date(mtime)), beside: twins.get(path)?.notes.map(note => note.path) }));
-  await giveTask(plugin, buildInboxPrompt({ profile: plugin.profile, mode: plugin.getVaultMode(), files }), live, target);
+  await giveTask(plugin, buildInboxPrompt({ profile: plugin.profile, mode: plugin.getVaultMode(), files, copies }), live, target);
 }
 
 /** Takes back the latest run. A group that cannot be saved stays available for another try. */

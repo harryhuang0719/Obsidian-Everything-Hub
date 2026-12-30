@@ -6,7 +6,7 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** Lets the 300 ms change queue and everything it starts run to completion. */
 const settle = () => wait(360);
 
-async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, platform = mac, data = {}, natives = {}, modules = [], globals = {}, ui, on } = {}) {
+async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, platform = mac, base, data = {}, natives = {}, modules = [], globals = {}, ui, on } = {}) {
   const store = storage(stored, on && { id: on.id, values: on.device.values }), files = new Map(), folders = new Map([["", new TFolder("")]]);
   const folder = path => {
     if (folders.has(path)) return folders.get(path);
@@ -42,6 +42,7 @@ async function plugin({ name = "Personal", roots = [], notes = {}, stored = {}, 
     stat: async path => adapterFiles.has(path) ? { mtime: adapterFiles.get(path).at, size: adapterFiles.get(path).raw.length } : null,
     read: async path => adapterFiles.get(path).raw,
     write: async (path, raw) => void adapterFiles.set(path, { raw, at: Date.now() }),
+    ...(base && { getBasePath: () => base }),
   };
   const app = { ...store, workspace, fileManager: {}, secretStorage: undefined, plugins: { enabledPlugins: new Set() },
     metadataCache: Object.assign(cacheEvents, { getCache: path => ({ frontmatter: meta.get(path) }), getFileCache: file => ({ frontmatter: meta.get(file.path) }), getFirstLinkpathDest: link => files.get(link) ?? null, resolvedLinks: {} }),
@@ -103,12 +104,12 @@ const eventRow = (event_id, start, extra = {}) => ({ event_id, occurrence: start
   location: null, description: null, ...extra });
 
 /** The plugin on a Mac that may read the calendar. Rows are [title, days from now, extra]. */
-async function withCalendar(rows, { electron, begun = Math.floor(Date.now() / 1000) - APPLE, ...options } = {}) { // a meeting does not move while a test runs
+async function withCalendar(rows, { electron, also, begun = Math.floor(Date.now() / 1000) - APPLE, ...options } = {}) { // a meeting does not move while a test runs
   const calendar = { fail: false, rows };
   const read = () => calendar.rows.map(([title, days, extra], i) =>
     eventRow(i + 1, begun + Math.round(days * 86400), { summary: title, location: "三楼", ...extra }));
   const execFile = (_bin, _args, _options, done) => calendar.fail ? done(new Error("denied"), "", "denied") : done(null, JSON.stringify(read()), "");
-  const w = await plugin({ natives: { child_process: { execFile }, os: { homedir: () => "/home" }, path: require("node:path"), ...(electron && { electron }) }, ...options,
+  const w = await plugin({ natives: { child_process: { execFile }, os: { homedir: () => "/home" }, path: require("node:path"), ...(electron && { electron }), ...also }, ...options,
     stored: { "cdh-deal-hub:calendar-permissions": { vault: options.name ?? "Personal", read: true, publish: false }, ...options.stored } });
   await w.hub.refreshCalendar();
   return Object.assign(w, { calendar });

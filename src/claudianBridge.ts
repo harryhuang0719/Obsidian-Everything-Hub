@@ -3,6 +3,8 @@ import { CalendarEventItem } from "./calendarService";
 import { CompanyEntity, VaultMode } from "./types";
 
 import { mobile } from "./runtime";
+import type { OtherVault } from "./otherVaults";
+import { FOLDER_PAIRS } from "./projectNotes";
 import type { VaultProfile } from "./vaultProfile";
 
 export type AiAssistantTarget = "claudian" | "codex";
@@ -176,7 +178,7 @@ export function openClaudianSidebar(app: App): void {
 }
 
 const RECORDING = /\.(?:m4a|webm|mp3|wav|ogg|opus|aac|flac|mp4)$/i;
-interface Filing { profile: VaultProfile; mode?: VaultMode }
+interface Filing { profile: VaultProfile; mode?: VaultMode; copies?: readonly OtherVault[] }
 
 /** How a file is put away in this vault. The path in `source` is how the inbox knows later what has been filed. */
 function filingRules({ profile: { owner, ownerRoot }, mode }: Filing, paths: readonly string[]): string[] {
@@ -201,6 +203,23 @@ function filingRules({ profile: { owner, ownerRoot }, mode }: Filing, paths: rea
   ];
 }
 
+/** What goes into another vault once the note is filed here. The note names its original with the vault in front: the inbox there would take a bare path for a file of its own. */
+function copyRules({ profile, copies = [] }: Filing): string[] {
+  return copies.flatMap(({ name, path, team, root }) => {
+    const pairs = team && profile.team ? [`\`${profile.ownerRoot}/\` → \`${root}/\`，下级目录相同`]
+      : FOLDER_PAIRS.map(([shared, own]) => team ? `\`${own}/\` → \`${root}/${shared}/\`` : `\`${profile.ownerRoot}/${shared}/\` → \`${own}/\``);
+    return ["", `【「${name}」也放一份】`,
+      `- 在本库归档完成后，把这次新建的归档笔记在 \`${path}\` 里再放一份，文件名和 \`date\` 不变。${team ? `那是共享库，同事看得到，只在 \`${root}/\` 里查找和写入。` : ""}`,
+      "- 补进本库已有笔记的，那篇不放，汇报时写明。",
+      `- ${!team && !profile.team ? "放进和本库相同的目录" : `对应目录：${pairs.join("，")}。归入其他目录的笔记（个人事务等）不放，汇报时写明`}。项目和赛道目录沿用那边已有的，没有才新建；不要新建一级目录。`,
+      `- 只新增。不要改动、移动或删除那边已有的文件，\`索引.md\` 也不更新。那边已有同名文件或同一场会的笔记${team ? "" : "（包括 `CDH Team/` 镜像里的）"}，就不再放，汇报时写明是哪一篇。`,
+      "- 笔记正文引用的 PDF 和图片一起放，只限收件箱和上面这些目录里的；放过去的，属性和链接都写那边的路径。",
+      `- 录音和其他没有一起放的原件留在本库，那篇的 \`source\` 一类属性写成 \`${profile.name}/\` 加原来的完整路径，只写文字，不做链接。`,
+      `- 其余链接改成那边的路径，那边没有的改成纯文字${team ? "，指向上面这些目录以外的，连笔记名一起去掉" : ""}；标签和其他属性按那边同目录笔记的写法。`,
+      "- 目录不存在或写不进去，就停在这一步并说明原因，不要改权限，也不要换别的位置。最后列出两个库里的路径。"];
+  });
+}
+
 /** One task for files that have been waiting. Unlike an upload they need not belong together. */
 export function buildInboxPrompt({ files, ...filing }: Filing & { files: readonly { path: string; date: string; beside?: readonly string[] }[] }): string {
   const several = files.length > 1;
@@ -215,6 +234,7 @@ export function buildInboxPrompt({ files, ...filing }: Filing & { files: readonl
     ...(files.some(file => file.beside?.length) ? ["- 标了「同一天已有」的，先和那篇对照：是同一场会就把缺的内容补进那篇，在它的 `source` 属性里补上原件，不另建笔记。那篇在同事目录或同步来的镜像（如 `CDH Team/`）里的，不要改动，照常单独归档，在新笔记里链接那篇。不是同一场的，也单独归档。"] : []),
     ...filingRules(filing, files.map(file => file.path)),
     ...(several ? ["- 最后列出每件原件归档到哪里，没有完成的写明原因。"] : []),
+    ...copyRules(filing),
   ].join("\n");
 }
 
@@ -226,6 +246,7 @@ export function buildArchivalPrompt(params: {
   bucketFolder?: string;
   date?: string;
   extraInstruction?: string;
+  copies?: readonly OtherVault[];
 }): string {
   const isGeneral = params.mode === "general";
   const memberDir = params.profile.ownerRoot ? `${params.profile.ownerRoot}/` : "";
@@ -251,7 +272,7 @@ export function buildArchivalPrompt(params: {
     );
   }
 
-  lines.push(...filingRules(params, params.savedPaths));
+  lines.push(...filingRules(params, params.savedPaths), ...copyRules(params));
 
   if (params.extraInstruction?.trim()) {
     lines.push("", `【额外重点要求】\n${params.extraInstruction.trim()}`);

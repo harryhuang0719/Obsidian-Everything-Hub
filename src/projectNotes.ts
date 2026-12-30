@@ -39,6 +39,8 @@ const BUCKETS: Record<BucketId, [string, string]> = {
   portfolio: ["05-投后管理", "Portfolio"], lp: ["06-LP关系", "LP Relations"],
   dropped: ["07-已放弃项目", "Dropped Deals"], weekly_pb: ["04-内部事务", "Internal"], other: ["04-内部事务", "Project Notes"],
 };
+/** The folders of a shared and of a private vault that hold the same kind of notes. */
+export const FOLDER_PAIRS = Object.values(BUCKETS).slice(0, 7);
 const ARCHIVE = /^(?:\d+[. _-]*)?(?:归档|已归档|历史交接|废弃|archives?|archived|templates?|模板)(?:$|[. _-])/i;
 
 function writableFolder(app: App, folder: string, profile: VaultProfile): boolean {

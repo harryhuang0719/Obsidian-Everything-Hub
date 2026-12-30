@@ -3,6 +3,7 @@ import { hourMinute } from "./calendarDay";
 import { AiAssistantTarget, buildArchivalPrompt, installedAssistant } from "./claudianBridge";
 import { giveTask } from "./clearing";
 import type CdhDealHubPlugin from "./main";
+import { CopyChoice } from "./otherVaults";
 import { formatFileSize, localDay } from "./ui";
 import { addPasteButton, watchMobileEditing } from "./mobileEditing";
 import { mobile, portableName, uniqueId } from "./runtime";
@@ -86,6 +87,7 @@ export class IntakeForm {
   private saving = false;
   private disposed = false;
   private draft?: DraftBinding;
+  readonly copies: CopyChoice;
 
   dispose(): void {
     this.disposed = true;
@@ -263,6 +265,8 @@ export class IntakeForm {
     });
     const feedback = contentEl.createDiv({ cls: "cdh-form-feedback", attr: { role: "status" } });
     paste.addEventListener("input", () => { if (feedback.hasChildNodes() && /\S/.test(paste.value)) feedback.empty(); });
+    const copies = this.copies = new CopyChoice(plugin);
+    copies.draw(contentEl);
     const footer = contentEl.createDiv({ cls: "cdh-modal-footer" });
     const inbox = footer.createEl("button", {
       text: mobile ? shared ? "保存到团队 Inbox" : "保存到 Inbox" : "仅存 Inbox",
@@ -287,6 +291,8 @@ export class IntakeForm {
         paste.focus();
         return;
       }
+      const others = withPrompt ? copies.check() : [];
+      if (!others) return;
       const day = date.value || localDay();
       const name = company.value.trim();
       const folder = bucket.value;
@@ -333,13 +339,14 @@ export class IntakeForm {
         if (withPrompt && assistant) {
           prompt = buildArchivalPrompt({
             profile: plugin.profile, savedPaths: this.written, mode, company: name, bucketFolder: folder, date: day,
-            extraInstruction: extra.value,
+            extraInstruction: extra.value, copies: others,
           });
         }
         new Notice(`已保存 ${this.written.length} 项到 ${INBOX}`);
         saved = this.written.splice(0);
         paste.value = company.value = extra.value = "";
         date.value = localDay();
+        copies.clear();
         details.open = false;
         bucket.selectedIndex = 0;
         feedback.empty();

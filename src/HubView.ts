@@ -3,6 +3,7 @@ import { Board, BoardScope, BoardSort, SCOPE_LABELS, SORT_LABELS, buildBoard, cl
 import { IntakeForm } from "./IntakeModal";
 import { FollowUpView } from "./FollowUpView";
 import { clearingCount, collectClearing, handOver } from "./clearing";
+import { CopyChoice } from "./otherVaults";
 import { ActivityFeed } from "./ActivityFeed";
 import { eigenHeadline, eigenUpdates } from "./eigen";
 import { MeetingReviewModal, currentMeeting, owedMeeting, reviewLabel } from "./meetingArchive";
@@ -344,10 +345,13 @@ export class DealHubView extends ItemView {
   private searchInputEl: HTMLInputElement | null = null;
   private renderTimer: number | null = null;
 
+  private readonly copies: CopyChoice;
+
   constructor(leaf: WorkspaceLeaf, plugin: CdhDealHubPlugin) {
     super(leaf);
     this.plugin = plugin;
     this.engine = plugin.engine;
+    this.copies = new CopyChoice(plugin);
     this.actions = new FollowUpView(plugin, this.pages, (key, updates) => this.openCompanyDrawer(key, updates ? "updates" : "notes"),
       filter => this.openAgenda("actions", null, filter), (key, id) => this.openAction(key, id),
       path => void this.openNoteFile(path, !mobile), (event, key) => this.showBrief(event, key), (key, batch) => this.showActionToast(key, batch));
@@ -4118,7 +4122,10 @@ export class DealHubView extends ItemView {
         }
       }, true);
       this.archiveForms.set(mode, form);
-    } else if (form.el.parentElement !== leftCol) leftCol.prepend(form.el);
+    } else {
+      if (form.el.parentElement !== leftCol) leftCol.prepend(form.el);
+      form.copies.refresh();
+    }
     if (phone && this.archiveSection === "capture") return;
     if (!phone || this.archiveSection === "queue") {
       const intake = form;
@@ -4132,8 +4139,11 @@ export class DealHubView extends ItemView {
       const queue = pendingBox.querySelector<HTMLElement>(".cdh-inbox-queue") ?? pendingBox.createDiv({ cls: "cdh-inbox-queue" });
       const filed = this.plugin.inbox.filed(), twins = this.plugin.inbox.twins();
       const give = async (button: HTMLButtonElement, files: readonly PendingInboxItem[]) => {
+        const copies = this.copies.check();
+        if (!copies) return;
+        this.copies.clear();
         button.disabled = true;
-        try { await handOver(this.plugin, files, intake.target); } finally { button.disabled = false; }
+        try { await handOver(this.plugin, files, copies, intake.target); } finally { button.disabled = false; }
       };
       const all = header.querySelector<HTMLButtonElement>(".cdh-inbox-handover") ?? header.createEl("button", { cls: "cdh-cc-btn cdh-inbox-handover",
         attr: { title: "把列出的文件合成一份任务，填入助手的输入框。已注明来源和已经交过的不算在内。" } });
@@ -4151,6 +4161,7 @@ export class DealHubView extends ItemView {
           queue.createDiv({ text: term ? "没有匹配文件，试试其他关键词。" : "Inbox 和录音目录没有待整理文件。", cls: "cdh-empty-small" });
           return;
         }
+        this.copies.draw(queue);
         this.pages.draw(`inbox:${term}`, queue, items, phone ? 8 : 15, item => {
           const row = queue.createDiv({ cls: "cdh-focus-row" });
           const info = row.createDiv({ cls: "cdh-fr-info is-clickable", attr: { title: item.path } });

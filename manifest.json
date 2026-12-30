@@ -1,7 +1,7 @@
 {
   "id": "cdh-deal-hub",
   "name": "CDH Deal Hub",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "minAppVersion": "1.8.7",
   "description": "Everything Hub / Deal Hub 个人与团队工作台。把笔记聚合为项目，查看日程、管理行动并收集资料。支持 Windows、macOS 和移动端。",
   "author": "harryhuang0719",
